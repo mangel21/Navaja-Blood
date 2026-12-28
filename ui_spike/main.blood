@@ -1,0 +1,354 @@
+/// Prototipo visual de Navaja sobre `pkg/ui` (D3D12 + DirectWrite en Windows).
+/// Respeta la paleta estrictamente monocroma y el contrato de tres columnas de `DESIGN.md`:
+///   - Rail izquierdo (208 pt, plegable a 62 pt)
+///   - Lista central de archivos con la etiqueta de formato (`HEIC → JPG`)
+///   - Inspector derecho (280 pt) con chips de salida y accion primaria en blanco papel (`#f2f2ef`)
+namespace navaja.ui_spike
+
+// Paleta estrictamente monocroma de Navaja (DESIGN.md -> tema Negro).
+priv fn c_bg() -> ui.Color { ui.Color.from_rgb(0x0b0b0cu32, 1.0) }
+priv fn c_rail() -> ui.Color { ui.Color.from_rgb(0x0e0e0fu32, 1.0) }
+priv fn c_panel() -> ui.Color { ui.Color.from_rgb(0x111112u32, 1.0) }
+priv fn c_raise() -> ui.Color { ui.Color.from_rgb(0x18181au32, 1.0) }
+priv fn c_raise_2() -> ui.Color { ui.Color.from_rgb(0x202023u32, 1.0) }
+priv fn c_line() -> ui.Color { ui.Color.from_rgb(0x222225u32, 1.0) }
+priv fn c_line_2() -> ui.Color { ui.Color.from_rgb(0x333337u32, 1.0) }
+priv fn c_fg() -> ui.Color { ui.Color.from_rgb(0xededebu32, 1.0) }
+priv fn c_fg_2() -> ui.Color { ui.Color.from_rgb(0xa8a8a4u32, 1.0) }
+priv fn c_fg_3() -> ui.Color { ui.Color.from_rgb(0x82827du32, 1.0) }
+priv fn c_paper() -> ui.Color { ui.Color.from_rgb(0xf2f2efu32, 1.0) }
+priv fn c_ok() -> ui.Color { ui.Color.from_rgb(0x63c993u32, 1.0) }
+
+const NAV_MAIN: [str; 5] = ["Convertir", "PDF", "Descargar", "Abrir", "Archivos"]
+const NAV_SHORT: [str; 5] = ["CV", "PD", "DL", "AB", "AR"]
+const NAV_FOOT: [str; 3] = ["Capturar", "Actividad", "Ajustes"]
+const TARGETS: [str; 3] = ["JPG", "PNG", "WEBP"]
+
+const FILE_NAMES: [str; 4] = [
+    "viaje_costa.heic",
+    "captura_sesion.png",
+    "informe_q4.pdf",
+    "entrevista_master.wav",
+]
+const FILE_SRC: [str; 4] = ["HEIC", "PNG", "PDF", "WAV"]
+const FILE_META: [str; 4] = [
+    "4032 × 3024 · 3,4 MB",
+    "2560 × 1440 · 1,8 MB",
+    "18 páginas · A4 · 6,2 MB",
+    "48 kHz · 24-bit · 42,0 MB",
+]
+
+@derive(Copy, Eq)
+enum Msg {
+    ToggleRail
+    SelectSection(u64)
+    SelectFile(u64)
+    SelectTarget(u64)
+    RunConvert
+    ResetStatus
+}
+
+@derive(Copy)
+struct State {
+    section: u64 = 0
+    selected_file: u64 = 0
+    selected_target: u64 = 0
+    rail_collapsed: bool = false
+    converted: bool = false
+    runs: u64 = 0
+}
+
+priv fn target_for_file(file_ix: u64, selected_target: u64) -> str {
+    if file_ix == 3 { "FLAC" } else { TARGETS[selected_target] }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(c_bg()) })
+    let rail_st = v.style(ui.Style { bg: .Some(c_rail()), pad: ui.Insets.xy(12.0, 14.0) })
+    let panel_st = v.style(ui.Style { bg: .Some(c_panel()), pad: ui.Insets.all(18.0) })
+    let center_st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(24.0, 18.0) })
+    let line_st = v.style(ui.Style { bg: .Some(c_line()) })
+
+    let brand_st = v.style(ui.Style {
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        color: .Some(c_fg())
+        bg: .Some(c_rail())
+        hover_bg: .Some(c_raise())
+        pressed_bg: .Some(c_raise_2())
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+        color: .Some(c_fg())
+    })
+    let group_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_MEDIUM)
+        color: .Some(c_fg())
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        color: .Some(c_fg())
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+        color: .Some(c_fg_3())
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(c_fg_2())
+    })
+    let ok_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        color: .Some(c_ok())
+    })
+
+    let nav_idle_box = v.style(ui.Style {
+        hover_bg: .Some(c_raise())
+        pressed_bg: .Some(c_raise_2())
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let nav_active_box = v.style(ui.Style {
+        bg: .Some(c_raise())
+        hover_bg: .Some(c_raise_2())
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let nav_idle_txt = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_MEDIUM)
+        color: .Some(c_fg_2())
+    })
+    let nav_active_txt = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+        color: .Some(c_fg())
+    })
+    let row_idle = v.style(ui.Style {
+        bg: .Some(c_bg())
+        hover_bg: .Some(c_raise())
+        pressed_bg: .Some(c_raise_2())
+        border_w: 1.0
+        border: .Some(c_line())
+        radius: 5.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let row_selected = v.style(ui.Style {
+        bg: .Some(c_raise_2())
+        hover_bg: .Some(c_raise_2())
+        border_w: 1.0
+        border: .Some(c_line_2())
+        radius: 5.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let tag_outline = v.style(ui.Style {
+        bg: .Some(c_bg())
+        border_w: 1.0
+        border: .Some(c_line_2())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let tag_filled = v.style(ui.Style {
+        bg: .Some(c_paper())
+        border_w: 1.0
+        border: .Some(c_paper())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let tag_text_light = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(c_fg())
+    })
+    let tag_text_ink = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(c_bg())
+    })
+    let chip_idle_box = v.style(ui.Style {
+        bg: .Some(c_panel())
+        hover_bg: .Some(c_raise())
+        border_w: 1.0
+        border: .Some(c_line_2())
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let chip_active_box = v.style(ui.Style {
+        bg: .Some(c_paper())
+        hover_bg: .Some(c_paper())
+        border_w: 1.0
+        border: .Some(c_paper())
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let chip_idle_txt = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(c_fg_2())
+    })
+    let chip_active_txt = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(c_bg())
+    })
+    let primary_btn = v.style(ui.Style {
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(c_bg())
+        bg: .Some(c_paper())
+        hover_bg: .Some(c_fg())
+        pressed_bg: .Some(c_fg_2())
+        radius: 5.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+
+    let rail_w: f32 = if s.rail_collapsed { 62.0 } else { 208.0 }
+
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // 1. Rail lateral izquierdo (plegable)
+        v.col("rail", ui.Box { w: .Fixed(rail_w), h: .Fill, gap: 4.0, style: rail_st }) { mut v =>
+            let brand = if s.rail_collapsed { "N" } else { "Navaja" }
+            v.button_box("brand", brand, .Fill, .Fixed(34.0), brand_st, .ToggleRail)
+            v.rect("brand_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+            v.col("nav", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..5u64 {
+                    let box_st = if s.section == i { nav_active_box } else { nav_idle_box }
+                    let txt_st = if s.section == i { nav_active_txt } else { nav_idle_txt }
+                    let label = if s.rail_collapsed { NAV_SHORT[i] } else { NAV_MAIN[i] }
+                    v.row_ix(i, ui.Box { h: .Fixed(34.0), align: .Center, style: box_st }) { mut v =>
+                        v.on_click(.SelectSection(i))
+                        v.text("lbl", label, txt_st)
+                    }
+                }
+            }
+            v.space()
+            v.rect("foot_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+            if !s.rail_collapsed {
+                for j in 0..3u64 {
+                    v.text("foot_${j}", NAV_FOOT[j], sub_st)
+                }
+            }
+        }
+
+        v.rect("rail_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: line_st })
+
+        // 2. Superficie central: cabecera + lista de archivos con etiqueta de formato
+        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: center_st }) { mut v =>
+            v.row("header", ui.Box { align: .Center }) { mut v =>
+                v.text("view_title", NAV_MAIN[s.section], title_st)
+                v.space()
+                v.text("count", "4 archivos · lote activo", meta_st)
+            }
+            v.rect("head_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+            v.col("list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0..4u64 {
+                    let st = if s.selected_file == i { row_selected } else { row_idle }
+                    let dst = target_for_file(i, s.selected_target)
+                    let tag_box = if s.converted { tag_filled } else { tag_outline }
+                    let tag_txt = if s.converted { tag_text_ink } else { tag_text_light }
+                    v.row_ix(i, ui.Box { h: .Fixed(64.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+                        v.on_click(.SelectFile(i))
+                        v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                            v.text("name", FILE_NAMES[i], body_st)
+                            v.text("meta", FILE_META[i], meta_st)
+                        }
+                        v.row("tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tag_box }) { mut v =>
+                            v.text("code", "${FILE_SRC[i]} → ${dst}", tag_txt)
+                        }
+                    }
+                }
+            }
+        }
+
+        v.rect("panel_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: line_st })
+
+        // 3. Inspector derecho con chips de formato y accion primaria papel
+        v.col("inspector", ui.Box { w: .Fixed(280.0), h: .Fill, gap: 14.0, style: panel_st }) { mut v =>
+            v.text("insp_title", "Inspector", group_st)
+            v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+            v.col("selected", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("sel_name", FILE_NAMES[s.selected_file], body_st)
+                v.text("sel_meta", FILE_META[s.selected_file], meta_st)
+            }
+            v.text("fmt_hdr", "Formato de salida", sub_st)
+            v.row("targets", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..3u64 {
+                    let box_st = if s.selected_target == i { chip_active_box } else { chip_idle_box }
+                    let txt_st = if s.selected_target == i { chip_active_txt } else { chip_idle_txt }
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: box_st }) { mut v =>
+                        v.on_click(.SelectTarget(i))
+                        v.text("t", TARGETS[i], txt_st)
+                    }
+                }
+            }
+            v.text("dest_hdr", "Destino", sub_st)
+            v.text("dest_val", "Misma carpeta · proteger originales", meta_st)
+            if s.converted {
+                v.text("status", "Lista · ${s.runs} tanda(s) completada(s)", ok_st)
+            } else {
+                v.text("status", "Preparado · Esc limpia el estado", meta_st)
+            }
+            v.space()
+            let cta = if s.converted { "Convertir de nuevo" } else { "Convertir" }
+            v.button_box("convert", cta, .Fill, .Fixed(38.0), primary_btn, .RunConvert)
+        }
+
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .ResetStatus)
+        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SelectSection(0))
+        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SelectSection(1))
+        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .SelectSection(2))
+        v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .SelectSection(3))
+        v.key(ui.KeyIn.Char { ch: '5' }, ui.Mods {}, .SelectSection(4))
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .ToggleRail => s.rail_collapsed = !s.rail_collapsed
+        .SelectSection(ix) => {
+            if ix < 5 { s.section = ix }
+        }
+        .SelectFile(ix) => {
+            if ix < 4 { s.selected_file = ix }
+        }
+        .SelectTarget(ix) => {
+            if ix < 3 {
+                s.selected_target = ix
+                s.converted = false
+            }
+        }
+        .RunConvert => {
+            s.converted = true
+            s.runs += 1
+        }
+        .ResetStatus => s.converted = false
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Navaja", 1080.0, 680.0, State {}, draw, on)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pruebas headless sin ventana GPU (`ui.Scene` + `ui.FakeShell`)
+// ---------------------------------------------------------------------------
+
+test "el prototipo permite plegar el rail, elegir archivo y convertir sin ventana" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(256, 1080.0, 680.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let brand = ui.key("root").child("rail").child("brand")
+    w.input_with(mut s, .Activate { id: brand }, draw, on)
+    assert s.rail_collapsed
+
+    let row1 = ui.key("root").child("center").child("list").index(1)
+    w.input_with(mut s, .Activate { id: row1 }, draw, on)
+    assert s.selected_file == 1
+
+    let chip2 = ui.key("root").child("inspector").child("targets").index(2)
+    w.input_with(mut s, .Activate { id: chip2 }, draw, on)
+    assert s.selected_target == 2
+
+    let convert_btn = ui.key("root").child("inspector").child("convert")
+    w.input_with(mut s, .Activate { id: convert_btn }, draw, on)
+    assert s.converted && s.runs == 1
+}

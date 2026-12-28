@@ -1,0 +1,25 @@
+# Artefactos locales y caches de compilacion
+.blood/
+target/
+build/
+dist/
+
+# Binarios y simbolos nativos (Windows / POSIX)
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+*.o
+*.so
+*.dylib
+
+# Capturas y renders generados localmente
+ui_spike/*.png
+
+# Entorno y sistema operativo
+.vscode/
+.DS_Store
+Thumbs.db

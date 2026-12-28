@@ -1,0 +1,164 @@
+/// Punto de entrada de la linea de comandos de Navaja-Blood.
+/// Codigos de salida compatibles con Navaja: 0 (correcto), 1 (error de ejecucion), 2 (uso incorrecto).
+namespace navaja
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "Navaja-Blood v0.1.0 (prototipo Blood v0.0.25)\n\n"
+    )?
+    std.sys.Stdio.write_out(
+        "Uso:\n  navaja formatos [familia]\n  navaja paginas <especificacion> <total>\n  navaja ls [ruta] [--ocultos]\n  navaja buscar <ruta> <consulta> [--ocultos]\n"
+    )?
+}
+
+priv fn cmd_formatos(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 {
+        for k in ALL_KINDS {
+            let line = "${k.slug()} (${k.label()}): ${k.extensions()}\n"
+            std.sys.Stdio.write_out(line)?
+        }
+        return 0
+    }
+    let .Some(k) = kind_from_name(args[1]) else {
+        std.sys.Stdio.eprintln("Familia desconocida: ${args[1]}")
+        return 2
+    }
+    let line = "${k.label()} (${k.slug()}): ${k.extensions()}\n"
+    std.sys.Stdio.write_out(line)?
+    0
+}
+
+priv fn cmd_paginas(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("Uso: navaja paginas <especificacion> <total>")
+        return 2
+    }
+    let count: u64 = try { std.num.parse_u64(args[2])? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Total de paginas invalido: ${args[2]}")
+            return 2
+        }
+        std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("Total de paginas fuera de rango: ${args[2]}")
+            return 2
+        }
+    }
+    let pages: Vec<u64> = try { parse_pages(args[1], count)? } catch {
+        PageError.EmptyDocument => {
+            std.sys.Stdio.eprintln("El PDF no tiene paginas.")
+            return 1
+        }
+        PageError.InvalidToken { token } => {
+            std.sys.Stdio.eprintln("No entiendo «${token}» en las paginas.")
+            return 2
+        }
+        PageError.OutOfRange { token, count: n } => {
+            std.sys.Stdio.eprintln("Las paginas «${token}» no existen: el PDF tiene ${n}.")
+            return 2
+        }
+        PageError.NoMatches { spec, count: n } => {
+            std.sys.Stdio.eprintln("Ninguna pagina coincide con «${spec}» en un PDF de ${n} pagina(s).")
+            return 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..pages.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_u64(pages[i] + 1)
+    }
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out.view_of())?
+    0
+}
+
+priv fn format_entry_line(e: ListedEntry, show_full_path: bool) -> str {
+    let tag: str = match e.kind {
+        .Dir => "DIR"
+        .Symlink => "LINK"
+        .Other => "OTRO"
+        .File => match e.family {
+            .Some(k) => k.label()
+            .None => "Archivo"
+        }
+    }
+    let label = if show_full_path { e.path.clone() } else { e.name.clone() }
+    "[${tag}] ${label}\n"
+}
+
+priv fn cmd_ls(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir: str = "."
+    let include_hidden = false
+    for i in 1..args.len() {
+        if args[i] == "--ocultos" || args[i] == "-a" {
+            include_hidden = true
+        } else {
+            dir = args[i].clone()
+        }
+    }
+    let entries = list_dir(dir, include_hidden)?
+    for e in entries {
+        std.sys.Stdio.write_out(format_entry_line(e, false))?
+    }
+    0
+}
+
+priv fn cmd_buscar(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root: str = ""
+    let query: str = ""
+    let include_hidden = false
+    for i in 1..args.len() {
+        if args[i] == "--ocultos" || args[i] == "-a" {
+            include_hidden = true
+        } else if root.is_empty() {
+            root = args[i].clone()
+        } else if query.is_empty() {
+            query = args[i].clone()
+        } else {
+            query.push(" ")
+            query.push(args[i])
+        }
+    }
+    if root.is_empty() || query.is_empty() {
+        std.sys.Stdio.eprintln("Uso: navaja buscar <ruta> <consulta> [--ocultos]")
+        return 2
+    }
+    let hits = search_dir(root, query, include_hidden, 1000)?
+    for e in hits {
+        std.sys.Stdio.write_out(format_entry_line(e, true))?
+    }
+    0
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        print_help()?
+        return 0
+    }
+    match args[0] {
+        "formatos" => cmd_formatos(args)?
+        "paginas" => cmd_paginas(args)?
+        "ls" => cmd_ls(args)?
+        "buscar" => cmd_buscar(args)?
+        "-h" | "--help" | "ayuda" => {
+            print_help()?
+            0
+        }
+        other => {
+            std.sys.Stdio.eprintln("Orden desconocida: ${other}")
+            print_help()?
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli() catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Error de E/S (${path}): ${kind}")
+                1
+            }
+        }
+    }
+}

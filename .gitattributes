@@ -1,0 +1,9 @@
+# Blood en Windows exige finales de linea LF en archivos fuente y manifiestos.
+* text=auto eol=lf
+*.blood text eol=lf
+*.md text eol=lf
+*.ps1 text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf

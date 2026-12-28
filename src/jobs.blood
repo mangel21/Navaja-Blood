@@ -1,0 +1,140 @@
+/// Formateo de tamanos y reserva segura de rutas de salida.
+/// Espeja `human_size`, `size_change` y `unique_path` de `navaja/jobs.py`.
+namespace navaja
+
+priv const KIB: u64 = 1024
+priv const MIB: u64 = 1_048_576
+priv const GIB: u64 = 1_073_741_824
+
+priv fn format_scaled(bytes: u64, div: u64, unit: str) -> str {
+    let whole = bytes / div
+    let rem = bytes % div
+    if whole >= 100 {
+        let rounded = whole + if rem * 2 >= div { 1 } else { 0 }
+        return "${rounded} ${unit}"
+    }
+    let tenths = (rem * 10 + div / 2) / div
+    if tenths >= 10 {
+        let bumped = whole + 1
+        if bumped >= 100 {
+            return "${bumped} ${unit}"
+        }
+        return "${bumped},0 ${unit}"
+    }
+    "${whole},${tenths} ${unit}"
+}
+
+/// Convierte bytes en texto legible con coma decimal: `1536 -> "1,5 KB"`.
+pub fn human_size(bytes: u64) -> str {
+    if bytes < KIB {
+        return "${bytes} B"
+    }
+    if bytes < MIB {
+        return format_scaled(bytes, KIB, "KB")
+    }
+    if bytes < GIB {
+        return format_scaled(bytes, MIB, "MB")
+    }
+    format_scaled(bytes, GIB, "GB")
+}
+
+/// Resumen de cambio de tamano tras comprimir o convertir: `"84 MB → 12 MB (14%)"`.
+pub fn size_change(before: u64, after: u64) -> str {
+    let denom: u64 = if before == 0 { 1 } else { before }
+    let pct = (after.to_f64() / denom.to_f64() * 100.0 + 0.5).to_u64()
+    "${human_size(before)} → ${human_size(after)} (${pct}%)"
+}
+
+priv fn split_stem_suffix(path: str) -> (str, str) {
+    let n = path.len()
+    let name_start: u64 = 0
+    let last_dot: Option<u64> = .None
+    for i in 0..n {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            name_start = i + 1
+            last_dot = .None
+        } else if b == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else { return (path.clone(), "") }
+    if dot <= name_start {
+        return (path.clone(), "")
+    }
+    let stem = std.bytes.Bytes.with_capacity(dot)
+    for i in 0..dot {
+        stem.push_byte(path.byte(i))
+    }
+    let suffix = std.bytes.Bytes.with_capacity(n - dot)
+    for i in dot..n {
+        suffix.push_byte(path.byte(i))
+    }
+    (std.text.from_utf8_lossy(stem.view_of()), std.text.from_utf8_lossy(suffix.view_of()))
+}
+
+/// Reserva una ruta de salida libre (`foto.jpg` -> `foto (1).jpg` si ya existe).
+/// Usa `OpenHow.CreateNew` (`O_CREAT | O_EXCL`) para evitar colisiones entre trabajadores
+/// en paralelo. Con `overwrite: true` devuelve la ruta solicitada sin renombrar.
+pub fn unique_path(path: str, overwrite: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if overwrite {
+        return path.clone()
+    }
+    let (stem, suffix) = split_stem_suffix(path)
+    loop (n: u64 = 0) {
+        let candidate: str = if n == 0 { path.clone() } else { "${stem} (${n})${suffix}" }
+        let created: bool = try {
+            let fd = std.sys.Fs.open(candidate, std.sys.OpenHow.CreateNew)?
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => false
+            _ => ?
+        }
+        if created {
+            break candidate
+        }
+        continue(n + 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pruebas unitarias y deterministicas con MemFs
+// ---------------------------------------------------------------------------
+
+test "human_size formatea bytes, KB, MB y GB con coma decimal" {
+    assert human_size(0) == "0 B"
+    assert human_size(512) == "512 B"
+    assert human_size(1024) == "1,0 KB"
+    assert human_size(1536) == "1,5 KB"
+    assert human_size(100 * KIB) == "100 KB"
+    assert human_size(MIB) == "1,0 MB"
+    assert human_size(2 * GIB + 512 * MIB) == "2,5 GB"
+}
+
+test "size_change calcula el resumen y porcentaje redondeado" {
+    assert size_change(1000, 500) == "1000 B → 500 B (50%)"
+    assert size_change(8 * MIB, 2 * MIB) == "8,0 MB → 2,0 MB (25%)"
+    assert size_change(0, 0) == "0 B → 0 B (0%)"
+}
+
+test "unique_path reserva atomicamente nombres libres sobre MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/salida")?
+        let p0 = unique_path("/salida/foto.jpg", false)?
+        assert p0 == "/salida/foto.jpg"
+        assert std.sys.Fs.exists("/salida/foto.jpg")?
+
+        let p1 = unique_path("/salida/foto.jpg", false)?
+        let p2 = unique_path("/salida/foto.jpg", false)?
+        assert p1 == "/salida/foto (1).jpg"
+        assert p2 == "/salida/foto (2).jpg"
+
+        let sin_ext0 = unique_path("/salida/notas", false)?
+        let sin_ext1 = unique_path("/salida/notas", false)?
+        assert sin_ext0 == "/salida/notas"
+        assert sin_ext1 == "/salida/notas (1)"
+
+        assert unique_path("/salida/foto.jpg", true)? == "/salida/foto.jpg"
+    }
+}

@@ -1,0 +1,248 @@
+/// Explorador de archivos: comodines `*` y `?`, carpetas excluidas y busqueda iterativa.
+/// Espeja `SKIP_DIRS`, `compile_query`, `list_dir` y `search` de `navaja/files.py`.
+namespace navaja
+
+/// Carpetas omitidas por defecto en la busqueda recursiva de subcarpetas.
+pub const SKIP_DIRS: [str; 5] = [
+    "node_modules",
+    ".git",
+    "__pycache__",
+    "$recycle.bin",
+    "system volume information",
+]
+
+/// Indica si una carpeta debe omitirse al descender en subcarpetas.
+pub fn is_skipped_dir(name: str) -> bool {
+    let low = ascii_lower(name)
+    for skip in SKIP_DIRS {
+        if low == skip { return true }
+    }
+    false
+}
+
+priv fn to_lower_scalars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c in s.chars() {
+        let lo: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        out.push(lo)
+    }
+    out
+}
+
+/// Coincidencia glob iterativa (`*` cero o mas caracteres, `?` un caracter Unicode),
+/// insensible a mayusculas ASCII y sin backtracking exponencial.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pat = to_lower_scalars(pattern)
+    let txt = to_lower_scalars(text)
+    let star: u32 = '*'
+    let qmark: u32 = '?'
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == qmark || pat[pi] == txt[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat[pi] == star {
+            star_pi = .Some(pi)
+            pi += 1
+            star_ti = ti
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == star {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+priv fn split_query_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..query.len() {
+        let b: u8 = query.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !cur.is_empty() {
+                terms.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() {
+        terms.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    terms
+}
+
+/// Evalua una consulta de Navaja: varios terminos separados por espacios deben coincidir todos;
+/// los terminos con `*` o `?` usan `glob_match` y el resto buscan subcadena.
+pub fn matches_query(query: str, name: str) -> bool {
+    let terms = split_query_terms(query)
+    if terms.is_empty() { return true }
+    let low_name = ascii_lower(name)
+    for term in terms {
+        if term.contains("*") || term.contains("?") {
+            if !glob_match(term, name) { return false }
+        } else {
+            if !low_name.contains(ascii_lower(term)) { return false }
+        }
+    }
+    true
+}
+
+/// Entrada devuelta por el listado o la busqueda del explorador.
+@derive(Eq, Show)
+pub struct ListedEntry {
+    pub name: str
+    pub path: str
+    pub kind: std.sys.FileKind
+    pub family: Option<Kind>
+    pub hidden: bool
+}
+
+priv fn entry_is_hidden(e: std.sys.DirEntry) -> bool {
+    e.hidden || e.name.starts_with(".")
+}
+
+/// Lista una carpeta sobre `std.sys.Fs` clasificando cada archivo por familia.
+pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.list(dir)?
+    let out = Vec.with_capacity<ListedEntry>(raw.len())
+    for e in raw {
+        let hidden = entry_is_hidden(e)
+        if !include_hidden && hidden { continue }
+        let family = if e.kind is .File { kind_of(e.name) } else { .None }
+        let full = std.path.join(dir, e.name)
+        out.push(ListedEntry {
+            name: e.name.clone(),
+            path: move full,
+            kind: e.kind,
+            family,
+            hidden,
+        })
+    }
+    out
+}
+
+/// Busca entradas en `root` y sus subcarpetas sin recursion, omitiendo `SKIP_DIRS`
+/// y deteniendose al alcanzar `limit` coincidencias.
+pub fn search_dir(root: str, query: str, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let results: Vec<ListedEntry> = []
+    if limit == 0 { return results }
+
+    // Comprobar la raiz directamente para propagar errores de ruta inexistente.
+    let first = std.sys.Fs.list(root)?
+    let stack: Vec<str> = []
+    for e in first {
+        let hidden = entry_is_hidden(e)
+        if !include_hidden && hidden { continue }
+        let full = std.path.join(root, e.name)
+        if e.kind is .Dir && !is_skipped_dir(e.name) {
+            stack.push(full.clone())
+        }
+        if matches_query(query, e.name) && results.len() < limit {
+            let family = if e.kind is .File { kind_of(e.name) } else { .None }
+            results.push(ListedEntry {
+                name: e.name.clone(),
+                path: move full,
+                kind: e.kind,
+                family,
+                hidden,
+            })
+        }
+    }
+
+    while stack.len() > 0 && results.len() < limit {
+        let cur = stack.pop() catch { NotFound {} => break }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => continue
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue
+            std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => continue
+            _ => ?
+        }
+        for e in entries {
+            let hidden = entry_is_hidden(e)
+            if !include_hidden && hidden { continue }
+            let full = std.path.join(cur, e.name)
+            if e.kind == .Dir && !is_skipped_dir(e.name) {
+                stack.push(full.clone())
+            }
+            if matches_query(query, e.name) && results.len() < limit {
+                let family = if e.kind is .File { kind_of(e.name) } else { .None }
+                results.push(ListedEntry {
+                    name: e.name.clone(),
+                    path: move full,
+                    kind: e.kind,
+                    family,
+                    hidden,
+                })
+            }
+        }
+    }
+    results
+}
+
+// ---------------------------------------------------------------------------
+// Pruebas unitarias y deterministicas con MemFs
+// ---------------------------------------------------------------------------
+
+test "glob_match admite *, ? y evita backtracking exponencial" {
+    assert glob_match("*.jpg", "VIAJE.JPG")
+    assert glob_match("foto_?.png", "foto_7.png")
+    assert !glob_match("foto_?.png", "foto_12.png")
+    assert glob_match("canci?n.mp3", "canción.mp3")
+    assert !glob_match("*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+}
+
+test "matches_query combina varios terminos y comodines" {
+    assert matches_query("informe *.pdf", "Informe_2026.PDF")
+    assert !matches_query("informe *.pdf", "Informe_2026.docx")
+    assert matches_query("viaje", "Mi_Viaje_Verano.heic")
+    assert matches_query("   ", "cualquiera.txt")
+}
+
+test "is_skipped_dir detecta carpetas excluidas sin distinguir mayusculas" {
+    assert is_skipped_dir("node_modules")
+    assert is_skipped_dir(".GIT")
+    assert is_skipped_dir("__pycache__")
+    assert is_skipped_dir("$RECYCLE.BIN")
+    assert is_skipped_dir("System Volume Information")
+    assert !is_skipped_dir("Documentos")
+}
+
+test "list_dir y search_dir funcionan sobre MemFs omitiendo SKIP_DIRS y ocultos" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proyecto/fotos")?
+        std.sys.Fs.make_dir_all("/proyecto/docs")?
+        std.sys.Fs.make_dir_all("/proyecto/node_modules/paquete")?
+        std.sys.Fs.make_dir_all("/proyecto/.git")?
+        std.sys.write_text("/proyecto/.oculto.pdf", "secret")?
+        std.sys.write_text("/proyecto/fotos/verano.heic", "img")?
+        std.sys.write_text("/proyecto/docs/informe.pdf", "pdf")?
+        std.sys.write_text("/proyecto/node_modules/paquete/interno.pdf", "skip")?
+        std.sys.write_text("/proyecto/.git/HEAD", "ref")?
+
+        let visible = list_dir("/proyecto", false)?
+        assert visible.len() == 3
+
+        let all = list_dir("/proyecto", true)?
+        assert all.len() == 5
+
+        let pdfs = search_dir("/proyecto", "*.pdf", false, 100)?
+        assert pdfs.len() == 1
+        assert pdfs[0].name == "informe.pdf"
+        assert pdfs[0].family == .Some(.Pdf)
+
+        let with_hidden = search_dir("/proyecto", "*.pdf", true, 100)?
+        assert with_hidden.len() == 2
+    }
+}
