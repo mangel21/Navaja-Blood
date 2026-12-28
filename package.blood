@@ -2,12 +2,13 @@
 /// Mantiene el nucleo sin FFI, con capacidades minimas explicitas y pruebas deterministicas.
 Package {
     name: "navaja"
-    version: "0.1.0"
+    version: "0.3.0"
     src: "src"
     entry: "navaja.main"
     caps: [.Env, .Fs, .Scheduler, .Stdio]
     test_caps: [.Env, .Fs, .Scheduler, .Stdio]
     deps: [
         Dep { name: "image", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
     ]
 }

@@ -1,0 +1,283 @@
+/// Motor nativo de PDF en Blood puro usando `pkg/pdf` (`caps: []`, sin FFI ni Poppler/MuPDF).
+/// Ofrece inspeccion estructural (`pdf_info`), union de varios documentos (`pdf_merge`) y
+/// extraccion de rangos de paginas (`pdf_extract`) reutilizando `parse_pages` y `unique_path`.
+namespace navaja
+
+/// Errores tipados del motor PDF.
+@derive(Eq, Show)
+pub enum PdfEngineError {
+    EmptyInput
+    Io { kind: std.sys.IoKind, path: str }
+    Pdf { path: str, msg: str }
+    InvalidPages { msg: str }
+}
+
+/// Resumen estructural de un documento PDF validado con `pdf.check_doc`.
+@derive(Eq, Show)
+pub struct PdfInfo {
+    pub path: str
+    pub pages: u64
+    pub bytes: u64
+    pub version_major: u8
+    pub version_minor: u8
+    pub objects: u64
+    pub streams: u64
+    pub valid: bool
+}
+
+/// Resultado de escribir un PDF unido o extraido.
+@derive(Eq, Show)
+pub struct PdfOutcome {
+    pub dst: str
+    pub pages: u64
+    pub before: u64
+    pub after: u64
+}
+
+/// Mensaje legible en espanol para mostrar un `PdfEngineError` en CLI o interfaz.
+pub fn format_pdf_engine_error(e: PdfEngineError) -> str {
+    match e {
+        .EmptyInput => "Se necesita al menos un archivo PDF."
+        .Io { kind, path } => "Error de E/S en «${path}» (${kind})."
+        .Pdf { path, msg } => "PDF invalido en «${path}»: ${msg}"
+        .InvalidPages { msg } => msg.clone()
+    }
+}
+
+priv fn format_page_error(e: PageError) -> str {
+    match e {
+        .EmptyDocument => "El PDF no tiene paginas."
+        .InvalidToken { token } => "No entiendo «${token}» en las paginas."
+        .OutOfRange { token, count } => "Las paginas «${token}» no existen: el PDF tiene ${count}."
+        .NoMatches { spec, count } => "Ninguna pagina coincide con «${spec}» en un PDF de ${count} pagina(s)."
+    }
+}
+
+priv fn ensure_parent_dir(out_path: str) needs { std.sys.Fs } fails { PdfEngineError } {
+    if has_path_sep(out_path) {
+        let dir = parent_dir_of(out_path)
+        if !dir.is_empty() && dir != out_path {
+            try { std.sys.Fs.make_dir_all(dir)? } catch {
+                std.sys.IoError { kind, path } => fail .Io { kind, path }
+            }
+        }
+    }
+}
+
+/// Inspecciona y valida la estructura completa de un archivo PDF (`check_doc`).
+pub fn pdf_info(path: str) -> PdfInfo needs { std.sys.Fs } fails { PdfEngineError } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
+    }
+    let bytes = raw.len()
+    let doc = try { pdf.parse_doc(raw)? } catch {
+        e => fail .Pdf { path: path.clone(), msg: pdf.format_pdf_error(e) }
+    }
+    let summary = try { pdf.check_doc(raw, mut doc)? } catch {
+        e => fail .Pdf { path: path.clone(), msg: pdf.format_pdf_error(e) }
+    }
+    PdfInfo {
+        path: path.clone(),
+        pages: summary.pages,
+        bytes,
+        version_major: summary.version.major,
+        version_minor: summary.version.minor,
+        objects: summary.objects,
+        streams: summary.streams,
+        valid: true,
+    }
+}
+
+/// Une varios archivos PDF en un unico documento de salida usando reserva atomica `unique_path`.
+pub fn pdf_merge(paths: [str], out_path: str, overwrite: bool) -> PdfOutcome needs { std.sys.Fs } fails { PdfEngineError } {
+    if paths.is_empty() {
+        fail .EmptyInput
+    }
+    let w = pdf.Writer.new(65536u64)
+    let total_before: u64 = 0u64
+    let total_pages: u64 = 0u64
+
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let raw: Vec<u8> = try { std.sys.Fs.read(p)? } catch {
+            std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
+        }
+        total_before += raw.len()
+        let doc = try { pdf.parse_doc(raw)? } catch {
+            e => fail .Pdf { path: p.clone(), msg: pdf.format_pdf_error(e) }
+        }
+        let pages = try { pdf.collect_pages(raw, mut doc)? } catch {
+            e => fail .Pdf { path: p.clone(), msg: pdf.format_pdf_error(e) }
+        }
+        let sel = Vec.with_capacity<u64>(pages.len())
+        for k in 0..pages.len() {
+            sel.push(k)
+        }
+        try { pdf.append_doc_pages(mut w, raw, mut doc, pages, sel)? } catch {
+            e => fail .Pdf { path: p.clone(), msg: pdf.format_pdf_error(e) }
+        }
+        total_pages += pages.len()
+    }
+
+    try { pdf.finish_pdf(mut w)? } catch {
+        e => fail .Pdf { path: out_path.clone(), msg: pdf.format_pdf_error(e) }
+    }
+
+    ensure_parent_dir(out_path)?
+    let dst: str = try { unique_path(out_path, overwrite)? } catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
+    }
+    let out_bytes = w.out.into_vec()
+    let after = out_bytes.len()
+    try { std.sys.Fs.write(dst, out_bytes)? } catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
+    }
+    PdfOutcome { dst, pages: total_pages, before: total_before, after }
+}
+
+/// Extrae las paginas indicadas por `page_spec` (compatible con `parse_pages`: `"1-3, 5, 8-"`,
+/// `"impares"`, `"pares"`) en un nuevo documento PDF reservado atomicamente con `unique_path`.
+pub fn pdf_extract(src: str, page_spec: str, out_path: str, overwrite: bool) -> PdfOutcome needs { std.sys.Fs } fails { PdfEngineError } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(src)? } catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
+    }
+    let before = raw.len()
+    let doc = try { pdf.parse_doc(raw)? } catch {
+        e => fail .Pdf { path: src.clone(), msg: pdf.format_pdf_error(e) }
+    }
+    let pages = try { pdf.collect_pages(raw, mut doc)? } catch {
+        e => fail .Pdf { path: src.clone(), msg: pdf.format_pdf_error(e) }
+    }
+    let selected: Vec<u64> = try { parse_pages(page_spec, pages.len())? } catch {
+        e => fail .InvalidPages { msg: format_page_error(e) }
+    }
+
+    let w = pdf.Writer.new(before)
+    try { pdf.append_doc_pages(mut w, raw, mut doc, pages, selected)? } catch {
+        e => fail .Pdf { path: src.clone(), msg: pdf.format_pdf_error(e) }
+    }
+    try { pdf.finish_pdf(mut w)? } catch {
+        e => fail .Pdf { path: out_path.clone(), msg: pdf.format_pdf_error(e) }
+    }
+
+    ensure_parent_dir(out_path)?
+    let dst: str = try { unique_path(out_path, overwrite)? } catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
+    }
+    let out_bytes = w.out.into_vec()
+    let after = out_bytes.len()
+    try { std.sys.Fs.write(dst, out_bytes)? } catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
+    }
+    PdfOutcome { dst, pages: selected.len(), before, after }
+}
+
+// ---------------------------------------------------------------------------
+// Pruebas deterministicas sobre MemFs generando PDFs reales minimos
+// ---------------------------------------------------------------------------
+
+priv fn push_xref_offset(mut out: std.bytes.Bytes, off: u64) {
+    let digits = "${off}"
+    let pad = if digits.len() < 10 { 10 - digits.len() } else { 0 }
+    for _ in 0..pad { out.push_byte('0') }
+    out.push_str(digits)
+    out.push_str(" 00000 n \n")
+}
+
+priv fn make_test_pdf(page_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let offs: Vec<u64> = []
+    out.push_str("%PDF-1.7\n")
+    offs.push(0u64)
+
+    // Obj 1: Catalog
+    offs.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // Obj 2: Pages
+    offs.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Count ")
+    out.push_u64(page_count)
+    out.push_str(" /Kids [ ")
+    for i in 0..page_count {
+        out.push_u64(3u64 + i * 2u64)
+        out.push_str(" 0 R ")
+    }
+    out.push_str("] >>\nendobj\n")
+
+    // Pages + Contents streams
+    for i in 0..page_count {
+        let page_id = 3u64 + i * 2u64
+        let stream_id = page_id + 1u64
+        offs.push(out.len())
+        out.push_u64(page_id)
+        out.push_str(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ")
+        out.push_u64(stream_id)
+        out.push_str(" 0 R >>\nendobj\n")
+
+        let body = "q Q\n"
+        offs.push(out.len())
+        out.push_u64(stream_id)
+        out.push_str(" 0 obj\n<< /Length ")
+        out.push_u64(body.len())
+        out.push_str(" >>\nstream\n")
+        out.push_str(body)
+        out.push_str("endstream\nendobj\n")
+    }
+
+    let xref_off = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(offs.len())
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 1..offs.len() {
+        push_xref_offset(mut out, offs[i])
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(offs.len())
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+test "pdf_info, pdf_merge y pdf_extract operan sobre PDFs reales en MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/docs/out")?
+        std.sys.Fs.write("/docs/a.pdf", make_test_pdf(2u64))?
+        std.sys.Fs.write("/docs/b.pdf", make_test_pdf(3u64))?
+
+        let info_a = pdf_info("/docs/a.pdf")?
+        assert info_a.valid
+        assert info_a.pages == 2u64
+        assert info_a.bytes > 0u64
+        assert info_a.version_major == 1u8 && info_a.version_minor == 7u8
+
+        // Unir a.pdf (2) + b.pdf (3) => 5 paginas
+        let merged = pdf_merge(["/docs/a.pdf", "/docs/b.pdf"], "/docs/out/unido.pdf", false)?
+        assert merged.dst == "/docs/out/unido.pdf"
+        assert merged.pages == 5u64
+        assert merged.after > 0u64
+        let info_m = pdf_info(merged.dst)?
+        assert info_m.valid && info_m.pages == 5u64
+
+        // Segunda union sin overwrite reserva atomicamente "unido (1).pdf"
+        let merged2 = pdf_merge(["/docs/a.pdf", "/docs/b.pdf"], "/docs/out/unido.pdf", false)?
+        assert merged2.dst == "/docs/out/unido (1).pdf"
+
+        // Extraer paginas impares (1, 3, 5) de 5 paginas => 3 paginas
+        let ext = pdf_extract(merged.dst, "1, 3, 5", "/docs/out/impares.pdf", false)?
+        assert ext.dst == "/docs/out/impares.pdf"
+        assert ext.pages == 3u64
+        let info_e = pdf_info(ext.dst)?
+        assert info_e.valid && info_e.pages == 3u64
+
+        // Rango fuera de limites produce InvalidPages
+        let oob = try { let _ = pdf_extract(merged.dst, "1-9", "/docs/out/mal.pdf", true)?; false } catch {
+            PdfEngineError.InvalidPages { .. } => true
+            PdfEngineError.EmptyInput => false
+            PdfEngineError.Io { .. } => false
+            PdfEngineError.Pdf { .. } => false
+        }
+        assert oob
+    }
+}

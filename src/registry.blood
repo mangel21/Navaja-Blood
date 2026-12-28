@@ -71,9 +71,10 @@ pub fn Kind.openable(k: Kind) -> bool {
 
 /// Convierte letras ASCII mayusculas a minusculas preservando el resto de bytes UTF-8.
 pub fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
         let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
         out.push_byte(lo)
     }
@@ -83,11 +84,12 @@ pub fn ascii_lower(s: str) -> str {
 /// Extension en minusculas sin punto inicial (equivalente a `Path(p).suffix.lower().lstrip(".")`).
 /// Devuelve `""` para archivos sin extension o dotfiles sin sufijo (`.gitignore`).
 pub fn ext_of(path: str) -> str {
-    let n = path.len()
+    let bytes: [u8] = path
+    let n = bytes.len()
     let name_start: u64 = 0
     let last_dot: Option<u64> = .None
     for i in 0..n {
-        let b: u8 = path.byte(i)
+        let b: u8 = bytes[i]
         if b == '/' || b == '\\' {
             name_start = i + 1
             last_dot = .None
@@ -101,7 +103,7 @@ pub fn ext_of(path: str) -> str {
     }
     let out = std.bytes.Bytes.with_capacity(n - (dot + 1))
     for i in (dot + 1)..n {
-        let b: u8 = path.byte(i)
+        let b: u8 = bytes[i]
         let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
         out.push_byte(lo)
     }
@@ -128,14 +130,15 @@ priv fn kind_of_lower_ext(ext: view str) -> Option<Kind> {
 /// Clasifica una ruta en su familia de archivo segun su extension.
 /// Ruta rapida sin asignaciones en heap cuando la extension ya esta en minusculas ASCII.
 pub fn kind_of(path: str) -> Option<Kind> {
-    let n = path.len()
+    let bytes: [u8] = path
+    let n = bytes.len()
     if n < 3 { return .None }
     let i = n
     let dot: Option<u64> = .None
     let has_upper = false
     while i > 0 {
         i -= 1
-        let b: u8 = path.byte(i)
+        let b: u8 = bytes[i]
         if b == '.' {
             dot = .Some(i)
             break
@@ -151,7 +154,7 @@ pub fn kind_of(path: str) -> Option<Kind> {
     if d == 0 || d + 1 >= n {
         return .None
     }
-    let prev: u8 = path.byte(d - 1)
+    let prev: u8 = bytes[d - 1]
     if prev == '/' || prev == '\\' {
         return .None
     }

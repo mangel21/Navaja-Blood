@@ -1,5 +1,6 @@
-/// Explorador de archivos: comodines `*` y `?` sin asignaciones en ruta rapida ASCII,
-/// listado tamponado en un solo buffer y busqueda recursiva paralela con `std.tasks.par_map`.
+/// Explorador de archivos: comodines `*` y `?` sobre vistas de bytes (cero asignaciones en ASCII),
+/// listado tamponado pre-reservado, busqueda recursiva paralela con work-stealing dinamico
+/// (`std.tasks.par_map_dynamic`), filtrado instantaneo en memoria y operaciones seguras sobre `Fs`.
 namespace navaja
 
 /// Carpetas omitidas por defecto en la busqueda recursiva de subcarpetas.
@@ -11,24 +12,39 @@ pub const SKIP_DIRS: [str; 5] = [
     "system volume information",
 ]
 
+priv const WIN_RESERVED_NAMES: [str; 22] = [
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]
+
 @inline
 priv fn ascii_low_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32 } else { b }
 }
 
 @inline
-priv fn is_ascii_str(s: str) -> bool {
-    for i in 0..s.len() {
-        if s.byte(i) >= 128 { return false }
+priv fn is_ascii_bytes(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] >= 128 { return false }
     }
     true
 }
 
+@inline
+priv fn is_ascii_str(s: str) -> bool {
+    let bs: [u8] = s
+    is_ascii_bytes(bs)
+}
+
+@inline
 priv fn eq_ascii_ci(a: str, lower_b: str) -> bool {
-    let n = a.len()
-    if n != lower_b.len() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = lower_b
+    let n = ab.len()
+    if n != bb.len() { return false }
     for i in 0..n {
-        if ascii_low_byte(a.byte(i)) != lower_b.byte(i) { return false }
+        if ascii_low_byte(ab[i]) != bb[i] { return false }
     }
     true
 }
@@ -52,17 +68,19 @@ priv fn to_lower_scalars(s: str) -> Vec<u32> {
 
 /// Coincidencia glob sobre bytes ASCII en minuscula (cero asignaciones en heap).
 priv fn glob_match_ascii_low(pat_low: str, text: str) -> bool {
-    let plen = pat_low.len()
-    let tlen = text.len()
+    let pb_all: [u8] = pat_low
+    let tb_all: [u8] = text
+    let plen = pb_all.len()
+    let tlen = tb_all.len()
     let pi: u64 = 0
     let ti: u64 = 0
     let star_pi: u64 = std.u64.MAX
     let star_ti: u64 = 0
 
     while ti < tlen {
-        let tb = ascii_low_byte(text.byte(ti))
+        let tb = ascii_low_byte(tb_all[ti])
         if pi < plen {
-            let pb = pat_low.byte(pi)
+            let pb = pb_all[pi]
             if pb == '?' || pb == tb {
                 pi += 1
                 ti += 1
@@ -83,23 +101,25 @@ priv fn glob_match_ascii_low(pat_low: str, text: str) -> bool {
             return false
         }
     }
-    while pi < plen && pat_low.byte(pi) == '*' {
+    while pi < plen && pb_all[pi] == '*' {
         pi += 1
     }
     pi == plen
 }
 
 priv fn contains_ascii_ci(hay: str, needle_low: str) -> bool {
-    let nlen = needle_low.len()
+    let hb: [u8] = hay
+    let nb: [u8] = needle_low
+    let nlen = nb.len()
     if nlen == 0 { return true }
-    let hlen = hay.len()
+    let hlen = hb.len()
     if nlen > hlen { return false }
-    let first = needle_low.byte(0)
+    let first = nb[0]
     let limit = hlen - nlen
     for i in 0..=limit {
-        if ascii_low_byte(hay.byte(i)) == first {
+        if ascii_low_byte(hb[i]) == first {
             let ok = for j in 1..nlen {
-                if ascii_low_byte(hay.byte(i + j)) != needle_low.byte(j) {
+                if ascii_low_byte(hb[i + j]) != nb[j] {
                     break false
                 }
             } else {
@@ -159,10 +179,11 @@ priv struct CompiledQuery {
 }
 
 priv fn compile_query(query: str) -> CompiledQuery {
+    let qb: [u8] = query
     let terms: Vec<CompiledTerm> = []
     let cur = std.bytes.Bytes.new()
-    for i in 0..query.len() {
-        let b: u8 = query.byte(i)
+    for i in 0..qb.len() {
+        let b: u8 = qb[i]
         if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
             if !cur.is_empty() {
                 let raw = std.text.from_utf8_lossy(cur.view_of())
@@ -222,11 +243,32 @@ pub struct ListedEntry {
     pub hidden: bool
 }
 
+/// Filtra en memoria las entradas de una carpeta por consulta (`*`, `?` o subcadena),
+/// devolviendo los indices que coinciden en menos de 1 ms incluso para miles de entradas.
+pub fn filter_entries(entries: [ListedEntry], query: str) -> Vec<u64> {
+    let q = compile_query(query)
+    if q.terms.is_empty() {
+        let all = Vec.with_capacity<u64>(entries.len())
+        for i in 0..entries.len() {
+            all.push(i)
+        }
+        return all
+    }
+    let out = Vec.with_capacity<u64>(entries.len() / 4 + 16)
+    for i in 0..entries.len() {
+        if matches_compiled(q, entries[i].name) {
+            out.push(i)
+        }
+    }
+    out
+}
+
 @inline
 priv fn entry_is_hidden(e: std.sys.DirEntry) -> bool {
     e.hidden || e.name.starts_with(".")
 }
 
+@inline
 priv fn tag_for_kind(kind: std.sys.FileKind, name: str) -> str {
     match kind {
         .Dir => "DIR"
@@ -242,7 +284,8 @@ priv fn tag_for_kind(kind: std.sys.FileKind, name: str) -> str {
 /// Formatea una carpeta directamente en un buffer de bytes para salida CLI en una sola escritura.
 pub fn format_list_dir_into(dir: str, include_hidden: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.sys.Fs.list(dir)?
-    for e in raw {
+    out.reserve(raw.len() * 28)
+    for e in move raw {
         if !include_hidden && entry_is_hidden(e) { continue }
         out.push_byte('[')
         out.push_str(tag_for_kind(e.kind, e.name))
@@ -253,19 +296,19 @@ pub fn format_list_dir_into(dir: str, include_hidden: bool, mut out: std.bytes.B
 }
 
 /// Lista una carpeta sobre `std.sys.Fs` clasificando cada archivo por familia
-/// (carpetas primero y orden alfabetico insensible a mayusculas).
+/// (carpetas primero y sin clonar entradas al combinar resultados).
 pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.sys.Fs.list(dir)?
     let dirs = Vec.with_capacity<ListedEntry>(raw.len())
     let files = Vec.with_capacity<ListedEntry>(raw.len())
-    for e in raw {
+    for e in move raw {
         let hidden = entry_is_hidden(e)
         if !include_hidden && hidden { continue }
         let is_dir = e.kind is .Dir
         let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
         let full = std.path.join(dir, e.name)
         let entry = ListedEntry {
-            name: e.name.clone(),
+            name: move e.name,
             path: move full,
             kind: e.kind,
             family,
@@ -277,39 +320,35 @@ pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.
             files.push(move entry)
         }
     }
-    let out = Vec.with_capacity<ListedEntry>(dirs.len() + files.len())
-    for d in dirs {
-        out.push(ListedEntry { name: d.name.clone(), path: d.path.clone(), kind: d.kind, family: d.family, hidden: d.hidden })
+    dirs.reserve(files.len())
+    for f in move files {
+        dirs.push(move f)
     }
-    for f in files {
-        out.push(ListedEntry { name: f.name.clone(), path: f.path.clone(), kind: f.kind, family: f.family, hidden: f.hidden })
-    }
-    out
+    dirs
 }
 
 /// Devuelve la carpeta padre de `path`, o el propio `path` si ya esta en la raiz.
 pub fn parent_dir_of(path: str) -> str {
-    let n = path.len()
+    let bytes: [u8] = path
+    let n = bytes.len()
     let end = n
-    while end > 1 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') {
-        if end == 3 && path.byte(1) == ':' { break }
+    while end > 1 && (bytes[end - 1] == '/' || bytes[end - 1] == '\\') {
+        if end == 3 && bytes[1] == ':' { break }
         end -= 1
     }
     let i = end
     while i > 0 {
         i -= 1
-        let b: u8 = path.byte(i)
+        let b: u8 = bytes[i]
         if b == '/' || b == '\\' {
             if i == 0 { return "/" }
-            if i == 2 && path.byte(1) == ':' {
+            if i == 2 && bytes[1] == ':' {
                 let out = std.bytes.Bytes.with_capacity(3)
-                out.push_byte(path.byte(0))
-                out.push_byte(path.byte(1))
-                out.push_byte(path.byte(2))
+                out.push_bytes(bytes[0..3])
                 return std.text.from_utf8_lossy(out.view_of())
             }
             let out = std.bytes.Bytes.with_capacity(i)
-            for j in 0..i { out.push_byte(path.byte(j)) }
+            out.push_bytes(bytes[0..i])
             return std.text.from_utf8_lossy(out.view_of())
         }
     }
@@ -324,7 +363,7 @@ priv fn search_subtree_leaf(start: str, q: CompiledQuery, include_hidden: bool, 
         let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
             std.sys.IoError { .. } => continue
         }
-        for e in entries {
+        for e in move entries {
             let hidden = entry_is_hidden(e)
             if !include_hidden && hidden { continue }
             let is_dir = e.kind is .Dir
@@ -333,7 +372,7 @@ priv fn search_subtree_leaf(start: str, q: CompiledQuery, include_hidden: bool, 
                 let full = std.path.join(cur, e.name)
                 if matched {
                     results.push(ListedEntry {
-                        name: e.name.clone(),
+                        name: move e.name,
                         path: full.clone(),
                         kind: e.kind,
                         family: .None,
@@ -345,7 +384,7 @@ priv fn search_subtree_leaf(start: str, q: CompiledQuery, include_hidden: bool, 
                 let full = std.path.join(cur, e.name)
                 let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
                 results.push(ListedEntry {
-                    name: e.name.clone(),
+                    name: move e.name,
                     path: move full,
                     kind: e.kind,
                     family,
@@ -368,7 +407,7 @@ priv fn expand_one_level(dir: str, q: CompiledQuery, include_hidden: bool, limit
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { .. } => return LevelChunk { hits, subdirs }
     }
-    for e in entries {
+    for e in move entries {
         let hidden = entry_is_hidden(e)
         if !include_hidden && hidden { continue }
         let is_dir = e.kind is .Dir
@@ -377,7 +416,7 @@ priv fn expand_one_level(dir: str, q: CompiledQuery, include_hidden: bool, limit
             let full = std.path.join(dir, e.name)
             if matched {
                 hits.push(ListedEntry {
-                    name: e.name.clone(),
+                    name: move e.name,
                     path: full.clone(),
                     kind: e.kind,
                     family: .None,
@@ -389,7 +428,7 @@ priv fn expand_one_level(dir: str, q: CompiledQuery, include_hidden: bool, limit
             let full = std.path.join(dir, e.name)
             let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
             hits.push(ListedEntry {
-                name: e.name.clone(),
+                name: move e.name,
                 path: move full,
                 kind: e.kind,
                 family,
@@ -400,8 +439,9 @@ priv fn expand_one_level(dir: str, q: CompiledQuery, include_hidden: bool, limit
     LevelChunk { hits, subdirs }
 }
 
-/// Busca entradas en `root` y sus subcarpetas en paralelo (expansion en 2 oleadas con `std.tasks.par_map`),
-/// omitiendo `SKIP_DIRS` y deteniendose al alcanzar `limit` coincidencias.
+/// Busca entradas en `root` y sus subcarpetas en paralelo con work-stealing dinamico
+/// (`std.tasks.par_map_dynamic`), sin barrera intermedia cuando hay >= 4 subcarpetas raiz
+/// y moviendo resultados sin clonar.
 pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let results: Vec<ListedEntry> = []
     if limit == 0 { return results }
@@ -409,7 +449,7 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
     let q = compile_query(query)
     let first = std.sys.Fs.list(root)?
     let frontier: Vec<str> = []
-    for e in first {
+    for e in move first {
         let hidden = entry_is_hidden(e)
         if !include_hidden && hidden { continue }
         let is_dir = e.kind is .Dir
@@ -418,7 +458,7 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
             let full = std.path.join(root, e.name)
             if matched {
                 results.push(ListedEntry {
-                    name: e.name.clone(),
+                    name: move e.name,
                     path: full.clone(),
                     kind: e.kind,
                     family: .None,
@@ -430,7 +470,7 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
             let full = std.path.join(root, e.name)
             let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
             results.push(ListedEntry {
-                name: e.name.clone(),
+                name: move e.name,
                 path: move full,
                 kind: e.kind,
                 family,
@@ -446,22 +486,16 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
     let work_dirs: Vec<str> = []
     if frontier.len() < 16 {
         let rem1 = limit - results.len()
-        let wave1: Vec<LevelChunk> = std.tasks.par_map(frontier, { sub: str =>
+        let wave1: Vec<LevelChunk> = std.tasks.par_map_dynamic(frontier, 1, { sub: str =>
             expand_one_level(sub, q, include_hidden, rem1)
         })
-        for chunk in wave1 {
-            for item in chunk.hits {
+        for chunk in move wave1 {
+            for item in move chunk.hits {
                 if results.len() >= limit { break }
-                results.push(ListedEntry {
-                    name: item.name.clone(),
-                    path: item.path.clone(),
-                    kind: item.kind,
-                    family: item.family,
-                    hidden: item.hidden,
-                })
+                results.push(move item)
             }
-            for d in chunk.subdirs {
-                work_dirs.push(d.clone())
+            for d in move chunk.subdirs {
+                work_dirs.push(move d)
             }
         }
     } else {
@@ -473,23 +507,145 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
     }
 
     let rem = limit - results.len()
-    let chunks: Vec<Vec<ListedEntry>> = std.tasks.par_map(work_dirs, { sub: str =>
+    let tile: u64 = if work_dirs.len() >= 64 { 4 } else { 1 }
+    let chunks: Vec<Vec<ListedEntry>> = std.tasks.par_map_dynamic(work_dirs, tile, { sub: str =>
         search_subtree_leaf(sub, q, include_hidden, rem)
     })
-    for chunk in chunks {
-        for item in chunk {
+    for chunk in move chunks {
+        for item in move chunk {
             if results.len() >= limit { break }
-            results.push(ListedEntry {
-                name: item.name.clone(),
-                path: item.path.clone(),
-                kind: item.kind,
-                family: item.family,
-                hidden: item.hidden,
-            })
+            results.push(move item)
         }
         if results.len() >= limit { break }
     }
     results
+}
+
+// ---------------------------------------------------------------------------
+// Operaciones seguras sobre archivos y carpetas (`std.sys.Fs`)
+// ---------------------------------------------------------------------------
+
+/// Errores tipados para operaciones de creacion, renombrado y borrado seguro.
+@derive(Eq, Show)
+pub enum FileOpError {
+    InvalidName { name: str, reason: str }
+    AlreadyExists { path: str }
+    NotAFile { path: str }
+    Io { kind: std.sys.IoKind, path: str }
+}
+
+priv fn is_win_reserved_stem(name: str) -> bool {
+    let bytes: [u8] = name
+    let dot: u64 = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot == 0 || dot > 4 { return false }
+    let stem = std.bytes.Bytes.with_capacity(dot)
+    for i in 0..dot {
+        stem.push_byte(ascii_low_byte(bytes[i]))
+    }
+    let stem_s = std.text.from_utf8_lossy(stem.view_of())
+    for res in WIN_RESERVED_NAMES {
+        if stem_s == res { return true }
+    }
+    false
+}
+
+/// Valida un nombre de archivo o carpeta (rechaza separadores de ruta, caracteres prohibidos
+/// en Windows, puntos finales y nombres reservados de dispositivo).
+pub fn validate_entry_name(name: str) -> str fails { FileOpError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail .InvalidName { name: name.clone(), reason: "el nombre esta vacio" }
+    }
+    if trimmed == "." || trimmed == ".." {
+        fail .InvalidName { name: trimmed.clone(), reason: "nombre relativo no permitido" }
+    }
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    let last = bytes[n - 1]
+    if last == '.' || last == ' ' {
+        fail .InvalidName { name: trimmed.clone(), reason: "no puede acabar en punto ni espacio" }
+    }
+    for i in 0..n {
+        let b = bytes[i]
+        if b < 32u8 || b == '/' || b == '\\' || b == ':' || b == '*' || b == '?'
+            || b == '"' || b == '<' || b == '>' || b == '|' {
+            fail .InvalidName { name: trimmed.clone(), reason: "contiene caracteres no permitidos" }
+        }
+    }
+    if is_win_reserved_stem(trimmed) {
+        fail .InvalidName { name: trimmed.clone(), reason: "nombre reservado por Windows" }
+    }
+    trimmed.clone()
+}
+
+/// Crea una subcarpeta directa dentro de `parent`, rechazando nombres invalidos o ya existentes.
+pub fn create_dir(parent: str, name: str) -> str needs { std.sys.Fs } fails { FileOpError } {
+    let clean = validate_entry_name(name)?
+    let dst = std.path.join(parent, clean)
+    let exists: bool = try { std.sys.Fs.exists(dst)? } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind, path }
+    }
+    if exists {
+        fail .AlreadyExists { path: dst }
+    }
+    try { std.sys.Fs.create_dir_mode(dst, 0o755u32)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, path } => fail .AlreadyExists { path }
+        std.sys.IoError { kind, path } => fail .Io { kind, path }
+    }
+    dst
+}
+
+priv fn has_path_sep(path: str) -> bool {
+    let bytes: [u8] = path
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' { return true }
+    }
+    false
+}
+
+/// Renombra un archivo o carpeta dentro de su misma carpeta padre, validando `new_name`.
+pub fn rename_entry(path: str, new_name: str) -> str needs { std.sys.Fs } fails { FileOpError } {
+    let clean = validate_entry_name(new_name)?
+    let dst: str = if has_path_sep(path) {
+        std.path.join(parent_dir_of(path), clean)
+    } else {
+        clean.clone()
+    }
+    if dst == path {
+        return dst
+    }
+    let same_ci = ascii_lower(dst) == ascii_lower(path)
+    if !same_ci {
+        let exists: bool = try { std.sys.Fs.exists(dst)? } catch {
+            std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
+        }
+        if exists {
+            fail .AlreadyExists { path: dst }
+        }
+    }
+    try { std.sys.Fs.rename(path, dst)? } catch {
+        std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
+    }
+    dst
+}
+
+/// Elimina un archivo regular (nunca carpetas ni enlaces simbolicos, para evitar borrados recursivos silenciosos).
+pub fn delete_file_safe(path: str) needs { std.sys.Fs } fails { FileOpError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
+    }
+    if !(st.kind is .File) {
+        fail .NotAFile { path: path.clone() }
+    }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -520,7 +676,7 @@ test "is_skipped_dir detecta carpetas excluidas sin distinguir mayusculas" {
     assert !is_skipped_dir("Documentos")
 }
 
-test "list_dir y search_dir_par funcionan sobre MemFs omitiendo SKIP_DIRS y ocultos" {
+test "list_dir, filter_entries y search_dir_par funcionan sobre MemFs omitiendo SKIP_DIRS y ocultos" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/proyecto/fotos")?
         std.sys.Fs.make_dir_all("/proyecto/docs")?
@@ -535,6 +691,10 @@ test "list_dir y search_dir_par funcionan sobre MemFs omitiendo SKIP_DIRS y ocul
         let visible = list_dir("/proyecto", false)?
         assert visible.len() == 3
 
+        let filtered = filter_entries(visible, "fot*")
+        assert filtered.len() == 1
+        assert visible[filtered[0]].name == "fotos"
+
         let all = list_dir("/proyecto", true)?
         assert all.len() == 5
 
@@ -545,5 +705,68 @@ test "list_dir y search_dir_par funcionan sobre MemFs omitiendo SKIP_DIRS y ocul
 
         let with_hidden = search_dir_par("/proyecto", "*.pdf", true, 100)?
         assert with_hidden.len() == 2
+    }
+}
+
+test "create_dir, rename_entry y delete_file_safe validan nombres y protegen carpetas en MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/trabajo")?
+        let created = create_dir("/trabajo", "Facturas 2026")?
+        assert created == "/trabajo/Facturas 2026"
+        assert std.sys.Fs.exists(created)?
+
+        // Rechazar nombres invalidos (separadores, reservados Windows, vacio, punto final)
+        let bad_sep = try { let _ = create_dir("/trabajo", "a/b")?; false } catch {
+            FileOpError.InvalidName { .. } => true
+            FileOpError.AlreadyExists { .. } => false
+            FileOpError.NotAFile { .. } => false
+            FileOpError.Io { .. } => false
+        }
+        assert bad_sep
+
+        let bad_win = try { let _ = create_dir("/trabajo", "CON.txt")?; false } catch {
+            FileOpError.InvalidName { .. } => true
+            FileOpError.AlreadyExists { .. } => false
+            FileOpError.NotAFile { .. } => false
+            FileOpError.Io { .. } => false
+        }
+        assert bad_win
+
+        let bad_dot = try { let _ = create_dir("/trabajo", "carpeta.")?; false } catch {
+            FileOpError.InvalidName { .. } => true
+            FileOpError.AlreadyExists { .. } => false
+            FileOpError.NotAFile { .. } => false
+            FileOpError.Io { .. } => false
+        }
+        assert bad_dot
+
+        // Renombrar archivo y comprobar colisiones
+        std.sys.write_text("/trabajo/borrador.txt", "hola")?
+        std.sys.write_text("/trabajo/ocupado.txt", "ya")?
+        let renamed = rename_entry("/trabajo/borrador.txt", "final.txt")?
+        assert renamed == "/trabajo/final.txt"
+        assert std.sys.Fs.exists("/trabajo/final.txt")?
+        assert !std.sys.Fs.exists("/trabajo/borrador.txt")?
+
+        let dup = try { let _ = rename_entry("/trabajo/final.txt", "ocupado.txt")?; false } catch {
+            FileOpError.AlreadyExists { .. } => true
+            FileOpError.InvalidName { .. } => false
+            FileOpError.NotAFile { .. } => false
+            FileOpError.Io { .. } => false
+        }
+        assert dup
+
+        // delete_file_safe borra archivos regulares pero rechaza carpetas
+        delete_file_safe("/trabajo/final.txt")?
+        assert !std.sys.Fs.exists("/trabajo/final.txt")?
+
+        let refuse_dir = try { delete_file_safe("/trabajo/Facturas 2026")?; false } catch {
+            FileOpError.NotAFile { .. } => true
+            FileOpError.InvalidName { .. } => false
+            FileOpError.AlreadyExists { .. } => false
+            FileOpError.Io { .. } => false
+        }
+        assert refuse_dir
+        assert std.sys.Fs.exists("/trabajo/Facturas 2026")?
     }
 }

@@ -1,22 +1,109 @@
-/// Aplicacion de escritorio nativa de Navaja en Blood (Direct3D 12 + DirectWrite, sin WebView2).
-/// Conectada al nucleo real de `navaja` (`list_dir`, `search_dir_par`, `convert_batch_par`,
-/// `human_size`, `size_change`) y a los dialogos/portapapeles nativos de Windows (`ui.desktop`).
+/// Aplicacion de escritorio nativa de Navaja v0.3 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
+/// Conectada al nucleo real de `navaja` (`explorer`, `image_engine`, `pdf_engine`, `registry`, `jobs`)
+/// y a los dialogos/portapapeles nativos de Windows (`ui.desktop`).
+/// Incluye lista virtualizada (`ui.View.list` + `ui.ListAt`), pestanas de carpeta, filtro instantaneo
+/// en memoria, multiseleccion, operaciones seguras de archivo, motor PDF puro y 4 temas de DESIGN.md.
 namespace navaja.ui_spike
 
-// Paleta estrictamente monocroma de Navaja (DESIGN.md -> tema Negro).
-priv fn c_bg() -> ui.Color { ui.Color.from_rgb(0x0b0b0cu32, 1.0) }
-priv fn c_rail() -> ui.Color { ui.Color.from_rgb(0x0e0e0fu32, 1.0) }
-priv fn c_panel() -> ui.Color { ui.Color.from_rgb(0x111112u32, 1.0) }
-priv fn c_raise() -> ui.Color { ui.Color.from_rgb(0x18181au32, 1.0) }
-priv fn c_raise_2() -> ui.Color { ui.Color.from_rgb(0x202023u32, 1.0) }
-priv fn c_line() -> ui.Color { ui.Color.from_rgb(0x222225u32, 1.0) }
-priv fn c_line_2() -> ui.Color { ui.Color.from_rgb(0x333337u32, 1.0) }
-priv fn c_fg() -> ui.Color { ui.Color.from_rgb(0xededebu32, 1.0) }
-priv fn c_fg_2() -> ui.Color { ui.Color.from_rgb(0xa8a8a4u32, 1.0) }
-priv fn c_fg_3() -> ui.Color { ui.Color.from_rgb(0x82827du32, 1.0) }
-priv fn c_paper() -> ui.Color { ui.Color.from_rgb(0xf2f2efu32, 1.0) }
-priv fn c_ok() -> ui.Color { ui.Color.from_rgb(0x63c993u32, 1.0) }
-priv fn c_err() -> ui.Color { ui.Color.from_rgb(0xff7a6eu32, 1.0) }
+// ---------------------------------------------------------------------------
+// Paleta y 4 temas oficiales de DESIGN.md (Negro, Grafito, Claro, Crema)
+// ---------------------------------------------------------------------------
+
+priv const THEME_NEGRO: u64 = 0u64
+priv const THEME_GRAFITO: u64 = 1u64
+priv const THEME_CLARO: u64 = 2u64
+priv const THEME_CREMA: u64 = 3u64
+const THEME_NAMES: [str; 4] = ["Negro", "Grafito", "Claro", "Crema"]
+
+priv struct Palette {
+    bg: ui.Color
+    rail: ui.Color
+    panel: ui.Color
+    raise: ui.Color
+    raise_2: ui.Color
+    line: ui.Color
+    line_2: ui.Color
+    fg: ui.Color
+    fg_2: ui.Color
+    fg_3: ui.Color
+    paper: ui.Color
+    ink: ui.Color
+    ok: ui.Color
+    err: ui.Color
+}
+
+priv fn palette_for(theme: u64) -> Palette {
+    if theme == THEME_GRAFITO {
+        return Palette {
+            bg: ui.Color.from_rgb(0x1c2128u32, 1.0),
+            rail: ui.Color.from_rgb(0x1e232au32, 1.0),
+            panel: ui.Color.from_rgb(0x22272eu32, 1.0),
+            raise: ui.Color.from_rgb(0x2d333bu32, 1.0),
+            raise_2: ui.Color.from_rgb(0x353c45u32, 1.0),
+            line: ui.Color.from_rgb(0x30363du32, 1.0),
+            line_2: ui.Color.from_rgb(0x444c56u32, 1.0),
+            fg: ui.Color.from_rgb(0xcdd9e5u32, 1.0),
+            fg_2: ui.Color.from_rgb(0xadbac7u32, 1.0),
+            fg_3: ui.Color.from_rgb(0x768390u32, 1.0),
+            paper: ui.Color.from_rgb(0xcdd9e5u32, 1.0),
+            ink: ui.Color.from_rgb(0x1c2128u32, 1.0),
+            ok: ui.Color.from_rgb(0x57ab5au32, 1.0),
+            err: ui.Color.from_rgb(0xe5534bu32, 1.0),
+        }
+    }
+    if theme == THEME_CLARO {
+        return Palette {
+            bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+            rail: ui.Color.from_rgb(0xf6f8fau32, 1.0),
+            panel: ui.Color.from_rgb(0xf6f8fau32, 1.0),
+            raise: ui.Color.from_rgb(0xeaeef2u32, 1.0),
+            raise_2: ui.Color.from_rgb(0xdfe4eau32, 1.0),
+            line: ui.Color.from_rgb(0xd8dee4u32, 1.0),
+            line_2: ui.Color.from_rgb(0xd0d7deu32, 1.0),
+            fg: ui.Color.from_rgb(0x1f2328u32, 1.0),
+            fg_2: ui.Color.from_rgb(0x424a53u32, 1.0),
+            fg_3: ui.Color.from_rgb(0x656d76u32, 1.0),
+            paper: ui.Color.from_rgb(0x1f2328u32, 1.0),
+            ink: ui.Color.from_rgb(0xffffffu32, 1.0),
+            ok: ui.Color.from_rgb(0x1a7f37u32, 1.0),
+            err: ui.Color.from_rgb(0xd1242fu32, 1.0),
+        }
+    }
+    if theme == THEME_CREMA {
+        return Palette {
+            bg: ui.Color.from_rgb(0xfffcf0u32, 1.0),
+            rail: ui.Color.from_rgb(0xf2f0e5u32, 1.0),
+            panel: ui.Color.from_rgb(0xf2f0e5u32, 1.0),
+            raise: ui.Color.from_rgb(0xe6e4d9u32, 1.0),
+            raise_2: ui.Color.from_rgb(0xdad8ceu32, 1.0),
+            line: ui.Color.from_rgb(0xe6e4d9u32, 1.0),
+            line_2: ui.Color.from_rgb(0xdad8ceu32, 1.0),
+            fg: ui.Color.from_rgb(0x100f0fu32, 1.0),
+            fg_2: ui.Color.from_rgb(0x403e3cu32, 1.0),
+            fg_3: ui.Color.from_rgb(0x6f6e69u32, 1.0),
+            paper: ui.Color.from_rgb(0x1c1b1au32, 1.0),
+            ink: ui.Color.from_rgb(0xfffcf0u32, 1.0),
+            ok: ui.Color.from_rgb(0x66800bu32, 1.0),
+            err: ui.Color.from_rgb(0xaf3029u32, 1.0),
+        }
+    }
+    Palette {
+        bg: ui.Color.from_rgb(0x0b0b0cu32, 1.0),
+        rail: ui.Color.from_rgb(0x0e0e0fu32, 1.0),
+        panel: ui.Color.from_rgb(0x111112u32, 1.0),
+        raise: ui.Color.from_rgb(0x18181au32, 1.0),
+        raise_2: ui.Color.from_rgb(0x202023u32, 1.0),
+        line: ui.Color.from_rgb(0x222225u32, 1.0),
+        line_2: ui.Color.from_rgb(0x333337u32, 1.0),
+        fg: ui.Color.from_rgb(0xededebu32, 1.0),
+        fg_2: ui.Color.from_rgb(0xa8a8a4u32, 1.0),
+        fg_3: ui.Color.from_rgb(0x949490u32, 1.0),
+        paper: ui.Color.from_rgb(0xf2f2efu32, 1.0),
+        ink: ui.Color.from_rgb(0x0b0b0cu32, 1.0),
+        ok: ui.Color.from_rgb(0x63c993u32, 1.0),
+        err: ui.Color.from_rgb(0xff7a6eu32, 1.0),
+    }
+}
 
 const TARGETS: [str; 6] = ["jpg", "png", "webp", "bmp", "qoi", "gif"]
 const TARGET_LABELS: [str; 6] = ["JPG", "PNG", "WEBP", "BMP", "QOI", "GIF"]
@@ -25,15 +112,22 @@ const QUALITY_LABELS: [str; 3] = ["70%", "85%", "95%"]
 const MAX_SIDES: [u32; 3] = [0u32, 1920u32, 1280u32]
 const MAX_SIDE_LABELS: [str; 3] = ["Original", "1920 px", "1280 px"]
 
-priv const VIEW_CONVERT: u64 = 0u64
-priv const VIEW_FILES: u64 = 1u64
-priv const MAX_VISIBLE_ROWS: u64 = 250u64
+priv const VIEW_FILES: u64 = 0u64
+priv const VIEW_CONVERT: u64 = 1u64
+priv const VIEW_PDF: u64 = 2u64
+priv const FILE_ROW_H: f32 = 38.0
+priv const VLIST_WINDOW_ROWS: u64 = 36u64
 
 @derive(Eq)
 enum Msg {
     ToggleRail
     SelectView(u64)
-    // Archivos
+    SelectTheme(u64)
+    CycleTheme
+    // Pestanas y explorador
+    NewTab
+    SelectTab(u64)
+    CloseTab(u64)
     OpenFolder(str)
     GoUp
     ReloadDir
@@ -42,11 +136,26 @@ enum Msg {
     SetQuery(str)
     RunSearch
     ClearSearch
-    SelectEntry(u64)
+    ScrollFiles(f32)
+    SelectRow(u64)
+    ToggleCheck(u64)
+    ClearChecks
     EnterSelectedDir
+    SendSelectionToConvert
+    SendSelectionToPdf
+    CopySelection
     QueueSelectedEntry
+    SendSelectedToPdf
     CopySelectedEntry
     RevealSelectedEntry
+    // Operaciones seguras de archivo
+    SetNewDirName(str)
+    CreateDir
+    SetRenameName(str)
+    RenameSelected
+    RequestDeleteSelected
+    ConfirmDeleteFile
+    CancelDeleteFile
     // Convertir
     PickPhotos
     PasteClipboardFiles
@@ -62,6 +171,38 @@ enum Msg {
     RunConvert
     CopyResults
     RevealFirstResult
+    // PDF puro
+    PickPdfs
+    PasteClipboardPdfs
+    ClearPdfQueue
+    SelectPdfItem(u64)
+    RemovePdfItem(u64)
+    MovePdfUp(u64)
+    MovePdfDown(u64)
+    SetPdfPageSpec(str)
+    PickPdfOutDir
+    ResetPdfOutDir
+    TogglePdfOverwrite
+    RunPdfMerge
+    RunPdfExtract
+    CopyPdfResult
+    RevealPdfResult
+}
+
+priv struct FolderTab {
+    title: str = "Inicio"
+    dir: str = "."
+    include_hidden: bool = false
+    query: str = ""
+    search_mode: bool = false
+    entries: Vec<navaja.ListedEntry> = []
+    filtered_ix: Vec<u64> = []
+    checked: Vec<bool> = []
+    checked_count: u64 = 0u64
+    selected_row: Option<u64> = .None
+    scroll_y: f32 = 0.0
+    summary: str = ""
+    error: str = ""
 }
 
 priv struct QueueItem {
@@ -74,21 +215,30 @@ priv struct QueueItem {
     summary: str = ""
 }
 
+priv struct PdfItem {
+    path: str
+    name: str
+    pages: u64
+    bytes: u64
+    version: str
+    valid: bool
+    error: str
+}
+
 priv struct State {
     view: u64 = VIEW_FILES
+    theme: u64 = THEME_NEGRO
     rail_collapsed: bool = false
-    // Explorador real
-    current_dir: str = "."
     home_dir: str = ""
-    include_hidden: bool = false
-    query: str = ""
-    search_mode: bool = false
-    entries: Vec<navaja.ListedEntry> = []
-    selected_entry: Option<u64> = .None
+    // Pestanas de Archivos
+    tabs: Vec<FolderTab> = []
+    active_tab: u64 = 0u64
     selected_stat_size: Option<u64> = .None
-    dir_summary: str = ""
-    dir_error: str = ""
-    // Conversor real
+    // Operaciones de archivo en el inspector
+    new_dir_name: str = ""
+    rename_name: str = ""
+    confirm_delete_path: Option<str> = .None
+    // Conversor de imagenes
     queue: Vec<QueueItem> = []
     selected_queue: Option<u64> = .None
     target_ix: u64 = 0u64
@@ -98,8 +248,23 @@ priv struct State {
     overwrite: bool = false
     batch_summary: str = "Añade fotos o selecciona desde Archivos"
     batch_error: bool = false
+    // Motor PDF puro
+    pdf_queue: Vec<PdfItem> = []
+    selected_pdf: Option<u64> = .None
+    pdf_page_spec: str = "1-3"
+    pdf_out_dir: str = ""
+    pdf_overwrite: bool = false
+    pdf_summary: str = "Añade PDFs para unir o extraer páginas"
+    pdf_error: bool = false
+    pdf_last_dst: str = ""
+    // Aviso breve inferior
     toast: str = ""
+    toast_error: bool = false
 }
+
+// ---------------------------------------------------------------------------
+// Utilidades puras
+// ---------------------------------------------------------------------------
 
 priv fn fmt_ms(elapsed_ns: u64) -> str {
     let tenths = (elapsed_ns + 50_000u64) / 100_000u64
@@ -109,56 +274,125 @@ priv fn fmt_ms(elapsed_ns: u64) -> str {
 }
 
 priv fn leaf_name(path: str) -> str {
-    let n = path.len()
+    let bytes: [u8] = path
+    let n = bytes.len()
+    let end = n
+    while end > 1u64 && (bytes[end - 1u64] == '/' || bytes[end - 1u64] == '\\') {
+        end -= 1u64
+    }
     let start: u64 = 0u64
-    for i in 0..n {
-        let b: u8 = path.byte(i)
+    for i in 0..end {
+        let b: u8 = bytes[i]
         if b == '/' || b == '\\' {
             start = i + 1u64
         }
     }
-    let out = std.bytes.Bytes.with_capacity(n - start)
-    for i in start..n {
-        out.push_byte(path.byte(i))
+    if start >= end { return path.clone() }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(bytes[start..end])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn stem_of_name(name: str) -> str {
+    let bytes: [u8] = name
+    let n = bytes.len()
+    let dot: u64 = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == '.' {
+            if i > 0u64 { dot = i }
+            break
+        }
     }
+    let out = std.bytes.Bytes.with_capacity(dot)
+    out.push_bytes(bytes[0..dot])
     std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn ascii_upper(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
         let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
         out.push_byte(up)
     }
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn load_dir(mut s: State, dir: str) needs { std.sys.Fs } {
-    let t0 = std.perf.now_ns()
-    let listed: Vec<navaja.ListedEntry> = try {
-        navaja.list_dir(dir, s.include_hidden)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            s.dir_error = "No se pudo abrir la carpeta (${kind})"
-            return
+priv fn entry_badge(e: navaja.ListedEntry) -> str {
+    match e.kind {
+        .Dir => "DIR"
+        .Symlink => "LINK"
+        .Other => "OTRO"
+        .File => match e.family {
+            .Some(k) => k.label()
+            .None => "Archivo"
         }
     }
-    let dt = std.perf.now_ns() - t0
-    s.current_dir = dir.clone()
-    s.entries = move listed
-    s.search_mode = false
-    s.dir_error = ""
-    s.selected_entry = if s.entries.len() > 0u64 { .Some(0u64) } else { .None }
-    refresh_selected_stat(mut s)
-    s.dir_summary = "${s.entries.len()} elementos · ${fmt_ms(dt)}"
 }
 
-priv fn refresh_selected_stat(mut s: State) needs { std.sys.Fs } {
+priv fn format_file_op_error(e: navaja.FileOpError) -> str {
+    match e {
+        .InvalidName { reason, .. } => "Nombre inválido: ${reason}"
+        .AlreadyExists { .. } => "Ya existe un elemento con ese nombre"
+        .NotAFile { .. } => "Solo se pueden eliminar archivos regulares"
+        .Io { kind, .. } => "Error de archivo (${kind})"
+    }
+}
+
+priv fn set_toast(mut s: State, msg: str, is_err: bool) {
+    s.toast = msg.clone()
+    s.toast_error = is_err
+}
+
+priv fn compute_list_at(total: u64, scroll_y: f32) -> ui.ListAt {
+    if total == 0u64 {
+        return ui.ListAt.none()
+    }
+    let clamped_y = if scroll_y < 0.0 { 0.0 } else { scroll_y }
+    let anchor_raw = (clamped_y / FILE_ROW_H).to_u64()
+    let anchor = if anchor_raw >= total { total - 1u64 } else { anchor_raw }
+    let first = if anchor > 2u64 { anchor - 2u64 } else { 0u64 }
+    let end_raw = anchor + VLIST_WINDOW_ROWS
+    let end = if end_raw > total { total } else { end_raw }
+    let top = (anchor.to_f32() * FILE_ROW_H) - clamped_y
+    ui.ListAt { first, end, anchor, top, sticky: .None, count: total }
+}
+
+// ---------------------------------------------------------------------------
+// Estado de pestanas del explorador
+// ---------------------------------------------------------------------------
+
+priv fn ensure_tab(mut s: State) {
+    if s.tabs.is_empty() {
+        s.tabs.push(FolderTab {})
+        s.active_tab = 0u64
+    } else if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1u64
+    }
+}
+
+priv fn selected_entry_ix(tab: FolderTab) -> Option<u64> {
+    let .Some(row) = tab.selected_row else { return .None }
+    if row >= tab.filtered_ix.len() { return .None }
+    let ix = tab.filtered_ix[row]
+    if ix >= tab.entries.len() { return .None }
+    .Some(ix)
+}
+
+priv fn sync_inspector_from_selection(mut s: State) needs { std.sys.Fs } {
     s.selected_stat_size = .None
-    let .Some(ix) = s.selected_entry else { return }
-    if ix >= s.entries.len() { return }
-    let e = s.entries[ix]
+    s.confirm_delete_path = .None
+    ensure_tab(mut s)
+    let t = s.active_tab
+    let .Some(ix) = selected_entry_ix(s.tabs[t]) else {
+        s.rename_name = ""
+        return
+    }
+    let e = s.tabs[t].entries[ix]
+    s.rename_name = e.name.clone()
     if !(e.kind is .File) { return }
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.path)?) } catch {
         std.sys.IoError { .. } => .None
@@ -167,6 +401,86 @@ priv fn refresh_selected_stat(mut s: State) needs { std.sys.Fs } {
         s.selected_stat_size = .Some(info.len)
     }
 }
+
+priv fn apply_live_filter(mut s: State) needs { std.sys.Fs } {
+    ensure_tab(mut s)
+    let t = s.active_tab
+    let t0 = std.perf.now_ns()
+    let total = s.tabs[t].entries.len()
+    let indices = navaja.filter_entries(s.tabs[t].entries, s.tabs[t].query)
+    let dt = std.perf.now_ns() - t0
+    let shown = indices.len()
+    s.tabs[t].filtered_ix = move indices
+    s.tabs[t].scroll_y = 0.0
+    s.tabs[t].selected_row = if shown > 0u64 { .Some(0u64) } else { .None }
+    let q_trim = s.tabs[t].query.trim()
+    if q_trim.is_empty() {
+        s.tabs[t].summary = "${total} elementos"
+    } else {
+        s.tabs[t].summary = "${shown}/${total} filtrados · ${fmt_ms(dt)}"
+    }
+    sync_inspector_from_selection(mut s)
+}
+
+priv fn load_dir_in_tab(mut s: State, tab_ix: u64, dir: str) needs { std.sys.Fs } {
+    ensure_tab(mut s)
+    if tab_ix >= s.tabs.len() { return }
+    let t0 = std.perf.now_ns()
+    let include_hidden = s.tabs[tab_ix].include_hidden
+    let listed: Vec<navaja.ListedEntry> = try {
+        navaja.list_dir(dir, include_hidden)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.tabs[tab_ix].error = "No se pudo abrir la carpeta (${kind})"
+            return
+        }
+    }
+    let dt = std.perf.now_ns() - t0
+    let n = listed.len()
+    let all_ix = Vec.with_capacity<u64>(n)
+    for i in 0..n { all_ix.push(i) }
+    s.tabs[tab_ix].dir = dir.clone()
+    s.tabs[tab_ix].title = leaf_name(dir)
+    s.tabs[tab_ix].entries = move listed
+    s.tabs[tab_ix].filtered_ix = move all_ix
+    s.tabs[tab_ix].checked = Vec.filled<bool>(n, false)
+    s.tabs[tab_ix].checked_count = 0u64
+    s.tabs[tab_ix].search_mode = false
+    s.tabs[tab_ix].query = ""
+    s.tabs[tab_ix].scroll_y = 0.0
+    s.tabs[tab_ix].error = ""
+    s.tabs[tab_ix].selected_row = if n > 0u64 { .Some(0u64) } else { .None }
+    s.tabs[tab_ix].summary = "${n} elementos · ${fmt_ms(dt)}"
+    if tab_ix == s.active_tab {
+        sync_inspector_from_selection(mut s)
+    }
+}
+
+priv fn collect_checked_paths(tab: FolderTab) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = if tab.checked.len() < tab.entries.len() { tab.checked.len() } else { tab.entries.len() }
+    for i in 0..n {
+        if tab.checked[i] {
+            out.push(tab.entries[i].path.clone())
+        }
+    }
+    out
+}
+
+priv fn collect_checked_files(tab: FolderTab) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = if tab.checked.len() < tab.entries.len() { tab.checked.len() } else { tab.entries.len() }
+    for i in 0..n {
+        if tab.checked[i] && tab.entries[i].kind is .File {
+            out.push(tab.entries[i].path.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Colas de Convertir y PDF
+// ---------------------------------------------------------------------------
 
 priv fn queue_contains(queue: [QueueItem], path: str) -> bool {
     for item in queue {
@@ -201,6 +515,49 @@ priv fn add_paths_to_queue(mut s: State, paths: [str]) -> u64 needs { std.sys.Fs
     added
 }
 
+priv fn pdf_queue_contains(queue: [PdfItem], path: str) -> bool {
+    for item in queue {
+        if item.path == path { return true }
+    }
+    false
+}
+
+priv fn add_paths_to_pdf_queue(mut s: State, paths: [str]) -> u64 needs { std.sys.Fs } {
+    let added: u64 = 0u64
+    for p in paths {
+        if navaja.ext_of(p) != "pdf" { continue }
+        if pdf_queue_contains(s.pdf_queue, p) { continue }
+        let item: PdfItem = try {
+            let info = navaja.pdf_info(p)?
+            PdfItem {
+                path: p.clone(),
+                name: leaf_name(p),
+                pages: info.pages,
+                bytes: info.bytes,
+                version: "PDF ${info.version_major}.${info.version_minor}",
+                valid: info.valid,
+                error: "",
+            }
+        } catch {
+            e => PdfItem {
+                path: p.clone(),
+                name: leaf_name(p),
+                pages: 0u64,
+                bytes: 0u64,
+                version: "PDF",
+                valid: false,
+                error: navaja.format_pdf_engine_error(e),
+            }
+        }
+        s.pdf_queue.push(move item)
+        added += 1u64
+    }
+    if s.pdf_queue.len() > 0u64 && s.selected_pdf is .None {
+        s.selected_pdf = .Some(0u64)
+    }
+    added
+}
+
 priv fn initial_state() -> State needs { std.sys.Env, std.sys.Fs } {
     let home: str = match std.sys.Env.var("USERPROFILE") {
         .Some(v) => v
@@ -214,149 +571,356 @@ priv fn initial_state() -> State needs { std.sys.Env, std.sys.Fs } {
         let has_desk: bool = try { std.sys.Fs.exists(desk)? } catch { std.sys.IoError { .. } => false }
         if has_desk { desk } else { home.clone() }
     }
-    let s = State { home_dir: home }
-    load_dir(mut s, start_dir)
+    let s = State { home_dir: home, tabs: [FolderTab {}], active_tab: 0u64 }
+    load_dir_in_tab(mut s, 0u64, start_dir)
     s
 }
 
-priv fn entry_badge(e: navaja.ListedEntry) -> str {
-    match e.kind {
-        .Dir => "DIR"
-        .Symlink => "LINK"
-        .Other => "OTRO"
-        .File => match e.family {
-            .Some(k) => k.label()
-            .None => "Archivo"
-        }
-    }
-}
+// ---------------------------------------------------------------------------
+// Maquina de estado (`on_action`)
+// ---------------------------------------------------------------------------
 
 priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
     s.toast = ""
+    s.toast_error = false
+    ensure_tab(mut s)
+    let t = s.active_tab
+
     match move msg {
         .ToggleRail => s.rail_collapsed = !s.rail_collapsed
-        .SelectView(v) => s.view = v
+        .SelectView(v) => {
+            if v <= VIEW_PDF { s.view = v }
+        }
+        .SelectTheme(th) => {
+            if th <= THEME_CREMA {
+                s.theme = th
+                set_toast(mut s, "Tema: ${THEME_NAMES[th]}", false)
+            }
+        }
+        .CycleTheme => {
+            s.theme = (s.theme + 1u64) % 4u64
+            set_toast(mut s, "Tema: ${THEME_NAMES[s.theme]}", false)
+        }
 
+        // --- Pestanas y Archivos ---
+        .NewTab => {
+            let cur_dir = s.tabs[t].dir.clone()
+            let new_ix = s.tabs.len()
+            s.tabs.push(FolderTab { include_hidden: s.tabs[t].include_hidden })
+            s.active_tab = new_ix
+            load_dir_in_tab(mut s, new_ix, cur_dir)
+            s.view = VIEW_FILES
+        }
+        .SelectTab(ix) => {
+            if ix < s.tabs.len() {
+                s.active_tab = ix
+                s.view = VIEW_FILES
+                sync_inspector_from_selection(mut s)
+            }
+        }
+        .CloseTab(ix) => {
+            if s.tabs.len() > 1u64 && ix < s.tabs.len() {
+                let kept: Vec<FolderTab> = []
+                let old_tabs = move s.tabs
+                let idx: u64 = 0u64
+                for tab in move old_tabs {
+                    if idx != ix { kept.push(move tab) }
+                    idx += 1u64
+                }
+                s.tabs = move kept
+                if s.active_tab >= s.tabs.len() {
+                    s.active_tab = s.tabs.len() - 1u64
+                } else if ix < s.active_tab {
+                    s.active_tab -= 1u64
+                }
+                sync_inspector_from_selection(mut s)
+            }
+        }
         .OpenFolder(dir) => {
             s.view = VIEW_FILES
-            load_dir(mut s, dir)
+            load_dir_in_tab(mut s, t, dir)
         }
         .GoUp => {
-            let parent = navaja.parent_dir_of(s.current_dir)
-            load_dir(mut s, parent)
+            let parent = navaja.parent_dir_of(s.tabs[t].dir)
+            load_dir_in_tab(mut s, t, parent)
         }
-        .ReloadDir => load_dir(mut s, s.current_dir.clone())
+        .ReloadDir => {
+            let d = s.tabs[t].dir.clone()
+            load_dir_in_tab(mut s, t, d)
+        }
         .PickFolder => {
             let picked: Option<Vec<str>> = try {
                 ui.desktop.open_files(ui.desktop.OpenFileOptions {
                     title: .Some("Elegir carpeta"),
-                    directory: .Some(s.current_dir.clone()),
+                    directory: .Some(s.tabs[t].dir.clone()),
                     can_choose_files: false,
                     can_choose_directories: true,
                     allows_multiple: false,
                 })?
             } catch {
                 e => {
-                    s.toast = "Diálogo no disponible (${e})"
+                    set_toast(mut s, "Diálogo no disponible (${e})", true)
                     .None
                 }
             }
             if picked is .Some(dirs) && dirs.len() > 0u64 {
-                load_dir(mut s, dirs[0])
+                load_dir_in_tab(mut s, t, dirs[0])
             }
         }
         .ToggleHidden => {
-            s.include_hidden = !s.include_hidden
-            load_dir(mut s, s.current_dir.clone())
+            s.tabs[t].include_hidden = !s.tabs[t].include_hidden
+            let d = s.tabs[t].dir.clone()
+            load_dir_in_tab(mut s, t, d)
         }
-        .SetQuery(q) => s.query = move q
+        .SetQuery(q) => {
+            s.tabs[t].query = move q
+            if !s.tabs[t].search_mode {
+                apply_live_filter(mut s)
+            }
+        }
         .RunSearch => {
-            let q = s.query.trim()
+            let q = s.tabs[t].query.trim()
             if q.is_empty() {
-                load_dir(mut s, s.current_dir.clone())
+                let d = s.tabs[t].dir.clone()
+                load_dir_in_tab(mut s, t, d)
             } else {
                 let t0 = std.perf.now_ns()
                 let hits: Vec<navaja.ListedEntry> = try {
-                    navaja.search_dir_par(s.current_dir, q, s.include_hidden, 500u64)?
+                    navaja.search_dir_par(s.tabs[t].dir, q, s.tabs[t].include_hidden, 1000u64)?
                 } catch {
                     std.sys.IoError { kind, .. } => {
-                        s.dir_error = "Error al buscar (${kind})"
+                        s.tabs[t].error = "Error al buscar (${kind})"
                         return move cmds
                     }
                 }
                 let dt = std.perf.now_ns() - t0
-                s.entries = move hits
-                s.search_mode = true
-                s.dir_error = ""
-                s.selected_entry = if s.entries.len() > 0u64 { .Some(0u64) } else { .None }
-                refresh_selected_stat(mut s)
-                s.dir_summary = "${s.entries.len()} resultados para «${q}» · ${fmt_ms(dt)}"
+                let n = hits.len()
+                let all_ix = Vec.with_capacity<u64>(n)
+                for i in 0..n { all_ix.push(i) }
+                s.tabs[t].entries = move hits
+                s.tabs[t].filtered_ix = move all_ix
+                s.tabs[t].checked = Vec.filled<bool>(n, false)
+                s.tabs[t].checked_count = 0u64
+                s.tabs[t].search_mode = true
+                s.tabs[t].scroll_y = 0.0
+                s.tabs[t].error = ""
+                s.tabs[t].selected_row = if n > 0u64 { .Some(0u64) } else { .None }
+                s.tabs[t].summary = "${n} resultados en subcarpetas · ${fmt_ms(dt)}"
+                sync_inspector_from_selection(mut s)
             }
         }
         .ClearSearch => {
-            s.query = ""
-            load_dir(mut s, s.current_dir.clone())
+            s.tabs[t].query = ""
+            if s.tabs[t].search_mode {
+                let d = s.tabs[t].dir.clone()
+                load_dir_in_tab(mut s, t, d)
+            } else {
+                apply_live_filter(mut s)
+            }
         }
-        .SelectEntry(ix) => {
-            if ix < s.entries.len() {
-                let same = s.selected_entry == .Some(ix)
-                if same && s.entries[ix].kind is .Dir {
-                    let next_dir = s.entries[ix].path.clone()
-                    load_dir(mut s, next_dir)
+        .ScrollFiles(dy) => {
+            let count = s.tabs[t].filtered_ix.len()
+            let total_h = count.to_f32() * FILE_ROW_H
+            let max_y = if total_h > 360.0 { total_h - 360.0 } else { 0.0 }
+            let next = s.tabs[t].scroll_y + dy
+            s.tabs[t].scroll_y = if next < 0.0 { 0.0 } else if next > max_y { max_y } else { next }
+        }
+        .SelectRow(row) => {
+            if row < s.tabs[t].filtered_ix.len() {
+                let same = s.tabs[t].selected_row == .Some(row)
+                let ix = s.tabs[t].filtered_ix[row]
+                if same && s.tabs[t].entries[ix].kind is .Dir {
+                    let next_dir = s.tabs[t].entries[ix].path.clone()
+                    load_dir_in_tab(mut s, t, next_dir)
                 } else {
-                    s.selected_entry = .Some(ix)
-                    refresh_selected_stat(mut s)
+                    s.tabs[t].selected_row = .Some(row)
+                    sync_inspector_from_selection(mut s)
                 }
             }
         }
-        .EnterSelectedDir => {
-            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
-                if s.entries[ix].kind is .Dir {
-                    let next_dir = s.entries[ix].path.clone()
-                    load_dir(mut s, next_dir)
+        .ToggleCheck(entry_ix) => {
+            if entry_ix < s.tabs[t].checked.len() {
+                let next = !s.tabs[t].checked[entry_ix]
+                s.tabs[t].checked[entry_ix] = next
+                if next {
+                    s.tabs[t].checked_count += 1u64
+                } else if s.tabs[t].checked_count > 0u64 {
+                    s.tabs[t].checked_count -= 1u64
                 }
+            }
+        }
+        .ClearChecks => {
+            let n = s.tabs[t].checked.len()
+            for i in 0..n { s.tabs[t].checked[i] = false }
+            s.tabs[t].checked_count = 0u64
+        }
+        .EnterSelectedDir => {
+            if s.view == VIEW_FILES {
+                if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                    if s.tabs[t].entries[ix].kind is .Dir {
+                        let next_dir = s.tabs[t].entries[ix].path.clone()
+                        load_dir_in_tab(mut s, t, next_dir)
+                    }
+                }
+            }
+        }
+        .SendSelectionToConvert => {
+            let files = collect_checked_files(s.tabs[t])
+            if files.is_empty() {
+                set_toast(mut s, "Marca al menos un archivo primero", true)
+            } else {
+                let added = add_paths_to_queue(mut s, files)
+                s.view = VIEW_CONVERT
+                s.batch_summary = "${s.queue.len()} archivo(s) listo(s)"
+                s.batch_error = false
+                set_toast(mut s, "${added} archivo(s) enviado(s) a Convertir", false)
+            }
+        }
+        .SendSelectionToPdf => {
+            let files = collect_checked_files(s.tabs[t])
+            let added = add_paths_to_pdf_queue(mut s, files)
+            if added == 0u64 {
+                set_toast(mut s, "No hay archivos PDF nuevos en la selección", true)
+            } else {
+                s.view = VIEW_PDF
+                s.pdf_summary = "${s.pdf_queue.len()} PDF(s) en cola"
+                s.pdf_error = false
+                set_toast(mut s, "${added} PDF(s) añadido(s)", false)
+            }
+        }
+        .CopySelection => {
+            let paths = collect_checked_paths(s.tabs[t])
+            if paths.is_empty() {
+                set_toast(mut s, "No hay elementos marcados", true)
+            } else {
+                let count = paths.len()
+                let ok: bool = try { ui.desktop.clipboard_write_files(paths)?; true } catch {
+                    e => {
+                        set_toast(mut s, "No se pudo copiar (${e})", true)
+                        false
+                    }
+                }
+                if ok { set_toast(mut s, "${count} elemento(s) copiado(s) (Ctrl+V)", false) }
             }
         }
         .QueueSelectedEntry => {
-            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
-                let e = s.entries[ix]
+            if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                let e = s.tabs[t].entries[ix]
                 if e.kind is .File {
                     let added = add_paths_to_queue(mut s, [e.path.clone()])
                     s.view = VIEW_CONVERT
-                    s.toast = if added > 0u64 { "Añadido a Convertir: ${e.name}" } else { "Ya estaba en la cola" }
+                    s.batch_summary = "${s.queue.len()} archivo(s) listo(s)"
+                    s.batch_error = false
+                    set_toast(mut s, if added > 0u64 { "Añadido a Convertir: ${e.name}" } else { "Ya estaba en la cola" }, false)
+                }
+            }
+        }
+        .SendSelectedToPdf => {
+            if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                let e = s.tabs[t].entries[ix]
+                if e.kind is .File && navaja.ext_of(e.path) == "pdf" {
+                    let added = add_paths_to_pdf_queue(mut s, [e.path.clone()])
+                    s.view = VIEW_PDF
+                    s.pdf_summary = "${s.pdf_queue.len()} PDF(s) en cola"
+                    s.pdf_error = false
+                    set_toast(mut s, if added > 0u64 { "Añadido a PDF: ${e.name}" } else { "Ya estaba en PDF" }, false)
                 }
             }
         }
         .CopySelectedEntry => {
-            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
-                let p = s.entries[ix].path.clone()
+            if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                let p = s.tabs[t].entries[ix].path.clone()
                 let ok: bool = try { ui.desktop.clipboard_write_files([p])?; true } catch {
                     e => {
-                        s.toast = "No se pudo copiar (${e})"
+                        set_toast(mut s, "No se pudo copiar (${e})", true)
                         false
                     }
                 }
-                if ok { s.toast = "Archivo copiado al portapapeles (Ctrl+V)" }
+                if ok { set_toast(mut s, "Copiado al portapapeles (Ctrl+V)", false) }
             }
         }
         .RevealSelectedEntry => {
-            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
-                let p = s.entries[ix].path.clone()
+            if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                let p = s.tabs[t].entries[ix].path.clone()
                 let _ = try { ui.desktop.reveal_file(p)?; true } catch {
                     e => {
-                        s.toast = "No se pudo abrir en el Explorador (${e})"
+                        set_toast(mut s, "No se pudo abrir en el Explorador (${e})", true)
                         false
                     }
                 }
             }
         }
 
+        // --- Operaciones seguras de archivo ---
+        .SetNewDirName(name) => s.new_dir_name = move name
+        .CreateDir => {
+            let parent = s.tabs[t].dir.clone()
+            let res: Option<str> = try { .Some(navaja.create_dir(parent, s.new_dir_name)?) } catch {
+                e => {
+                    set_toast(mut s, format_file_op_error(e), true)
+                    .None
+                }
+            }
+            if res is .Some(created) {
+                let label = leaf_name(created)
+                s.new_dir_name = ""
+                load_dir_in_tab(mut s, t, parent)
+                set_toast(mut s, "Carpeta creada: ${label}", false)
+            }
+        }
+        .SetRenameName(name) => s.rename_name = move name
+        .RenameSelected => {
+            if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                let old_path = s.tabs[t].entries[ix].path.clone()
+                let res: Option<str> = try { .Some(navaja.rename_entry(old_path, s.rename_name)?) } catch {
+                    e => {
+                        set_toast(mut s, format_file_op_error(e), true)
+                        .None
+                    }
+                }
+                if res is .Some(dst) {
+                    let label = leaf_name(dst)
+                    let cur = s.tabs[t].dir.clone()
+                    load_dir_in_tab(mut s, t, cur)
+                    set_toast(mut s, "Renombrado a: ${label}", false)
+                }
+            }
+        }
+        .RequestDeleteSelected => {
+            if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                let e = s.tabs[t].entries[ix]
+                if e.kind is .File {
+                    s.confirm_delete_path = .Some(e.path.clone())
+                } else {
+                    set_toast(mut s, "Solo se pueden eliminar archivos regulares", true)
+                }
+            }
+        }
+        .ConfirmDeleteFile => {
+            if s.confirm_delete_path is .Some(path) {
+                let target = path.clone()
+                s.confirm_delete_path = .None
+                let ok: bool = try { navaja.delete_file_safe(target)?; true } catch {
+                    e => {
+                        set_toast(mut s, format_file_op_error(e), true)
+                        false
+                    }
+                }
+                if ok {
+                    let cur = s.tabs[t].dir.clone()
+                    load_dir_in_tab(mut s, t, cur)
+                    set_toast(mut s, "Archivo eliminado: ${leaf_name(target)}", false)
+                }
+            }
+        }
+        .CancelDeleteFile => s.confirm_delete_path = .None
+
         // --- Convertir ---
         .PickPhotos => {
             let picked: Option<Vec<str>> = try {
                 ui.desktop.open_files(ui.desktop.OpenFileOptions {
                     title: .Some("Elegir imágenes para convertir"),
-                    directory: .Some(s.current_dir.clone()),
+                    directory: .Some(s.tabs[t].dir.clone()),
                     can_choose_files: true,
                     can_choose_directories: false,
                     allows_multiple: true,
@@ -364,13 +928,13 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 })?
             } catch {
                 e => {
-                    s.toast = "No se pudo abrir el selector (${e})"
+                    set_toast(mut s, "No se pudo abrir el selector (${e})", true)
                     .None
                 }
             }
             if picked is .Some(files) {
                 let added = add_paths_to_queue(mut s, files)
-                s.toast = "${added} archivo(s) añadido(s)"
+                set_toast(mut s, "${added} archivo(s) añadido(s)", false)
                 s.batch_summary = "${s.queue.len()} archivo(s) listo(s)"
                 s.batch_error = false
             }
@@ -378,15 +942,15 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .PasteClipboardFiles => {
             let files: Vec<str> = try { ui.desktop.clipboard_read_files()? } catch {
                 e => {
-                    s.toast = "No se pudo leer el portapapeles (${e})"
+                    set_toast(mut s, "No se pudo leer el portapapeles (${e})", true)
                     []
                 }
             }
             if files.is_empty() {
-                s.toast = "No hay archivos en el portapapeles"
+                set_toast(mut s, "No hay archivos en el portapapeles", true)
             } else {
                 let added = add_paths_to_queue(mut s, files)
-                s.toast = "${added} archivo(s) pegado(s) del portapapeles"
+                set_toast(mut s, "${added} archivo(s) pegado(s)", false)
                 s.batch_summary = "${s.queue.len()} archivo(s) listo(s)"
                 s.batch_error = false
             }
@@ -403,45 +967,31 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .RemoveQueueItem(ix) => {
             if ix < s.queue.len() {
                 let kept: Vec<QueueItem> = []
-                for i in 0..s.queue.len() {
-                    if i != ix {
-                        let it = s.queue[i]
-                        kept.push(QueueItem {
-                            path: it.path.clone(),
-                            name: it.name.clone(),
-                            ext_upper: it.ext_upper.clone(),
-                            size_bytes: it.size_bytes,
-                            status: it.status,
-                            dst: it.dst.clone(),
-                            summary: it.summary.clone(),
-                        })
-                    }
+                let old_q = move s.queue
+                let idx: u64 = 0u64
+                for it in move old_q {
+                    if idx != ix { kept.push(move it) }
+                    idx += 1u64
                 }
                 s.queue = move kept
                 s.selected_queue = if s.queue.len() > 0u64 { .Some(0u64) } else { .None }
             }
         }
-        .SelectTarget(ix) => {
-            if ix < 6u64 { s.target_ix = ix }
-        }
-        .SelectQuality(ix) => {
-            if ix < 3u64 { s.quality_ix = ix }
-        }
-        .SelectMaxSide(ix) => {
-            if ix < 3u64 { s.max_side_ix = ix }
-        }
+        .SelectTarget(ix) => { if ix < 6u64 { s.target_ix = ix } }
+        .SelectQuality(ix) => { if ix < 3u64 { s.quality_ix = ix } }
+        .SelectMaxSide(ix) => { if ix < 3u64 { s.max_side_ix = ix } }
         .PickOutDir => {
             let picked: Option<Vec<str>> = try {
                 ui.desktop.open_files(ui.desktop.OpenFileOptions {
                     title: .Some("Elegir carpeta de destino"),
-                    directory: .Some(s.current_dir.clone()),
+                    directory: .Some(s.tabs[t].dir.clone()),
                     can_choose_files: false,
                     can_choose_directories: true,
                     allows_multiple: false,
                 })?
             } catch {
                 e => {
-                    s.toast = "No se pudo elegir carpeta (${e})"
+                    set_toast(mut s, "No se pudo elegir carpeta (${e})", true)
                     .None
                 }
             }
@@ -458,9 +1008,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 return move cmds
             }
             let paths: Vec<str> = []
-            for item in s.queue {
-                paths.push(item.path.clone())
-            }
+            for item in s.queue { paths.push(item.path.clone()) }
             let opts = navaja.ConvertOptions {
                 target: TARGETS[s.target_ix],
                 quality: QUALITIES[s.quality_ix],
@@ -521,15 +1069,16 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
             }
             if outs.is_empty() {
-                s.toast = "Aún no hay resultados que copiar"
+                set_toast(mut s, "Aún no hay resultados que copiar", true)
             } else {
+                let n_outs = outs.len()
                 let ok: bool = try { ui.desktop.clipboard_write_files(outs)?; true } catch {
                     e => {
-                        s.toast = "Error al copiar resultados (${e})"
+                        set_toast(mut s, "Error al copiar resultados (${e})", true)
                         false
                     }
                 }
-                if ok { s.toast = "${outs.len()} resultado(s) copiado(s) (Ctrl+V)" }
+                if ok { set_toast(mut s, "${n_outs} resultado(s) copiado(s) (Ctrl+V)", false) }
             }
         }
         .RevealFirstResult => {
@@ -537,7 +1086,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 if item.status == 1u8 && !item.dst.is_empty() {
                     let _ = try { ui.desktop.reveal_file(item.dst)?; true } catch {
                         e => {
-                            s.toast = "No se pudo mostrar el resultado (${e})"
+                            set_toast(mut s, "No se pudo mostrar el resultado (${e})", true)
                             false
                         }
                     }
@@ -545,337 +1094,816 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
             }
         }
+
+        // --- Motor PDF puro ---
+        .PickPdfs => {
+            let picked: Option<Vec<str>> = try {
+                ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Elegir archivos PDF"),
+                    directory: .Some(s.tabs[t].dir.clone()),
+                    can_choose_files: true,
+                    can_choose_directories: false,
+                    allows_multiple: true,
+                    allowed_extensions: ["pdf"],
+                })?
+            } catch {
+                e => {
+                    set_toast(mut s, "No se pudo abrir el selector (${e})", true)
+                    .None
+                }
+            }
+            if picked is .Some(files) {
+                let added = add_paths_to_pdf_queue(mut s, files)
+                s.pdf_summary = "${s.pdf_queue.len()} PDF(s) en cola"
+                s.pdf_error = false
+                set_toast(mut s, "${added} PDF(s) añadido(s)", false)
+            }
+        }
+        .PasteClipboardPdfs => {
+            let files: Vec<str> = try { ui.desktop.clipboard_read_files()? } catch {
+                e => {
+                    set_toast(mut s, "No se pudo leer el portapapeles (${e})", true)
+                    []
+                }
+            }
+            let added = add_paths_to_pdf_queue(mut s, files)
+            if added == 0u64 {
+                set_toast(mut s, "No hay archivos PDF en el portapapeles", true)
+            } else {
+                s.pdf_summary = "${s.pdf_queue.len()} PDF(s) en cola"
+                s.pdf_error = false
+                set_toast(mut s, "${added} PDF(s) pegado(s)", false)
+            }
+        }
+        .ClearPdfQueue => {
+            s.pdf_queue.clear()
+            s.selected_pdf = .None
+            s.pdf_last_dst = ""
+            s.pdf_summary = "Cola PDF vacía"
+            s.pdf_error = false
+        }
+        .SelectPdfItem(ix) => {
+            if ix < s.pdf_queue.len() { s.selected_pdf = .Some(ix) }
+        }
+        .RemovePdfItem(ix) => {
+            if ix < s.pdf_queue.len() {
+                let kept: Vec<PdfItem> = []
+                let old_q = move s.pdf_queue
+                let idx: u64 = 0u64
+                for it in move old_q {
+                    if idx != ix { kept.push(move it) }
+                    idx += 1u64
+                }
+                s.pdf_queue = move kept
+                s.selected_pdf = if s.pdf_queue.len() > 0u64 { .Some(0u64) } else { .None }
+            }
+        }
+        .MovePdfUp(ix) => {
+            if ix > 0u64 && ix < s.pdf_queue.len() {
+                let reordered: Vec<PdfItem> = []
+                for i in 0..s.pdf_queue.len() {
+                    let src_ix = if i == ix - 1u64 { ix } else if i == ix { ix - 1u64 } else { i }
+                    let it = s.pdf_queue[src_ix]
+                    reordered.push(PdfItem {
+                        path: it.path.clone(),
+                        name: it.name.clone(),
+                        pages: it.pages,
+                        bytes: it.bytes,
+                        version: it.version.clone(),
+                        valid: it.valid,
+                        error: it.error.clone(),
+                    })
+                }
+                s.pdf_queue = move reordered
+                s.selected_pdf = .Some(ix - 1u64)
+            }
+        }
+        .MovePdfDown(ix) => {
+            if ix + 1u64 < s.pdf_queue.len() {
+                let reordered: Vec<PdfItem> = []
+                for i in 0..s.pdf_queue.len() {
+                    let src_ix = if i == ix { ix + 1u64 } else if i == ix + 1u64 { ix } else { i }
+                    let it = s.pdf_queue[src_ix]
+                    reordered.push(PdfItem {
+                        path: it.path.clone(),
+                        name: it.name.clone(),
+                        pages: it.pages,
+                        bytes: it.bytes,
+                        version: it.version.clone(),
+                        valid: it.valid,
+                        error: it.error.clone(),
+                    })
+                }
+                s.pdf_queue = move reordered
+                s.selected_pdf = .Some(ix + 1u64)
+            }
+        }
+        .SetPdfPageSpec(spec) => s.pdf_page_spec = move spec
+        .PickPdfOutDir => {
+            let picked: Option<Vec<str>> = try {
+                ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Elegir carpeta de destino para PDF"),
+                    directory: .Some(s.tabs[t].dir.clone()),
+                    can_choose_files: false,
+                    can_choose_directories: true,
+                    allows_multiple: false,
+                })?
+            } catch {
+                e => {
+                    set_toast(mut s, "No se pudo elegir carpeta (${e})", true)
+                    .None
+                }
+            }
+            if picked is .Some(dirs) && dirs.len() > 0u64 {
+                s.pdf_out_dir = dirs[0].clone()
+            }
+        }
+        .ResetPdfOutDir => s.pdf_out_dir = ""
+        .TogglePdfOverwrite => s.pdf_overwrite = !s.pdf_overwrite
+        .RunPdfMerge => {
+            let paths: Vec<str> = []
+            for item in s.pdf_queue {
+                if item.valid { paths.push(item.path.clone()) }
+            }
+            if paths.is_empty() {
+                s.pdf_summary = "Añade al menos un PDF válido"
+                s.pdf_error = true
+                return move cmds
+            }
+            let base_dir = if s.pdf_out_dir.is_empty() { navaja.parent_dir_of(paths[0]) } else { s.pdf_out_dir.clone() }
+            let out_path = std.path.join(base_dir, "unido.pdf")
+            let t0 = std.perf.now_ns()
+            let res: Option<navaja.PdfOutcome> = try {
+                .Some(navaja.pdf_merge(paths, out_path, s.pdf_overwrite)?)
+            } catch {
+                e => {
+                    s.pdf_summary = navaja.format_pdf_engine_error(e)
+                    s.pdf_error = true
+                    .None
+                }
+            }
+            if res is .Some(r) {
+                let dt = std.perf.now_ns() - t0
+                s.pdf_last_dst = r.dst.clone()
+                s.pdf_error = false
+                s.pdf_summary = "Unido: ${r.pages} pág · ${navaja.human_size(r.after)} · ${fmt_ms(dt)}"
+                set_toast(mut s, "Guardado: ${leaf_name(r.dst)}", false)
+            }
+        }
+        .RunPdfExtract => {
+            let target_ix: u64 = match s.selected_pdf {
+                .Some(ix) if ix < s.pdf_queue.len() => ix
+                _ => 0u64
+            }
+            if target_ix >= s.pdf_queue.len() {
+                s.pdf_summary = "Añade un PDF primero"
+                s.pdf_error = true
+                return move cmds
+            }
+            let item = s.pdf_queue[target_ix]
+            let base_dir = if s.pdf_out_dir.is_empty() { navaja.parent_dir_of(item.path) } else { s.pdf_out_dir.clone() }
+            let out_path = std.path.join(base_dir, "${stem_of_name(item.name)}_paginas.pdf")
+            let t0 = std.perf.now_ns()
+            let res: Option<navaja.PdfOutcome> = try {
+                .Some(navaja.pdf_extract(item.path, s.pdf_page_spec, out_path, s.pdf_overwrite)?)
+            } catch {
+                e => {
+                    s.pdf_summary = navaja.format_pdf_engine_error(e)
+                    s.pdf_error = true
+                    .None
+                }
+            }
+            if res is .Some(r) {
+                let dt = std.perf.now_ns() - t0
+                s.pdf_last_dst = r.dst.clone()
+                s.pdf_error = false
+                s.pdf_summary = "Extraídas ${r.pages} pág · ${navaja.human_size(r.after)} · ${fmt_ms(dt)}"
+                set_toast(mut s, "Guardado: ${leaf_name(r.dst)}", false)
+            }
+        }
+        .CopyPdfResult => {
+            if s.pdf_last_dst.is_empty() {
+                set_toast(mut s, "Aún no hay PDF generado", true)
+            } else {
+                let ok: bool = try { ui.desktop.clipboard_write_files([s.pdf_last_dst.clone()])?; true } catch {
+                    e => {
+                        set_toast(mut s, "Error al copiar PDF (${e})", true)
+                        false
+                    }
+                }
+                if ok { set_toast(mut s, "PDF copiado al portapapeles (Ctrl+V)", false) }
+            }
+        }
+        .RevealPdfResult => {
+            if !s.pdf_last_dst.is_empty() {
+                let _ = try { ui.desktop.reveal_file(s.pdf_last_dst)?; true } catch {
+                    e => {
+                        set_toast(mut s, "No se pudo mostrar el PDF (${e})", true)
+                        false
+                    }
+                }
+            }
+        }
     }
     move cmds
 }
 
-priv fn draw(s: State, mut v: ui.View<Msg>) {
-    let root_st = v.style(ui.Style { bg: .Some(c_bg()) })
-    let rail_st = v.style(ui.Style { bg: .Some(c_rail()), pad: ui.Insets.xy(12.0, 14.0) })
-    let panel_st = v.style(ui.Style { bg: .Some(c_panel()), pad: ui.Insets.all(18.0) })
-    let center_st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(22.0, 16.0) })
-    let line_st = v.style(ui.Style { bg: .Some(c_line()) })
+// ---------------------------------------------------------------------------
+// Estilos construidos por tema (`Styles`) y vistas de dibujo
+// ---------------------------------------------------------------------------
 
-    let brand_st = v.style(ui.Style {
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
-        color: .Some(c_fg())
-        bg: .Some(c_rail())
-        hover_bg: .Some(c_raise())
-        pressed_bg: .Some(c_raise_2())
-        radius: 5.0
-        pad: ui.Insets.xy(10.0, 7.0)
-    })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_fg()) })
-    let group_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM), color: .Some(c_fg()) })
-    let body_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(c_fg()) })
-    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(c_fg_3()) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_fg_2()) })
-    let ok_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c_ok()) })
-    let err_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c_err()) })
+priv struct Styles {
+    root: ui.StyleId
+    rail: ui.StyleId
+    panel: ui.StyleId
+    center: ui.StyleId
+    line: ui.StyleId
+    brand: ui.StyleId
+    title: ui.StyleId
+    group: ui.StyleId
+    body: ui.StyleId
+    meta: ui.StyleId
+    sub: ui.StyleId
+    ok: ui.StyleId
+    err: ui.StyleId
+    nav_idle_box: ui.StyleId
+    nav_active_box: ui.StyleId
+    nav_idle_txt: ui.StyleId
+    nav_active_txt: ui.StyleId
+    btn_sec: ui.StyleId
+    btn_pri: ui.StyleId
+    btn_err: ui.StyleId
+    field: ui.StyleId
+    row_idle: ui.StyleId
+    row_sel: ui.StyleId
+    chk_idle: ui.StyleId
+    chk_on: ui.StyleId
+    tag_outline: ui.StyleId
+    tag_filled: ui.StyleId
+    tag_err: ui.StyleId
+    tag_txt_light: ui.StyleId
+    tag_txt_ink: ui.StyleId
+    tag_txt_err: ui.StyleId
+    chip_idle: ui.StyleId
+    chip_active: ui.StyleId
+    chip_txt_idle: ui.StyleId
+    chip_txt_active: ui.StyleId
+    tab_idle: ui.StyleId
+    tab_active: ui.StyleId
+}
 
-    let nav_idle_box = v.style(ui.Style { hover_bg: .Some(c_raise()), pressed_bg: .Some(c_raise_2()), radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
-    let nav_active_box = v.style(ui.Style { bg: .Some(c_raise()), hover_bg: .Some(c_raise_2()), radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
-    let nav_idle_txt = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(c_fg_2()) })
-    let nav_active_txt = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(c_fg()) })
+priv fn build_styles(p: Palette, mut v: ui.View<Msg>) -> Styles {
+    Styles {
+        root: v.style(ui.Style { bg: .Some(p.bg) }),
+        rail: v.style(ui.Style { bg: .Some(p.rail), pad: ui.Insets.xy(12.0, 14.0) }),
+        panel: v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.all(16.0) }),
+        center: v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(20.0, 14.0) }),
+        line: v.style(ui.Style { bg: .Some(p.line) }),
+        brand: v.style(ui.Style {
+            font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+            color: .Some(p.fg),
+            bg: .Some(p.rail),
+            hover_bg: .Some(p.raise),
+            pressed_bg: .Some(p.raise_2),
+            radius: 5.0,
+            pad: ui.Insets.xy(10.0, 7.0),
+        }),
+        title: v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(p.fg) }),
+        group: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM), color: .Some(p.fg) }),
+        body: v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.fg) }),
+        meta: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(p.fg_3) }),
+        sub: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.fg_2) }),
+        ok: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.ok) }),
+        err: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.err) }),
+        nav_idle_box: v.style(ui.Style { hover_bg: .Some(p.raise), pressed_bg: .Some(p.raise_2), radius: 5.0, pad: ui.Insets.xy(10.0, 6.0) }),
+        nav_active_box: v.style(ui.Style { bg: .Some(p.raise_2), hover_bg: .Some(p.raise_2), radius: 5.0, pad: ui.Insets.xy(10.0, 6.0) }),
+        nav_idle_txt: v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.fg_2) }),
+        nav_active_txt: v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.fg) }),
+        btn_sec: v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+            color: .Some(p.fg),
+            bg: .Some(p.raise),
+            hover_bg: .Some(p.raise_2),
+            border_w: 1.0,
+            border: .Some(p.line_2),
+            radius: 5.0,
+            pad: ui.Insets.xy(9.0, 5.0),
+        }),
+        btn_pri: v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center),
+            color: .Some(p.ink),
+            bg: .Some(p.paper),
+            hover_bg: .Some(p.fg),
+            pressed_bg: .Some(p.fg_2),
+            radius: 5.0,
+            pad: ui.Insets.xy(12.0, 8.0),
+        }),
+        btn_err: v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center),
+            color: .Some(p.err),
+            bg: .Some(p.bg),
+            hover_bg: .Some(p.raise),
+            border_w: 1.0,
+            border: .Some(p.err),
+            radius: 5.0,
+            pad: ui.Insets.xy(10.0, 6.0),
+        }),
+        field: v.style(ui.Style {
+            font: ui.Font.sized(12.5, ui.FACE_MONO),
+            color: .Some(p.fg),
+            bg: .Some(p.panel),
+            border_w: 1.0,
+            border: .Some(p.line_2),
+            radius: 5.0,
+            pad: ui.Insets.xy(9.0, 5.0),
+        }),
+        row_idle: v.style(ui.Style {
+            bg: .Some(p.bg),
+            hover_bg: .Some(p.raise),
+            pressed_bg: .Some(p.raise_2),
+            border_w: 1.0,
+            border: .Some(p.line),
+            radius: 4.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+        }),
+        row_sel: v.style(ui.Style {
+            bg: .Some(p.raise_2),
+            hover_bg: .Some(p.raise_2),
+            border_w: 1.0,
+            border: .Some(p.line_2),
+            radius: 4.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+        }),
+        chk_idle: v.style(ui.Style {
+            font: ui.Font.aligned(11.0, ui.FACE_MONO, .Center),
+            color: .Some(p.fg_3),
+            bg: .Some(p.panel),
+            hover_bg: .Some(p.raise),
+            border_w: 1.0,
+            border: .Some(p.line_2),
+            radius: 4.0,
+            pad: ui.Insets.xy(2.0, 2.0),
+        }),
+        chk_on: v.style(ui.Style {
+            font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center),
+            color: .Some(p.ink),
+            bg: .Some(p.paper),
+            hover_bg: .Some(p.paper),
+            border_w: 1.0,
+            border: .Some(p.paper),
+            radius: 4.0,
+            pad: ui.Insets.xy(2.0, 2.0),
+        }),
+        tag_outline: v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line_2), radius: 4.0, pad: ui.Insets.xy(7.0, 2.0) }),
+        tag_filled: v.style(ui.Style { bg: .Some(p.paper), border_w: 1.0, border: .Some(p.paper), radius: 4.0, pad: ui.Insets.xy(7.0, 2.0) }),
+        tag_err: v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.err), radius: 4.0, pad: ui.Insets.xy(7.0, 2.0) }),
+        tag_txt_light: v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.fg) }),
+        tag_txt_ink: v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) }),
+        tag_txt_err: v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.err) }),
+        chip_idle: v.style(ui.Style { bg: .Some(p.panel), hover_bg: .Some(p.raise), border_w: 1.0, border: .Some(p.line_2), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) }),
+        chip_active: v.style(ui.Style { bg: .Some(p.paper), hover_bg: .Some(p.paper), border_w: 1.0, border: .Some(p.paper), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) }),
+        chip_txt_idle: v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(p.fg_2) }),
+        chip_txt_active: v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(p.ink) }),
+        tab_idle: v.style(ui.Style { bg: .Some(p.panel), hover_bg: .Some(p.raise), border_w: 1.0, border: .Some(p.line), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) }),
+        tab_active: v.style(ui.Style { bg: .Some(p.raise_2), hover_bg: .Some(p.raise_2), border_w: 1.0, border: .Some(p.line_2), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) }),
+    }
+}
 
-    let btn_sec = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
-        color: .Some(c_fg())
-        bg: .Some(c_raise())
-        hover_bg: .Some(c_raise_2())
-        border_w: 1.0
-        border: .Some(c_line_2())
-        radius: 5.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-    let btn_pri = v.style(ui.Style {
-        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center)
-        color: .Some(c_bg())
-        bg: .Some(c_paper())
-        hover_bg: .Some(c_fg())
-        pressed_bg: .Some(c_fg_2())
-        radius: 5.0
-        pad: ui.Insets.xy(14.0, 9.0)
-    })
-    let field_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_MONO)
-        color: .Some(c_fg())
-        bg: .Some(c_panel())
-        border_w: 1.0
-        border: .Some(c_line_2())
-        radius: 5.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-    let row_idle = v.style(ui.Style {
-        bg: .Some(c_bg())
-        hover_bg: .Some(c_raise())
-        pressed_bg: .Some(c_raise_2())
-        border_w: 1.0
-        border: .Some(c_line())
-        radius: 5.0
-        pad: ui.Insets.xy(12.0, 7.0)
-    })
-    let row_sel = v.style(ui.Style {
-        bg: .Some(c_raise_2())
-        hover_bg: .Some(c_raise_2())
-        border_w: 1.0
-        border: .Some(c_line_2())
-        radius: 5.0
-        pad: ui.Insets.xy(12.0, 7.0)
-    })
-    let tag_outline = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_line_2()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0) })
-    let tag_filled = v.style(ui.Style { bg: .Some(c_paper()), border_w: 1.0, border: .Some(c_paper()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0) })
-    let tag_err = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_err()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0) })
-    let tag_txt_light = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_fg()) })
-    let tag_txt_ink = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_bg()) })
-    let tag_txt_err = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_err()) })
-
-    let chip_idle = v.style(ui.Style { bg: .Some(c_panel()), hover_bg: .Some(c_raise()), border_w: 1.0, border: .Some(c_line_2()), radius: 4.0, pad: ui.Insets.xy(9.0, 5.0) })
-    let chip_active = v.style(ui.Style { bg: .Some(c_paper()), hover_bg: .Some(c_paper()), border_w: 1.0, border: .Some(c_paper()), radius: 4.0, pad: ui.Insets.xy(9.0, 5.0) })
-    let chip_txt_idle = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(c_fg_2()) })
-    let chip_txt_active = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(c_bg()) })
-
+priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
     let rail_w: f32 = if s.rail_collapsed { 62.0 } else { 208.0 }
+    v.col("rail", ui.Box { w: .Fixed(rail_w), h: .Fill, gap: 6.0, style: st.rail }) { mut v =>
+        let brand = if s.rail_collapsed { "N" } else { "Navaja" }
+        v.button_box("brand", brand, .Fill, .Fixed(34.0), st.brand, .ToggleRail)
+        v.rect("brand_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
 
-    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // 1. Rail izquierdo
-        v.col("rail", ui.Box { w: .Fixed(rail_w), h: .Fill, gap: 6.0, style: rail_st }) { mut v =>
-            let brand = if s.rail_collapsed { "N" } else { "Navaja" }
-            v.button_box("brand", brand, .Fill, .Fixed(34.0), brand_st, .ToggleRail)
-            v.rect("brand_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+        let files_box = if s.view == VIEW_FILES { st.nav_active_box } else { st.nav_idle_box }
+        let files_txt = if s.view == VIEW_FILES { st.nav_active_txt } else { st.nav_idle_txt }
+        v.row("nav_files", ui.Box { h: .Fixed(32.0), align: .Center, style: files_box }) { mut v =>
+            v.on_click(.SelectView(VIEW_FILES))
+            v.text("lbl", if s.rail_collapsed { "AR" } else { "Archivos" }, files_txt)
+        }
 
-            let conv_box = if s.view == VIEW_CONVERT { nav_active_box } else { nav_idle_box }
-            let conv_txt = if s.view == VIEW_CONVERT { nav_active_txt } else { nav_idle_txt }
-            v.row("nav_convert", ui.Box { h: .Fixed(34.0), align: .Center, style: conv_box }) { mut v =>
-                v.on_click(.SelectView(VIEW_CONVERT))
-                let lbl = if s.rail_collapsed { "CV" } else { "Convertir (${s.queue.len()})" }
-                v.text("lbl", lbl, conv_txt)
+        let conv_box = if s.view == VIEW_CONVERT { st.nav_active_box } else { st.nav_idle_box }
+        let conv_txt = if s.view == VIEW_CONVERT { st.nav_active_txt } else { st.nav_idle_txt }
+        v.row("nav_convert", ui.Box { h: .Fixed(32.0), align: .Center, style: conv_box }) { mut v =>
+            v.on_click(.SelectView(VIEW_CONVERT))
+            v.text("lbl", if s.rail_collapsed { "CV" } else { "Convertir (${s.queue.len()})" }, conv_txt)
+        }
+
+        let pdf_box = if s.view == VIEW_PDF { st.nav_active_box } else { st.nav_idle_box }
+        let pdf_txt = if s.view == VIEW_PDF { st.nav_active_txt } else { st.nav_idle_txt }
+        v.row("nav_pdf", ui.Box { h: .Fixed(32.0), align: .Center, style: pdf_box }) { mut v =>
+            v.on_click(.SelectView(VIEW_PDF))
+            v.text("lbl", if s.rail_collapsed { "PD" } else { "PDF (${s.pdf_queue.len()})" }, pdf_txt)
+        }
+
+        if !s.rail_collapsed && !s.home_dir.is_empty() {
+            v.rect("places_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+            v.text("places_hdr", "Lugares", st.meta)
+            let p_desk = std.path.join(s.home_dir, "OneDrive\\Escritorio")
+            let p_dl = std.path.join(s.home_dir, "Downloads")
+            let p_docs = std.path.join(s.home_dir, "OneDrive\\Documents")
+            v.button_box("place_desk", "Escritorio", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(p_desk))
+            v.button_box("place_dl", "Descargas", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(p_dl))
+            v.button_box("place_docs", "Documentos", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(p_docs))
+            v.button_box("place_home", "Inicio", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(s.home_dir.clone()))
+        }
+
+        v.space()
+        v.rect("theme_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+        if s.rail_collapsed {
+            v.button_box("cycle_theme", "T", .Fill, .Fixed(28.0), st.btn_sec, .CycleTheme)
+        } else {
+            v.text("theme_hdr", "Tema", st.meta)
+            v.row("themes_1", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..2u64 {
+                    let b = if s.theme == i { st.chip_active } else { st.chip_idle }
+                    let tx = if s.theme == i { st.chip_txt_active } else { st.chip_txt_idle }
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                        v.on_click(.SelectTheme(i))
+                        v.text("t", THEME_NAMES[i], tx)
+                    }
+                }
+            }
+            v.row("themes_2", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 2..4u64 {
+                    let b = if s.theme == i { st.chip_active } else { st.chip_idle }
+                    let tx = if s.theme == i { st.chip_txt_active } else { st.chip_txt_idle }
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                        v.on_click(.SelectTheme(i))
+                        v.text("t", THEME_NAMES[i], tx)
+                    }
+                }
+            }
+            v.text("engine_tag", "Navaja v0.3 · D3D12", st.meta)
+        }
+    }
+}
+
+priv fn draw_files_center(s: State, st: Styles, mut v: ui.View<Msg>) {
+    if s.tabs.is_empty() { return }
+    let t = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
+    let tab = s.tabs[t]
+
+    // Barra de pestanas de carpeta
+    v.row("tab_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        for i in 0..s.tabs.len() {
+            let active = i == t
+            let tb = if active { st.tab_active } else { st.tab_idle }
+            let tx = if active { st.nav_active_txt } else { st.nav_idle_txt }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: tb }) { mut v =>
+                v.on_click(.SelectTab(i))
+                v.text("tl", s.tabs[i].title, tx)
+                if s.tabs.len() > 1u64 {
+                    v.button_box("x", "×", .Fixed(20.0), .Fixed(20.0), st.chk_idle, .CloseTab(i))
+                }
+            }
+        }
+        v.button_box("new_tab", "+ Nueva", .Hug, .Fixed(28.0), st.btn_sec, .NewTab)
+        v.space()
+        v.text("summary", tab.summary, st.meta)
+    }
+
+    // Barra de navegacion y acciones rapidas
+    v.row("files_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("up", "↑ Subir", .Hug, .Fixed(30.0), st.btn_sec, .GoUp)
+        v.button_box("pick", "Carpeta…", .Hug, .Fixed(30.0), st.btn_sec, .PickFolder)
+        v.button_box("reload", "Recargar", .Hug, .Fixed(30.0), st.btn_sec, .ReloadDir)
+        let hid_lbl = if tab.include_hidden { "Ocultos: Sí" } else { "Ocultos: No" }
+        v.button_box("hidden", hid_lbl, .Hug, .Fixed(30.0), st.btn_sec, .ToggleHidden)
+        if tab.checked_count > 0u64 {
+            v.space()
+            v.button_box("sel_conv", "Convertir (${tab.checked_count})", .Hug, .Fixed(30.0), st.btn_pri, .SendSelectionToConvert)
+            v.button_box("sel_pdf", "A PDF", .Hug, .Fixed(30.0), st.btn_sec, .SendSelectionToPdf)
+            v.button_box("sel_copy", "Copiar", .Hug, .Fixed(30.0), st.btn_sec, .CopySelection)
+            v.button_box("sel_clr", "×", .Fixed(28.0), .Fixed(30.0), st.btn_sec, .ClearChecks)
+        }
+    }
+
+    // Filtro instantaneo en memoria + boton de busqueda paralela en subcarpetas
+    v.row("search_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.field("query", "Filtrar carpeta al instante o buscar en subcarpetas (* y ?)", tab.query, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: st.field }, { move text: str => Msg.SetQuery(move text) })
+        v.button_box("run_search", "Buscar en subcarpetas", .Hug, .Fixed(30.0), st.btn_pri, .RunSearch)
+        if tab.search_mode || !tab.query.is_empty() {
+            v.button_box("clear_search", "Limpiar", .Hug, .Fixed(30.0), st.btn_sec, .ClearSearch)
+        }
+    }
+
+    v.text("cwd", tab.dir, st.meta)
+    if !tab.error.is_empty() {
+        v.text("dir_err", tab.error, st.err)
+    }
+    v.rect("files_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+
+    // Lista virtualizada O(1) con `ui.View.list` + rueda de raton (`on_input`)
+    let shown_count = tab.filtered_ix.len()
+    if shown_count == 0u64 {
+        v.text("empty_dir", if tab.search_mode { "Sin coincidencias en subcarpetas." } else { "Carpeta vacía o sin coincidencias para el filtro." }, st.sub)
+    } else {
+        let at = compute_list_at(shown_count, tab.scroll_y)
+        v.list("files_vlist", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for r in at.first..at.end {
+                let entry_ix = tab.filtered_ix[r]
+                let e = tab.entries[entry_ix]
+                let is_sel = tab.selected_row == .Some(r)
+                let is_chk = entry_ix < tab.checked.len() && tab.checked[entry_ix]
+                let row_st = if is_sel { st.row_sel } else { st.row_idle }
+                let chk_st = if is_chk { st.chk_on } else { st.chk_idle }
+                let badge = entry_badge(e)
+                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed(FILE_ROW_H), align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                    v.on_click(.SelectRow(r))
+                    v.button_box("chk", if is_chk { "✓" } else { " " }, .Fixed(22.0), .Fixed(22.0), chk_st, .ToggleCheck(entry_ix))
+                    v.row("tag", ui.Box { w: .Fixed(68.0), h: .Hug, align: .Center, style: st.tag_outline }) { mut v =>
+                        v.text("b", badge, st.tag_txt_light)
+                    }
+                    let display = if tab.search_mode { e.path.clone() } else { e.name.clone() }
+                    v.text("name", display, st.body)
+                }
+            }
+        }
+        v.on_input({ move e: ui.InputEvent =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(.ScrollFiles(dy))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+priv fn draw_convert_center(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.row("conv_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("title", "Convertir", st.title)
+        v.space()
+        v.text("summary", s.batch_summary, if s.batch_error { st.err } else { st.ok })
+    }
+    v.row("conv_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("add_photos", "Añadir fotos…", .Hug, .Fixed(30.0), st.btn_pri, .PickPhotos)
+        v.button_box("paste", "Pegar archivos", .Hug, .Fixed(30.0), st.btn_sec, .PasteClipboardFiles)
+        v.button_box("clear", "Limpiar", .Hug, .Fixed(30.0), st.btn_sec, .ClearQueue)
+    }
+    v.rect("conv_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+
+    v.scroll("conv_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("conv_list", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            if s.queue.is_empty() {
+                v.text("empty", "Sin archivos en cola. Pulsa «Añadir fotos…» o márcalos en Archivos.", st.sub)
+            }
+            let dst_lbl = TARGET_LABELS[s.target_ix]
+            for i in 0..s.queue.len() {
+                let it = s.queue[i]
+                let row_st = if s.selected_queue == .Some(i) { st.row_sel } else { st.row_idle }
+                let tag_box = if it.status == 1u8 { st.tag_filled } else if it.status == 2u8 { st.tag_err } else { st.tag_outline }
+                let tag_txt = if it.status == 1u8 { st.tag_txt_ink } else if it.status == 2u8 { st.tag_txt_err } else { st.tag_txt_light }
+                v.row_ix(i, ui.Box { h: .Fixed(56.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                    v.on_click(.SelectQueueItem(i))
+                    v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("name", it.name, st.body)
+                        let sum_st = if it.status == 2u8 { st.err } else if it.status == 1u8 { st.ok } else { st.meta }
+                        v.text("sum", it.summary, sum_st)
+                    }
+                    v.row("tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tag_box }) { mut v =>
+                        v.text("code", "${it.ext_upper} → ${dst_lbl}", tag_txt)
+                    }
+                    v.button_box("rm", "×", .Fixed(26.0), .Fixed(26.0), st.btn_sec, .RemoveQueueItem(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pdf_center(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.row("pdf_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("title", "PDF", st.title)
+        v.space()
+        v.text("summary", s.pdf_summary, if s.pdf_error { st.err } else { st.ok })
+    }
+    v.row("pdf_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("add_pdfs", "Añadir PDFs…", .Hug, .Fixed(30.0), st.btn_pri, .PickPdfs)
+        v.button_box("paste_pdfs", "Pegar PDFs", .Hug, .Fixed(30.0), st.btn_sec, .PasteClipboardPdfs)
+        v.button_box("clear_pdfs", "Limpiar", .Hug, .Fixed(30.0), st.btn_sec, .ClearPdfQueue)
+    }
+    v.rect("pdf_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+
+    v.scroll("pdf_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("pdf_list", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            if s.pdf_queue.is_empty() {
+                v.text("empty", "Sin documentos PDF. Pulsa «Añadir PDFs…» o márcalos en Archivos.", st.sub)
+            }
+            for i in 0..s.pdf_queue.len() {
+                let it = s.pdf_queue[i]
+                let row_st = if s.selected_pdf == .Some(i) { st.row_sel } else { st.row_idle }
+                let tag_box = if it.valid { st.tag_outline } else { st.tag_err }
+                let tag_txt = if it.valid { st.tag_txt_light } else { st.tag_txt_err }
+                v.row_ix(i, ui.Box { h: .Fixed(56.0), align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                    v.on_click(.SelectPdfItem(i))
+                    v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("name", it.name, st.body)
+                        let meta_line = if it.valid {
+                            "${it.pages} pág · ${navaja.human_size(it.bytes)} · ${it.version}"
+                        } else {
+                            it.error.clone()
+                        }
+                        v.text("meta", meta_line, if it.valid { st.meta } else { st.err })
+                    }
+                    v.row("tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tag_box }) { mut v =>
+                        v.text("code", if it.valid { "${it.pages} PÁG" } else { "ERR" }, tag_txt)
+                    }
+                    v.button_box("up", "↑", .Fixed(26.0), .Fixed(26.0), st.btn_sec, .MovePdfUp(i))
+                    v.button_box("dn", "↓", .Fixed(26.0), .Fixed(26.0), st.btn_sec, .MovePdfDown(i))
+                    v.button_box("rm", "×", .Fixed(26.0), .Fixed(26.0), st.btn_sec, .RemovePdfItem(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.col("inspector", ui.Box { w: .Fixed(304.0), h: .Fill, gap: 10.0, style: st.panel }) { mut v =>
+        if s.view == VIEW_FILES {
+            v.text("insp_title", "Detalles y acciones", st.group)
+            v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+
+            // Nueva carpeta inline
+            v.text("mkdir_hdr", "Nueva carpeta", st.sub)
+            v.row("mkdir_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.field("mkdir_in", "Nombre de carpeta", s.new_dir_name, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st.field }, { move text: str => Msg.SetNewDirName(move text) })
+                v.button_box("mkdir_btn", "Crear", .Hug, .Fixed(28.0), st.btn_sec, .CreateDir)
+            }
+            v.rect("insp_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+
+            if !s.tabs.is_empty() {
+                let t = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
+                let tab = s.tabs[t]
+                if selected_entry_ix(tab) is .Some(ix) {
+                    let e = tab.entries[ix]
+                    v.text("sel_name", e.name, st.body)
+                    let size_part = match s.selected_stat_size {
+                        .Some(sz) => "${entry_badge(e)} · ${navaja.human_size(sz)}"
+                        .None => entry_badge(e)
+                    }
+                    v.text("sel_meta", size_part, st.meta)
+                    v.text("sel_path", e.path, st.meta)
+
+                    // Renombrar inline
+                    v.text("ren_hdr", "Renombrar", st.sub)
+                    v.row("ren_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        v.field("ren_in", "Nuevo nombre", s.rename_name, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st.field }, { move text: str => Msg.SetRenameName(move text) })
+                        v.button_box("ren_btn", "Aplicar", .Hug, .Fixed(28.0), st.btn_sec, .RenameSelected)
+                    }
+
+                    v.space()
+                    if e.kind is .Dir {
+                        v.button_box("enter_dir", "Abrir carpeta", .Fill, .Fixed(34.0), st.btn_pri, .EnterSelectedDir)
+                    } else {
+                        v.button_box("to_conv", "Enviar a Convertir", .Fill, .Fixed(34.0), st.btn_pri, .QueueSelectedEntry)
+                        if navaja.ext_of(e.path) == "pdf" {
+                            v.button_box("to_pdf", "Enviar a PDF", .Fill, .Fixed(30.0), st.btn_sec, .SendSelectedToPdf)
+                        }
+                    }
+                    v.button_box("copy_sel", "Copiar (Ctrl+V)", .Fill, .Fixed(30.0), st.btn_sec, .CopySelectedEntry)
+                    v.button_box("reveal_sel", "Mostrar en Explorador", .Fill, .Fixed(30.0), st.btn_sec, .RevealSelectedEntry)
+
+                    if e.kind is .File {
+                        if s.confirm_delete_path is .Some(pending) && pending == e.path {
+                            v.text("del_warn", "¿Eliminar «${e.name}» permanentemente?", st.err)
+                            v.row("del_confirm_row", ui.Box { gap: 6.0 }) { mut v =>
+                                v.button_box("del_yes", "Confirmar borrado", .Fill, .Fixed(30.0), st.btn_err, .ConfirmDeleteFile)
+                                v.button_box("del_no", "Cancelar", .Hug, .Fixed(30.0), st.btn_sec, .CancelDeleteFile)
+                            }
+                        } else {
+                            v.button_box("del_req", "Eliminar archivo…", .Fill, .Fixed(30.0), st.btn_err, .RequestDeleteSelected)
+                        }
+                    }
+                } else {
+                    v.text("none", "Selecciona un archivo o carpeta.", st.sub)
+                }
+            }
+        } else if s.view == VIEW_CONVERT {
+            v.text("insp_title", "Conversión en paralelo", st.group)
+            v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+
+            v.text("fmt_hdr", "Formato de salida", st.sub)
+            v.row("targets_1", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..3u64 {
+                    let b = if s.target_ix == i { st.chip_active } else { st.chip_idle }
+                    let tx = if s.target_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                        v.on_click(.SelectTarget(i))
+                        v.text("t", TARGET_LABELS[i], tx)
+                    }
+                }
+            }
+            v.row("targets_2", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 3..6u64 {
+                    let b = if s.target_ix == i { st.chip_active } else { st.chip_idle }
+                    let tx = if s.target_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                        v.on_click(.SelectTarget(i))
+                        v.text("t", TARGET_LABELS[i], tx)
+                    }
+                }
             }
 
-            let files_box = if s.view == VIEW_FILES { nav_active_box } else { nav_idle_box }
-            let files_txt = if s.view == VIEW_FILES { nav_active_txt } else { nav_idle_txt }
-            v.row("nav_files", ui.Box { h: .Fixed(34.0), align: .Center, style: files_box }) { mut v =>
-                v.on_click(.SelectView(VIEW_FILES))
-                let lbl = if s.rail_collapsed { "AR" } else { "Archivos" }
-                v.text("lbl", lbl, files_txt)
+            if s.target_ix == 0u64 {
+                v.text("q_hdr", "Calidad JPEG", st.sub)
+                v.row("qualities", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 0..3u64 {
+                        let b = if s.quality_ix == i { st.chip_active } else { st.chip_idle }
+                        let tx = if s.quality_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.SelectQuality(i))
+                            v.text("q", QUALITY_LABELS[i], tx)
+                        }
+                    }
+                }
             }
 
-            if !s.rail_collapsed && !s.home_dir.is_empty() {
-                v.rect("places_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-                v.text("places_hdr", "Lugares", meta_st)
-                let p_desk = std.path.join(s.home_dir, "OneDrive\\Escritorio")
-                let p_dl = std.path.join(s.home_dir, "Downloads")
-                let p_docs = std.path.join(s.home_dir, "OneDrive\\Documents")
-                v.button_box("place_desk", "Escritorio", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(p_desk))
-                v.button_box("place_dl", "Descargas", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(p_dl))
-                v.button_box("place_docs", "Documentos", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(p_docs))
-                v.button_box("place_home", "Inicio", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(s.home_dir.clone()))
+            v.text("ms_hdr", "Lado máximo", st.sub)
+            v.row("max_sides", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..3u64 {
+                    let b = if s.max_side_ix == i { st.chip_active } else { st.chip_idle }
+                    let tx = if s.max_side_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                        v.on_click(.SelectMaxSide(i))
+                        v.text("m", MAX_SIDE_LABELS[i], tx)
+                    }
+                }
+            }
+
+            v.text("dest_hdr", "Destino", st.sub)
+            v.text("dest_val", if s.out_dir.is_empty() { "Misma carpeta (originales protegidos)" } else { s.out_dir.clone() }, st.meta)
+            v.row("dest_btns", ui.Box { gap: 6.0 }) { mut v =>
+                v.button_box("pick_out", "Elegir…", .Fill, .Fixed(28.0), st.btn_sec, .PickOutDir)
+                if !s.out_dir.is_empty() {
+                    v.button_box("reset_out", "Misma", .Hug, .Fixed(28.0), st.btn_sec, .ResetOutDir)
+                }
+            }
+            v.button_box("overwrite", if s.overwrite { "Reemplazar: Sí" } else { "Reemplazar: No (numerar)" }, .Fill, .Fixed(28.0), st.btn_sec, .ToggleOverwrite)
+
+            v.space()
+            v.button_box("copy_res", "Copiar resultados (Ctrl+V)", .Fill, .Fixed(30.0), st.btn_sec, .CopyResults)
+            v.button_box("reveal_res", "Mostrar primero", .Fill, .Fixed(30.0), st.btn_sec, .RevealFirstResult)
+            v.button_box("convert", "Convertir (${s.queue.len()})", .Fill, .Fixed(36.0), st.btn_pri, .RunConvert)
+        } else {
+            v.text("insp_title", "Motor PDF puro (sin FFI)", st.group)
+            v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+
+            v.text("spec_hdr", "Rango para extraer páginas", st.sub)
+            v.field("page_spec", "Ej: 1-3, 5, 8- | impares | pares", s.pdf_page_spec, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: st.field }, { move text: str => Msg.SetPdfPageSpec(move text) })
+            v.text("spec_hint", "Acepta rangos (1-3, 8-), impares, pares o todas.", st.meta)
+
+            v.text("pdf_dest_hdr", "Carpeta de salida", st.sub)
+            v.text("pdf_dest_val", if s.pdf_out_dir.is_empty() { "Misma carpeta del origen" } else { s.pdf_out_dir.clone() }, st.meta)
+            v.row("pdf_dest_btns", ui.Box { gap: 6.0 }) { mut v =>
+                v.button_box("pick_pdf_out", "Elegir…", .Fill, .Fixed(28.0), st.btn_sec, .PickPdfOutDir)
+                if !s.pdf_out_dir.is_empty() {
+                    v.button_box("reset_pdf_out", "Origen", .Hug, .Fixed(28.0), st.btn_sec, .ResetPdfOutDir)
+                }
+            }
+            v.button_box("pdf_ow", if s.pdf_overwrite { "Reemplazar: Sí" } else { "Reemplazar: No (numerar)" }, .Fill, .Fixed(28.0), st.btn_sec, .TogglePdfOverwrite)
+
+            if !s.pdf_last_dst.is_empty() {
+                v.rect("pdf_res_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+                v.text("pdf_res_hdr", "Último resultado", st.sub)
+                v.text("pdf_res_path", leaf_name(s.pdf_last_dst), st.ok)
             }
 
             v.space()
-            v.rect("foot_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-            if !s.rail_collapsed {
-                v.text("engine_tag", "Blood v0.0.25 · D3D12", meta_st)
-                v.text("engine_sub", "Sin WebView2 · PoolTasks", meta_st)
-            }
+            v.button_box("pdf_copy", "Copiar resultado (Ctrl+V)", .Fill, .Fixed(30.0), st.btn_sec, .CopyPdfResult)
+            v.button_box("pdf_reveal", "Mostrar en Explorador", .Fill, .Fixed(30.0), st.btn_sec, .RevealPdfResult)
+            v.button_box("pdf_extract", "Extraer páginas", .Fill, .Fixed(34.0), st.btn_sec, .RunPdfExtract)
+            v.button_box("pdf_merge", "Unir PDFs (${s.pdf_queue.len()})", .Fill, .Fixed(36.0), st.btn_pri, .RunPdfMerge)
         }
+    }
+}
 
-        v.rect("rail_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: line_st })
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette_for(s.theme)
+    let st = build_styles(p, mut v)
 
-        // 2. Superficie central
-        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: center_st }) { mut v =>
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
+        draw_rail(s, st, mut v)
+        v.rect("rail_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: st.line })
+
+        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 9.0, style: st.center }) { mut v =>
             if s.view == VIEW_FILES {
-                v.row("files_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text("title", "Archivos", title_st)
-                    v.space()
-                    v.text("summary", s.dir_summary, meta_st)
-                }
-                v.row("files_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    v.button_box("up", "↑ Subir", .Hug, .Fixed(32.0), btn_sec, .GoUp)
-                    v.button_box("pick", "Carpeta…", .Hug, .Fixed(32.0), btn_sec, .PickFolder)
-                    v.button_box("reload", "Recargar", .Hug, .Fixed(32.0), btn_sec, .ReloadDir)
-                    let hid_lbl = if s.include_hidden { "Ocultos: Sí" } else { "Ocultos: No" }
-                    v.button_box("hidden", hid_lbl, .Hug, .Fixed(32.0), btn_sec, .ToggleHidden)
-                }
-                v.row("search_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    v.field("query", "Buscar en subcarpetas (* y ?)", s.query, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_st }, { move text: str => Msg.SetQuery(move text) })
-                    v.button_box("run_search", "Buscar", .Hug, .Fixed(32.0), btn_pri, .RunSearch)
-                    if s.search_mode {
-                        v.button_box("clear_search", "Limpiar", .Hug, .Fixed(32.0), btn_sec, .ClearSearch)
-                    }
-                }
-                v.text("cwd", s.current_dir, meta_st)
-                if !s.dir_error.is_empty() {
-                    v.text("dir_err", s.dir_error, err_st)
-                }
-                v.rect("files_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-
-                v.scroll("files_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.col("files_list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                        let cap = if s.entries.len() < MAX_VISIBLE_ROWS { s.entries.len() } else { MAX_VISIBLE_ROWS }
-                        for i in 0..cap {
-                            let e = s.entries[i]
-                            let st = if s.selected_entry == .Some(i) { row_sel } else { row_idle }
-                            let badge = entry_badge(e)
-                            v.row_ix(i, ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0, style: st }) { mut v =>
-                                v.on_click(.SelectEntry(i))
-                                v.row("tag", ui.Box { w: .Fixed(64.0), h: .Hug, align: .Center, style: tag_outline }) { mut v =>
-                                    v.text("b", badge, tag_txt_light)
-                                }
-                                let display = if s.search_mode { e.path.clone() } else { e.name.clone() }
-                                v.text("name", display, body_st)
-                            }
-                        }
-                        if s.entries.len() > MAX_VISIBLE_ROWS {
-                            v.text("more_rows", "Mostrando ${MAX_VISIBLE_ROWS} de ${s.entries.len()} (usa Buscar para filtrar)", meta_st)
-                        }
-                    }
-                }
+                draw_files_center(s, st, mut v)
+            } else if s.view == VIEW_CONVERT {
+                draw_convert_center(s, st, mut v)
             } else {
-                v.row("conv_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text("title", "Convertir", title_st)
-                    v.space()
-                    let st_lbl = if s.batch_error { err_st } else { ok_st }
-                    v.text("summary", s.batch_summary, st_lbl)
-                }
-                v.row("conv_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    v.button_box("add_photos", "Añadir fotos…", .Hug, .Fixed(32.0), btn_pri, .PickPhotos)
-                    v.button_box("paste", "Pegar archivos", .Hug, .Fixed(32.0), btn_sec, .PasteClipboardFiles)
-                    v.button_box("clear", "Limpiar", .Hug, .Fixed(32.0), btn_sec, .ClearQueue)
-                }
-                v.rect("conv_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-
-                v.scroll("conv_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.col("conv_list", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        if s.queue.is_empty() {
-                            v.text("empty", "Sin archivos en cola. Pulsa «Añadir fotos…» o añádelos desde Archivos.", sub_st)
-                        }
-                        let dst_lbl = TARGET_LABELS[s.target_ix]
-                        for i in 0..s.queue.len() {
-                            let it = s.queue[i]
-                            let st = if s.selected_queue == .Some(i) { row_sel } else { row_idle }
-                            let tag_box = if it.status == 1u8 { tag_filled } else if it.status == 2u8 { tag_err } else { tag_outline }
-                            let tag_txt = if it.status == 1u8 { tag_txt_ink } else if it.status == 2u8 { tag_txt_err } else { tag_txt_light }
-                            v.row_ix(i, ui.Box { h: .Fixed(58.0), align: .Center, gap: 10.0, style: st }) { mut v =>
-                                v.on_click(.SelectQueueItem(i))
-                                v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                                    v.text("name", it.name, body_st)
-                                    let sum_st = if it.status == 2u8 { err_st } else if it.status == 1u8 { ok_st } else { meta_st }
-                                    v.text("sum", it.summary, sum_st)
-                                }
-                                v.row("tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tag_box }) { mut v =>
-                                    v.text("code", "${it.ext_upper} → ${dst_lbl}", tag_txt)
-                                }
-                                v.button_box("rm", "×", .Fixed(28.0), .Fixed(28.0), btn_sec, .RemoveQueueItem(i))
-                            }
-                        }
-                    }
-                }
+                draw_pdf_center(s, st, mut v)
             }
             if !s.toast.is_empty() {
-                v.text("toast", s.toast, ok_st)
+                v.text("toast", s.toast, if s.toast_error { st.err } else { st.ok })
             }
         }
 
-        v.rect("panel_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: line_st })
+        v.rect("panel_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: st.line })
+        draw_inspector(s, st, mut v)
 
-        // 3. Inspector derecho
-        v.col("inspector", ui.Box { w: .Fixed(296.0), h: .Fill, gap: 12.0, style: panel_st }) { mut v =>
-            if s.view == VIEW_FILES {
-                v.text("insp_title", "Detalles", group_st)
-                v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-                if s.selected_entry is .Some(ix) && ix < s.entries.len() {
-                    let e = s.entries[ix]
-                    v.text("sel_name", e.name, body_st)
-                    v.text("sel_badge", entry_badge(e), meta_st)
-                    if s.selected_stat_size is .Some(sz) {
-                        v.text("sel_size", navaja.human_size(sz), meta_st)
-                    }
-                    v.text("sel_path", e.path, meta_st)
-                    v.space()
-                    if e.kind is .Dir {
-                        v.button_box("enter_dir", "Abrir carpeta", .Fill, .Fixed(36.0), btn_pri, .EnterSelectedDir)
-                    } else {
-                        v.button_box("to_conv", "Añadir a Convertir", .Fill, .Fixed(36.0), btn_pri, .QueueSelectedEntry)
-                    }
-                    v.button_box("copy_sel", "Copiar archivo (Ctrl+V)", .Fill, .Fixed(32.0), btn_sec, .CopySelectedEntry)
-                    v.button_box("reveal_sel", "Mostrar en Explorador", .Fill, .Fixed(32.0), btn_sec, .RevealSelectedEntry)
-                } else {
-                    v.text("none", "Selecciona un archivo o carpeta.", sub_st)
-                }
-            } else {
-                v.text("insp_title", "Conversión en paralelo", group_st)
-                v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-
-                v.text("fmt_hdr", "Formato de salida", sub_st)
-                v.row("targets_1", ui.Box { gap: 6.0 }) { mut v =>
-                    for i in 0..3u64 {
-                        let b = if s.target_ix == i { chip_active } else { chip_idle }
-                        let t = if s.target_ix == i { chip_txt_active } else { chip_txt_idle }
-                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
-                            v.on_click(.SelectTarget(i))
-                            v.text("t", TARGET_LABELS[i], t)
-                        }
-                    }
-                }
-                v.row("targets_2", ui.Box { gap: 6.0 }) { mut v =>
-                    for i in 3..6u64 {
-                        let b = if s.target_ix == i { chip_active } else { chip_idle }
-                        let t = if s.target_ix == i { chip_txt_active } else { chip_txt_idle }
-                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
-                            v.on_click(.SelectTarget(i))
-                            v.text("t", TARGET_LABELS[i], t)
-                        }
-                    }
-                }
-
-                if s.target_ix == 0u64 {
-                    v.text("q_hdr", "Calidad JPEG", sub_st)
-                    v.row("qualities", ui.Box { gap: 6.0 }) { mut v =>
-                        for i in 0..3u64 {
-                            let b = if s.quality_ix == i { chip_active } else { chip_idle }
-                            let t = if s.quality_ix == i { chip_txt_active } else { chip_txt_idle }
-                            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
-                                v.on_click(.SelectQuality(i))
-                                v.text("q", QUALITY_LABELS[i], t)
-                            }
-                        }
-                    }
-                }
-
-                v.text("ms_hdr", "Lado máximo", sub_st)
-                v.row("max_sides", ui.Box { gap: 6.0 }) { mut v =>
-                    for i in 0..3u64 {
-                        let b = if s.max_side_ix == i { chip_active } else { chip_idle }
-                        let t = if s.max_side_ix == i { chip_txt_active } else { chip_txt_idle }
-                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
-                            v.on_click(.SelectMaxSide(i))
-                            v.text("m", MAX_SIDE_LABELS[i], t)
-                        }
-                    }
-                }
-
-                v.text("dest_hdr", "Destino", sub_st)
-                let dest_txt = if s.out_dir.is_empty() { "Misma carpeta (originales protegidos)" } else { s.out_dir.clone() }
-                v.text("dest_val", dest_txt, meta_st)
-                v.row("dest_btns", ui.Box { gap: 6.0 }) { mut v =>
-                    v.button_box("pick_out", "Elegir…", .Fill, .Fixed(30.0), btn_sec, .PickOutDir)
-                    if !s.out_dir.is_empty() {
-                        v.button_box("reset_out", "Misma", .Hug, .Fixed(30.0), btn_sec, .ResetOutDir)
-                    }
-                }
-                let ow_lbl = if s.overwrite { "Reemplazar: Activado" } else { "Reemplazar: No (numerar)" }
-                v.button_box("overwrite", ow_lbl, .Fill, .Fixed(30.0), btn_sec, .ToggleOverwrite)
-
-                v.space()
-                v.button_box("copy_res", "Copiar resultados (Ctrl+V)", .Fill, .Fixed(32.0), btn_sec, .CopyResults)
-                v.button_box("reveal_res", "Mostrar primero", .Fill, .Fixed(32.0), btn_sec, .RevealFirstResult)
-                v.button_box("convert", "Convertir (${s.queue.len()})", .Fill, .Fixed(38.0), btn_pri, .RunConvert)
-            }
-        }
-
-        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SelectView(VIEW_CONVERT))
-        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SelectView(VIEW_FILES))
+        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SelectView(VIEW_FILES))
+        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SelectView(VIEW_CONVERT))
+        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .SelectView(VIEW_PDF))
         v.key(ui.KeyIn.Enter, ui.Mods {}, .EnterSelectedDir)
     }
 }
@@ -883,7 +1911,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let init = initial_state()
-        ui.run("Navaja", 1120.0, 700.0, move init, draw, { mut s, move msg, move cmds =>
+        ui.run("Navaja", 1160.0, 720.0, move init, draw, { mut s, move msg, move cmds =>
             on_action(mut s, move msg, move cmds)
         })
     }
@@ -893,7 +1921,61 @@ pub fn main() -> u8 {
 // Pruebas deterministicas completas (MemFs + Tasks.Deterministic + Host.Memory + FakeShell)
 // ---------------------------------------------------------------------------
 
-test "explorador y conversor reales funcionan de punta a punta en MemFs y FakeShell" {
+priv fn push_test_xref(mut out: std.bytes.Bytes, off: u64) {
+    let digits = "${off}"
+    let pad = if digits.len() < 10u64 { 10u64 - digits.len() } else { 0u64 }
+    for _ in 0..pad { out.push_byte('0') }
+    out.push_str(digits)
+    out.push_str(" 00000 n \n")
+}
+
+priv fn make_sample_pdf(page_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let offs: Vec<u64> = []
+    out.push_str("%PDF-1.7\n")
+    offs.push(0u64)
+    offs.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offs.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Count ")
+    out.push_u64(page_count)
+    out.push_str(" /Kids [ ")
+    for i in 0..page_count {
+        out.push_u64(3u64 + i * 2u64)
+        out.push_str(" 0 R ")
+    }
+    out.push_str("] >>\nendobj\n")
+    for i in 0..page_count {
+        let page_id = 3u64 + i * 2u64
+        let stm_id = page_id + 1u64
+        offs.push(out.len())
+        out.push_u64(page_id)
+        out.push_str(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ")
+        out.push_u64(stm_id)
+        out.push_str(" 0 R >>\nendobj\n")
+        let body = "q Q\n"
+        offs.push(out.len())
+        out.push_u64(stm_id)
+        out.push_str(" 0 obj\n<< /Length ")
+        out.push_u64(body.len())
+        out.push_str(" >>\nstream\n")
+        out.push_str(body)
+        out.push_str("endstream\nendobj\n")
+    }
+    let xref_off = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(offs.len())
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 1..offs.len() { push_test_xref(mut out, offs[i]) }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(offs.len())
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+test "pestanas, filtro instantaneo, multiseleccion y operaciones seguras en MemFs" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
         std.sys.Fs.make_dir_all("/trabajo/fotos")?
         std.sys.Fs.make_dir_all("/trabajo/docs")?
@@ -901,43 +1983,151 @@ test "explorador y conversor reales funcionan de punta a punta en MemFs y FakeSh
         let pixels = Vec.filled<u8>(8 * 8 * 4, 180u8)
         let png = image.png_encode(image.Image { w: 8, h: 8, pixels: move pixels })?
         std.sys.Fs.write("/trabajo/fotos/viaje.png", png)?
-        std.sys.write_text("/trabajo/docs/notas.pdf", "pdf")?
+        std.sys.write_text("/trabajo/borrador.txt", "hola")?
 
-        let s = State {}
-        load_dir(mut s, "/trabajo")
-        assert s.entries.len() == 2u64
-        assert s.entries[0].kind is .Dir
+        let s = State { tabs: [FolderTab {}], active_tab: 0u64 }
+        load_dir_in_tab(mut s, 0u64, "/trabajo")
+        assert s.tabs[0].entries.len() == 3u64
 
-        // Buscar recursivamente en paralelo *.png
-        let _ = on_action(mut s, .SetQuery("*.png"), ui.Cmds.new<Msg>())
-        let _ = on_action(mut s, .RunSearch, ui.Cmds.new<Msg>())
-        assert s.search_mode
-        assert s.entries.len() == 1u64
-        assert s.entries[0].name == "viaje.png"
+        // Pestanas: abrir segunda pestana, navegar a /trabajo/fotos y volver
+        let _ = on_action(mut s, .NewTab, ui.Cmds.new<Msg>())
+        assert s.tabs.len() == 2u64 && s.active_tab == 1u64
+        let _ = on_action(mut s, .OpenFolder("/trabajo/fotos"), ui.Cmds.new<Msg>())
+        assert s.tabs[1].entries.len() == 1u64
+        let _ = on_action(mut s, .SelectTab(0u64), ui.Cmds.new<Msg>())
+        assert s.active_tab == 0u64
 
-        // Mandar a Convertir, elegir carpeta de salida por dialogo simulado y convertir a JPG
-        let _ = on_action(mut s, .QueueSelectedEntry, ui.Cmds.new<Msg>())
-        assert s.view == VIEW_CONVERT
-        assert s.queue.len() == 1u64
+        // Filtro instantaneo en memoria
+        let _ = on_action(mut s, .SetQuery("borr*"), ui.Cmds.new<Msg>())
+        assert !s.tabs[0].search_mode
+        assert s.tabs[0].filtered_ix.len() == 1u64
 
+        // Renombrar y crear carpeta
+        let _ = on_action(mut s, .SetRenameName("notas.txt"), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .RenameSelected, ui.Cmds.new<Msg>())
+        assert std.sys.Fs.exists("/trabajo/notas.txt")?
+        assert !std.sys.Fs.exists("/trabajo/borrador.txt")?
+
+        let _ = on_action(mut s, .SetNewDirName("Archivo 2026"), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .CreateDir, ui.Cmds.new<Msg>())
+        assert std.sys.Fs.exists("/trabajo/Archivo 2026")?
+
+        // Borrado seguro en dos pasos (solo tras confirmar)
+        let _ = on_action(mut s, .SetQuery("notas.txt"), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .RequestDeleteSelected, ui.Cmds.new<Msg>())
+        assert s.confirm_delete_path == .Some("/trabajo/notas.txt")
+        assert std.sys.Fs.exists("/trabajo/notas.txt")?
+        let _ = on_action(mut s, .ConfirmDeleteFile, ui.Cmds.new<Msg>())
+        assert !std.sys.Fs.exists("/trabajo/notas.txt")?
+
+        // Multiseleccion + envio a Convertir + conversion real PNG -> JPG
+        let _ = on_action(mut s, .SelectTab(1u64), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .ToggleCheck(0u64), ui.Cmds.new<Msg>())
+        assert s.tabs[1].checked_count == 1u64
+        let _ = on_action(mut s, .CopySelection, ui.Cmds.new<Msg>())
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_files_history().len() == 1u64
+
+        let _ = on_action(mut s, .SendSelectionToConvert, ui.Cmds.new<Msg>())
+        assert s.view == VIEW_CONVERT && s.queue.len() == 1u64
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/salida"]))
         let _ = on_action(mut s, .PickOutDir, ui.Cmds.new<Msg>())
-        assert s.out_dir == "/salida"
-
         let _ = on_action(mut s, .RunConvert, ui.Cmds.new<Msg>())
-        assert !s.batch_error
-        assert s.queue[0].status == 1u8
+        assert !s.batch_error && s.queue[0].status == 1u8
         assert std.sys.Fs.exists("/salida/viaje.jpg")?
 
-        // Copiar resultado al portapapeles simulado
-        let _ = on_action(mut s, .CopyResults, ui.Cmds.new<Msg>())
+        // Cerrar pestana vuelve a 1 pestana
+        let _ = on_action(mut s, .CloseTab(1u64), ui.Cmds.new<Msg>())
+        assert s.tabs.len() == 1u64
+    }
+}
+
+test "vista PDF une y extrae paginas reales en MemFs y copia resultado" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/pdfs/out")?
+        std.sys.Fs.write("/pdfs/uno.pdf", make_sample_pdf(2u64))?
+        std.sys.Fs.write("/pdfs/dos.pdf", make_sample_pdf(3u64))?
+
+        let s = State { tabs: [FolderTab {}], active_tab: 0u64 }
+        load_dir_in_tab(mut s, 0u64, "/pdfs")
+        let _ = on_action(mut s, .ToggleCheck(1u64), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .ToggleCheck(2u64), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .SendSelectionToPdf, ui.Cmds.new<Msg>())
+        assert s.view == VIEW_PDF
+        assert s.pdf_queue.len() == 2u64
+        assert s.pdf_queue[0].pages + s.pdf_queue[1].pages == 5u64
+
+        // Elegir carpeta de salida y unir PDFs
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/pdfs/out"]))
+        let _ = on_action(mut s, .PickPdfOutDir, ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .RunPdfMerge, ui.Cmds.new<Msg>())
+        assert !s.pdf_error
+        assert s.pdf_last_dst == "/pdfs/out/unido.pdf"
+        let merged_info = navaja.pdf_info(s.pdf_last_dst)?
+        assert merged_info.pages == 5u64
+
+        // Extraer paginas "1, 3" del primer PDF con >=3 paginas o el unido
+        let _ = on_action(mut s, .ClearPdfQueue, ui.Cmds.new<Msg>())
+        let added = add_paths_to_pdf_queue(mut s, ["/pdfs/out/unido.pdf"])
+        assert added == 1u64
+        let _ = on_action(mut s, .SetPdfPageSpec("1, 3, 5"), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .RunPdfExtract, ui.Cmds.new<Msg>())
+        assert !s.pdf_error
+        let ext_info = navaja.pdf_info(s.pdf_last_dst)?
+        assert ext_info.pages == 3u64
+
+        // Copiar resultado al portapapeles
+        let _ = on_action(mut s, .CopyPdfResult, ui.Cmds.new<Msg>())
         let copied = ui.desktop.MemoryDesktopCtrl.clipboard_files_history()
         assert copied.len() == 1u64
-        assert copied[0][0] == "/salida/viaje.jpg"
+        assert copied[0][0] == s.pdf_last_dst
+    }
+}
 
-        // Verificar renderizado completo en ui.Scene + ui.FakeShell sin abrir ventana GPU
-        let w = ui.Scene.open<Msg>(512, 1120.0, 700.0)
+test "lista virtualizada con 2000 filas y los 4 temas renderizan en O(1) en FakeShell" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+        let big_entries = Vec.with_capacity<navaja.ListedEntry>(2000u64)
+        let big_ix = Vec.with_capacity<u64>(2000u64)
+        for i in 0..2000u64 {
+            big_entries.push(navaja.ListedEntry {
+                name: "archivo_${i}.jpg",
+                path: "/grande/archivo_${i}.jpg",
+                kind: std.sys.FileKind.File,
+                family: .Some(.Image),
+                hidden: false,
+            })
+            big_ix.push(i)
+        }
+        let tab = FolderTab {
+            title: "grande",
+            dir: "/grande",
+            entries: move big_entries,
+            filtered_ix: move big_ix,
+            checked: Vec.filled<bool>(2000u64, false),
+            selected_row: .Some(0u64),
+            summary: "2000 elementos",
+        }
+        let s = State { tabs: [move tab], active_tab: 0u64 }
+
+        // Desplazar la lista virtualizada y comprobar que ListAt acota las filas realizadas
+        let _ = on_action(mut s, .ScrollFiles(19000.0), ui.Cmds.new<Msg>())
+        assert s.tabs[0].scroll_y > 10000.0
+        let at = compute_list_at(2000u64, s.tabs[0].scroll_y)
+        assert at.count == 2000u64
+        assert at.end - at.first <= VLIST_WINDOW_ROWS + 2u64
+
+        // Renderizar los 4 temas (Negro, Grafito, Claro, Crema) y las 3 vistas en ui.Scene + FakeShell
+        let w = ui.Scene.open<Msg>(1024, 1160.0, 720.0)
         let sh = ui.FakeShell {}
+        for th in 0..4u64 {
+            let _ = on_action(mut s, .SelectTheme(th), ui.Cmds.new<Msg>())
+            let _ = on_action(mut s, .SelectView(VIEW_FILES), ui.Cmds.new<Msg>())
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            // Comprobar que el arbol de escena nunca materializa las 2000 filas completas
+            assert w.slab.v.decl.len() < 500u64
+        }
+        let _ = on_action(mut s, .SelectView(VIEW_CONVERT), ui.Cmds.new<Msg>())
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let _ = on_action(mut s, .SelectView(VIEW_PDF), ui.Cmds.new<Msg>())
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     }
 }
