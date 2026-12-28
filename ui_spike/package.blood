@@ -5,7 +5,7 @@
 /// y bandeja en el mismo HWND.
 Package {
     name: "navaja.ui_spike"
-    version: "0.4.0"
+    version: "0.5.0"
     src: "."
     entry: "navaja.ui_spike.main"
     caps: [.Env, .Fs, .Scheduler, .Stdio]
@@ -19,12 +19,12 @@ Package {
         symbols: ["navaja_win32_*"]
         windows: Link {
             c_sources: ["win32_bridge.c"]
-            libs: ["user32", "shell32", "kernel32"]
+            libs: ["user32", "shell32", "kernel32", "ws2_32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
     deps: [
-        Dep { name: "navaja", source: .Path { path: ".." }, caps: [.Env, .Fs, .Scheduler, .Stdio] }
+        Dep { name: "navaja", source: .Path { path: ".." }, caps: [.Env, .Fs, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "image", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }

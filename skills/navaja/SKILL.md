@@ -1,21 +1,21 @@
 ---
 name: navaja
-description: Ultra-fast local CLI toolkit in Blood (zero FFI, native parallel execution) for AI agents on Windows to map folders, find duplicates (BLAKE3), search, safely organize files with --simular dry-runs, and transform images and PDFs.
+description: Ultra-fast local CLI toolkit in Blood (single-pass Win32 FindFirstFileExW + OneDrive CLOUD_ONLY safety, native parallel execution) for AI agents on Windows to map folders, find duplicates (BLAKE3), search, safely organize files with --simular dry-runs, and transform images (EXIF-aware) and PDFs.
 ---
 
 # Navaja-Blood CLI for AI Agents
 
-Use `navaja-blood` when an agent needs blazing-fast local folder inspection, parallel file search, exact BLAKE3 duplicate detection, dry-run file moves, or pure-native image & PDF transformations.
+Use `navaja-blood` when an agent needs blazing-fast local folder inspection (without hydrating OneDrive `CLOUD_ONLY` files), parallel file search, exact BLAKE3 duplicate detection, dry-run file moves, or pure-native image & PDF transformations.
 
 Exit code `0` = success, `1` = runtime error, `2` = invalid usage.
 
 ## Commands
 
 ```powershell
-# Parallel folder x-ray (counts/bytes by family + top heaviest files)
+# Parallel single-pass folder x-ray (counts/bytes by family, cloud_only_files, top heaviest)
 navaja-blood mapa "C:\Users\migue\Downloads" --top 15 --json
 
-# 3-phase exact duplicate finder (size -> 4 KB prefix -> parallel BLAKE3)
+# 3-phase exact duplicate finder skipping OneDrive CLOUD_ONLY (size -> 4 KB prefix -> BLAKE3)
 navaja-blood duplicados "C:\Users\migue\Downloads" --min-kb 10 --json
 
 # Fast buffered listing & parallel work-stealing recursive search

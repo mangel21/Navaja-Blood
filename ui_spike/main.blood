@@ -15,6 +15,7 @@ extern service Win32Bridge {
     fn attach(raw_handle: u64) -> u64 = "navaja_win32_attach"
     fn current_hwnd() -> u64 = "navaja_win32_current_hwnd"
     fn pop_drop(mut out: [u8]) -> i32 = "navaja_win32_pop_drop"
+    fn pop_ipc_open(mut out: [u8]) -> i32 = "navaja_win32_pop_ipc_open"
     fn is_cloud_only(path_utf8: [u8]) -> i32 = "navaja_win32_is_cloud_only"
     fn set_tray_mode(enabled: i32) -> i32 = "navaja_win32_set_tray_mode"
     fn hide_to_tray() -> i32 = "navaja_win32_hide_to_tray"
@@ -25,6 +26,14 @@ extern service Win32Bridge {
     fn is_fullscreen() -> i32 = "navaja_win32_is_fullscreen"
     fn spawn_viewer(path_utf8: [u8]) -> i32 = "navaja_win32_spawn_viewer"
     fn unix_us() -> u64 = "navaja_win32_unix_us"
+    fn try_handover(port: u32, path_utf8: [u8]) -> i32 = "navaja_win32_try_handover"
+    fn start_ipc_server(port: u32) -> i32 = "navaja_win32_start_ipc_server"
+    fn stop_ipc_server() = "navaja_win32_stop_ipc_server"
+    fn video_open(path_utf8: [u8], max_w: u32, max_h: u32, muted: i32) -> i32 = "navaja_win32_video_open"
+    fn video_poll(mut out_rgba: [u8], mut meta_out: [u64]) -> i32 = "navaja_win32_video_poll"
+    fn video_toggle_pause() -> i32 = "navaja_win32_video_toggle_pause"
+    fn video_close() -> i32 = "navaja_win32_video_close"
+    fn video_codec(mut out: [u8]) -> i32 = "navaja_win32_video_codec"
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +164,7 @@ enum Msg {
     OpenSecondViewer
     ShowToolsFromViewer
     OpenInViewer(str)
+    ToggleVideoPause
     HandleDroppedPaths(Vec<str>)
     FocusDeepSearch
     // Pestanas y explorador
@@ -268,6 +278,13 @@ priv struct ViewerState {
     orientation: u8 = 1u8
     size_bytes: u64 = 0u64
     cloud_only: bool = false
+    is_video: bool = false
+    video_playing: bool = false
+    video_codec: str = ""
+    video_is_hevc: bool = false
+    video_frame_verified: bool = false
+    video_first_marked: bool = false
+    video_frames: u64 = 0u64
     image_id: ui.ImageId = ui.ImageId.none()
     error: str = ""
 }
@@ -284,8 +301,10 @@ priv struct State {
     hwnd: u64 = 0u64
     fullscreen: bool = false
     tray_mode: bool = false
+    muted: bool = false
     want_toggle_fullscreen: bool = false
     want_toggle_tray: bool = false
+    want_toggle_video_pause: bool = false
     want_spawn_viewer: str = ""
     pending_viewer_path: str = ""
     // Visor GPU
@@ -710,8 +729,28 @@ priv fn parse_open_arg(args: [str]) -> Option<str> {
     .None
 }
 
+priv fn has_flag_arg(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn parse_ipc_port() -> u32 needs { std.sys.Env } {
+    match std.sys.Env.var("NAVAJA_IPC_PORT") {
+        .Some(v) if !v.is_empty() => {
+            let parsed: u64 = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if parsed > 0u64 && parsed <= 65535u64 { parsed.to_u32() } else { 0u32 }
+        }
+        _ => 0u32
+    }
+}
+
 /// Estado inicial sin E/S bloqueante: el listado de carpeta ocurre DESPUES del primer `Present`.
-priv fn fast_initial_state(open_path: Option<str>) -> State needs { std.sys.Env, std.sys.Fs } {
+priv fn fast_initial_state(open_path: Option<str>, preload_tray: bool) -> State needs { std.sys.Env, std.sys.Fs } {
     let home: str = match std.sys.Env.var("USERPROFILE") {
         .Some(v) => v
         .None => match std.sys.Env.var("HOME") {
@@ -727,7 +766,11 @@ priv fn fast_initial_state(open_path: Option<str>) -> State needs { std.sys.Env,
             if has_desk { desk } else { home.clone() }
         }
     }
-    let tray = match std.sys.Env.var("NAVAJA_TRAY") {
+    let tray = preload_tray || match std.sys.Env.var("NAVAJA_TRAY") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+    let muted = match std.sys.Env.var("NAVAJA_MUTED") {
         .Some(v) => v == "1"
         .None => false
     }
@@ -739,6 +782,7 @@ priv fn fast_initial_state(open_path: Option<str>) -> State needs { std.sys.Env,
             pending_start_dir: start_dir.clone(),
             initial_dir_loaded: false,
             tray_mode: tray,
+            muted,
             pending_viewer_path: p.clone(),
             viewer: ViewerState { path: p.clone(), name: leaf_name(p) },
             tabs: [FolderTab { title: leaf_name(start_dir), dir: start_dir }],
@@ -751,15 +795,17 @@ priv fn fast_initial_state(open_path: Option<str>) -> State needs { std.sys.Env,
             pending_start_dir: start_dir.clone(),
             initial_dir_loaded: false,
             tray_mode: tray,
+            muted,
             tabs: [FolderTab { title: leaf_name(start_dir), dir: start_dir, summary: "Cargando..." }],
             active_tab: 0u64,
         }
     }
 }
 
-/// Carga una imagen en el visor GPU (D3D12) respetando orientacion EXIF y sin hidratar OneDrive CLOUD_ONLY.
-priv fn load_viewer_image_live(mut s: State, mut sh: ui.Window, path: str) needs { std.sys.Fs, ui.WindowHost, Win32Bridge } {
+/// Carga imagen (EXIF + D3D12) o video (H.264 / HEVC -> RGBA D3D12) sin hidratar OneDrive CLOUD_ONLY.
+priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs { std.sys.Fs, ui.WindowHost, Win32Bridge } {
     let p_bytes: [u8] = path
+    let _ = Win32Bridge.video_close()
     if !s.viewer.image_id.is_none() {
         sh.release_image(s.viewer.image_id)
         s.viewer.image_id = ui.ImageId.none()
@@ -768,6 +814,15 @@ priv fn load_viewer_image_live(mut s: State, mut sh: ui.Window, path: str) needs
     s.viewer.name = leaf_name(path)
     s.viewer.error = ""
     s.viewer.cloud_only = false
+    s.viewer.is_video = false
+    s.viewer.video_playing = false
+    s.viewer.video_codec = ""
+    s.viewer.video_is_hevc = false
+    s.viewer.video_frame_verified = false
+    s.viewer.video_first_marked = false
+    s.viewer.video_frames = 0u64
+    s.viewer.width = 0u32
+    s.viewer.height = 0u32
 
     if Win32Bridge.is_cloud_only(p_bytes) != 0 {
         s.viewer.cloud_only = true
@@ -787,6 +842,29 @@ priv fn load_viewer_image_live(mut s: State, mut sh: ui.Window, path: str) needs
     }
     s.viewer.size_bytes = sz
     s.viewer.version = "${path}|${sz}|${mtime_ns}"
+
+    if navaja.kind_of(path) == .Some(.Video) {
+        let muted_flag: i32 = if s.muted { 1 } else { 0 }
+        let ok = Win32Bridge.video_open(p_bytes, 960u32, 540u32, muted_flag)
+        if ok == 0 {
+            s.viewer.error = "No se pudo iniciar la decodificación de vídeo (requiere ffmpeg en PATH)."
+            return
+        }
+        s.viewer.is_video = true
+        s.viewer.video_playing = true
+        let cbuf: [u8; 32] = [0u8; 32]
+        let cn = Win32Bridge.video_codec(mut cbuf)
+        if cn > 0 {
+            let clen = cn.to_u64()
+            let cb = std.bytes.Bytes.with_capacity(clen)
+            cb.push_bytes(cbuf[0..clen])
+            s.viewer.video_codec = std.text.from_utf8_lossy(cb.view_of())
+        } else {
+            s.viewer.video_codec = "video"
+        }
+        s.viewer.video_is_hevc = s.viewer.video_codec == "hevc" || s.viewer.video_codec == "h265"
+        return
+    }
 
     let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -855,6 +933,11 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.pending_viewer_path = path.clone()
             s.viewer.path = path.clone()
             s.viewer.name = leaf_name(path)
+        }
+        .ToggleVideoPause => {
+            if s.view == VIEW_VIEWER && s.viewer.is_video {
+                s.want_toggle_video_pause = true
+            }
         }
         .HandleDroppedPaths(paths) => {
             if !paths.is_empty() {
@@ -1020,7 +1103,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 if same && s.tabs[t].entries[ix].kind is .Dir {
                     let next_dir = s.tabs[t].entries[ix].path.clone()
                     load_dir_in_tab(mut s, t, next_dir)
-                } else if same && s.tabs[t].entries[ix].family == .Some(.Image) {
+                } else if same && (s.tabs[t].entries[ix].family == .Some(.Image) || s.tabs[t].entries[ix].family == .Some(.Video)) {
                     let img_path = s.tabs[t].entries[ix].path.clone()
                     s.view = VIEW_VIEWER
                     s.pending_viewer_path = img_path.clone()
@@ -1054,7 +1137,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     if s.tabs[t].entries[ix].kind is .Dir {
                         let next_dir = s.tabs[t].entries[ix].path.clone()
                         load_dir_in_tab(mut s, t, next_dir)
-                    } else if s.tabs[t].entries[ix].family == .Some(.Image) {
+                    } else if s.tabs[t].entries[ix].family == .Some(.Image) || s.tabs[t].entries[ix].family == .Some(.Video) {
                         let img_path = s.tabs[t].entries[ix].path.clone()
                         s.view = VIEW_VIEWER
                         s.pending_viewer_path = img_path.clone()
@@ -1783,12 +1866,20 @@ priv fn draw_topbar(s: State, st: Styles, mut v: ui.View<Msg>) {
             "Navaja · Archivos"
         }
         v.text("tb_title", title_text, st.nav_active_txt)
-        if s.view == VIEW_VIEWER && s.viewer.width > 0u32 {
+        if s.view == VIEW_VIEWER && s.viewer.is_video {
+            let tag = if s.viewer.video_is_hevc { "HEVC (D3D12)" } else { "${s.viewer.video_codec} (D3D12)" }
+            let state_lbl = if s.viewer.video_playing { "Reproduciendo" } else { "Pausa" }
+            v.text("tb_meta", "${s.viewer.width}×${s.viewer.height} · ${tag} · ${state_lbl}", st.meta)
+        } else if s.view == VIEW_VIEWER && s.viewer.width > 0u32 {
             v.text("tb_meta", "${s.viewer.width}×${s.viewer.height} · EXIF ${s.viewer.orientation}", st.meta)
         } else if s.view == VIEW_VIEWER && s.viewer.cloud_only {
             v.text("tb_cloud", "OneDrive CLOUD_ONLY", st.err)
         }
         v.space()
+        if s.view == VIEW_VIEWER && s.viewer.is_video {
+            let p_lbl = if s.viewer.video_playing { "Pausar" } else { "Reanudar" }
+            v.button_box("tb_vpause", p_lbl, .Hug, .Fixed(24.0), st.btn_sec, .ToggleVideoPause)
+        }
         if s.viewer_only {
             v.button_box("tb_tools", "Herramientas", .Hug, .Fixed(24.0), st.btn_sec, .ShowToolsFromViewer)
         }
@@ -1869,7 +1960,7 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("engine_tag", "Navaja v0.4 · D3D12", st.meta)
+            v.text("engine_tag", "Navaja v0.5 · D3D12", st.meta)
         }
     }
 }
@@ -2275,6 +2366,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { ctrl: true, shift: true }, .FocusDeepSearch)
         v.key(ui.KeyIn.Char { ch: 'F' }, ui.Mods { ctrl: true, shift: true }, .FocusDeepSearch)
         v.key(ui.KeyIn.F { n: 11u8 }, ui.Mods {}, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: ' ' }, ui.Mods {}, .ToggleVideoPause)
         v.key(ui.KeyIn.Enter, ui.Mods {}, .EnterSelectedDir)
     }
 }
@@ -2293,45 +2385,153 @@ priv fn drain_win32_drops() -> Vec<str> needs { Win32Bridge } {
     out
 }
 
+priv fn poll_ipc_open_path() -> Option<str> needs { Win32Bridge } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let n = Win32Bridge.pop_ipc_open(mut buf)
+    if n < 0 { return .None }
+    if n == 0 { return .Some("") }
+    let len = n.to_u64()
+    let copy = std.bytes.Bytes.with_capacity(len)
+    copy.push_bytes(buf[0..len])
+    .Some(std.text.from_utf8_lossy(copy.view_of()))
+}
+
+priv fn poll_video_frame_live(mut s: State, mut sh: ui.Window, mut rgba_buf: Vec<u8>) -> bool needs { ui.WindowHost, Win32Bridge } {
+    if !s.viewer.is_video { return false }
+    let meta: [u64; 8] = [0u64; 8]
+    let rc = Win32Bridge.video_poll(mut rgba_buf, mut meta)
+    if rc == -2 {
+        let needed = meta[0] * meta[1] * 4u64
+        if needed > 0u64 && needed <= 16_777_216u64 {
+            rgba_buf = Vec.filled<u8>(needed, 0u8)
+            let rc2 = Win32Bridge.video_poll(mut rgba_buf, mut meta)
+            if rc2 != 1 { return false }
+        } else {
+            return false
+        }
+    } else if rc != 1 {
+        return false
+    }
+    let vw = meta[0]
+    let vh = meta[1]
+    let needed = vw * vh * 4u64
+    if vw == 0u64 || vh == 0u64 || needed > rgba_buf.len() { return false }
+    if !s.viewer.image_id.is_none() {
+        sh.release_image(s.viewer.image_id)
+        s.viewer.image_id = ui.ImageId.none()
+    }
+    s.viewer.width = vw.to_u32()
+    s.viewer.height = vh.to_u32()
+    s.viewer.video_is_hevc = meta[3] != 0u64
+    s.viewer.video_playing = meta[4] != 0u64
+    s.viewer.video_frame_verified = meta[5] != 0u64
+    s.viewer.video_frames = meta[2]
+    let cbuf: [u8; 32] = [0u8; 32]
+    let cn = Win32Bridge.video_codec(mut cbuf)
+    if cn > 0 {
+        let clen = cn.to_u64()
+        let cb = std.bytes.Bytes.with_capacity(clen)
+        cb.push_bytes(cbuf[0..clen])
+        s.viewer.video_codec = std.text.from_utf8_lossy(cb.view_of())
+    }
+    s.viewer.image_id = sh.upload_image(rgba_buf[0..needed], vw, vh)
+    true
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live, Win32Bridge } {
         mark_timing_live("proceso")
         let args = std.os.args()
         let open_arg = parse_open_arg(args)
+        let preload_tray = has_flag_arg(args, "--precargar")
+        let ipc_port = parse_ipc_port()
+
+        // Si existe una instancia residente en NAVAJA_IPC_PORT, entregar y salir en < 20 ms
+        if !preload_tray && ipc_port > 0u32 {
+            let hand_str: str = match open_arg {
+                .Some(p) => p.clone()
+                .None => ""
+            }
+            let hb: [u8] = hand_str
+            if Win32Bridge.try_handover(ipc_port, hb) != 0 {
+                mark_timing_live("entregado a instancia residente")
+                return 0u8
+            }
+        }
+
         let title = match open_arg {
             .Some(p) => "Navaja · ${leaf_name(p)}"
             .None => "Navaja"
         }
 
+        // Pre-arrancar decodificacion de video EN PARALELO con ui.Window.open (D3D12 init)
+        // para que el fotograma 0 ya este en RAM en cuanto abra la ventana.
+        let s = fast_initial_state(open_arg, preload_tray)
+        let prestarted_video = false
+        if !s.pending_viewer_path.is_empty() && navaja.kind_of(s.pending_viewer_path) == .Some(.Video) {
+            let pb: [u8] = s.pending_viewer_path
+            if Win32Bridge.is_cloud_only(pb) == 0 {
+                let muted_flag: i32 = if s.muted { 1 } else { 0 }
+                if Win32Bridge.video_open(pb, 960u32, 540u32, muted_flag) != 0 {
+                    prestarted_video = true
+                    s.viewer.is_video = true
+                    s.viewer.video_playing = true
+                    s.viewer.video_codec = "video"
+                    s.pending_viewer_path = ""
+                }
+            }
+        }
+
         // Abrir ventana D3D12 y enganchar WM_DROPFILES ANTES de escanear carpetas
-        let sh = ui.Window.open(1160.0, 720.0, title, .Dark, ui.SurfaceMode.Standard {})
+        let sh = ui.Window.open(1160.0, 720.0, title, .Dark, ui.SurfaceMode.Standard { start_hidden: preload_tray })
         let hwnd = Win32Bridge.attach(sh.host_handle())
         let w = ui.Scene.open<Msg>(1024u64, 1160.0, 720.0)
-        let s = fast_initial_state(open_arg)
         s.hwnd = hwnd
         if s.tray_mode {
             let _ = Win32Bridge.set_tray_mode(1)
         }
+        if preload_tray {
+            let _ = Win32Bridge.hide_to_tray()
+        }
+        if ipc_port > 0u32 {
+            let _ = Win32Bridge.start_ipc_server(ipc_port)
+        }
         mark_timing_live("ventana creada")
 
-        // Primer Present real con la barra fija de 34 pt y entrada/arrastre listos
-        let k0 = w.step_host_with(s, mut sh, draw)
-        let _ = sh.present(mut w, k0, true)
-        mark_timing_live("entrada disponible")
+        let vid_rgba: Vec<u8> = []
+        if prestarted_video && poll_video_frame_live(mut s, mut sh, mut vid_rgba) && s.viewer.video_frame_verified {
+            // El primer fotograma del video ya llego durante D3D12 init: pintarlo en el Present 0
+            let k0 = w.step_host_with(s, mut sh, draw)
+            let _ = sh.present(mut w, k0, true)
+            mark_timing_live("entrada disponible")
+            s.viewer.video_first_marked = true
+            mark_timing_live("se ve ${s.viewer.name}")
+            mark_timing_live("todo montado")
+        } else {
+            // Primer Present real con la barra fija de 34 pt y entrada/arrastre listos
+            let k0 = w.step_host_with(s, mut sh, draw)
+            let _ = sh.present(mut w, k0, true)
+            mark_timing_live("entrada disponible")
+            if preload_tray {
+                mark_timing_live("residente listo")
+            }
+        }
 
-        // Si se paso --abrir <foto>, decodificar con EXIF, subir a D3D12 y presentar YA
+        // Si se paso --abrir <foto> (o video no pre-arrancado), abrir YA en D3D12
         if !s.pending_viewer_path.is_empty() {
             let vp = s.pending_viewer_path.clone()
             s.pending_viewer_path = ""
-            load_viewer_image_live(mut s, mut sh, vp)
-            w.invalidate()
-            let kv = w.step_host_with(s, mut sh, draw)
-            let _ = sh.present(mut w, kv, true)
-            if !s.viewer.image_id.is_none() {
-                mark_timing_live("foto visible")
-                mark_timing_live("se ve ${s.viewer.name}")
+            load_viewer_media_live(mut s, mut sh, vp)
+            if !s.viewer.is_video {
+                w.invalidate()
+                let kv = w.step_host_with(s, mut sh, draw)
+                let _ = sh.present(mut w, kv, true)
+                if !s.viewer.image_id.is_none() {
+                    mark_timing_live("foto visible")
+                    mark_timing_live("se ve ${s.viewer.name}")
+                }
+                mark_timing_live("todo montado")
             }
-            mark_timing_live("todo montado")
         }
 
         let ev: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 64]
@@ -2346,6 +2546,26 @@ pub fn main() -> u8 {
                 mark_timing_live("todo montado")
             }
 
+            // Atender entregas de Inicio rapido (instancia residente -> mismo HWND)
+            if poll_ipc_open_path() is .Some(ipc_path) {
+                let _ = Win32Bridge.restore_from_tray()
+                if !ipc_path.is_empty() {
+                    s.view = VIEW_VIEWER
+                    load_viewer_media_live(mut s, mut sh, ipc_path)
+                    w.invalidate()
+                    if !s.viewer.is_video {
+                        let ki = w.step_host_with(s, mut sh, draw)
+                        let _ = sh.present(mut w, ki, true)
+                        if !s.viewer.image_id.is_none() {
+                            mark_timing_live("foto visible")
+                            mark_timing_live("se ve ${s.viewer.name}")
+                        }
+                    }
+                } else {
+                    w.invalidate()
+                }
+            }
+
             // Consumir rutas soltadas por WM_DROPFILES (incluidas las del primer fotograma)
             let dropped = drain_win32_drops()
             if !dropped.is_empty() {
@@ -2353,7 +2573,20 @@ pub fn main() -> u8 {
                 w.invalidate()
             }
 
-            let alive = sh.poll_inputs_with(16u64, mut ev, mut w, mut s, ui.OutlineText {}, draw, { mut st, move msg, move cmds =>
+            // Actualizar fotograma de video GPU D3D12 si hay video activo
+            if s.viewer.is_video && poll_video_frame_live(mut s, mut sh, mut vid_rgba) {
+                w.invalidate()
+                let kvf = w.step_host_with(s, mut sh, draw)
+                let _ = sh.present(mut w, kvf, true)
+                if !s.viewer.video_first_marked && s.viewer.video_frame_verified {
+                    s.viewer.video_first_marked = true
+                    mark_timing_live("se ve ${s.viewer.name}")
+                    mark_timing_live("todo montado")
+                }
+            }
+
+            let wait_ms: u64 = if s.viewer.is_video { 4u64 } else { 16u64 }
+            let alive = sh.poll_inputs_with(wait_ms, mut ev, mut w, mut s, ui.OutlineText {}, draw, { mut st, move msg, move cmds =>
                 on_action(mut st, move msg, move cmds)
             })
             if !alive || !sh.is_open() || w.quit || Win32Bridge.close_requested() != 0 { break }
@@ -2370,6 +2603,11 @@ pub fn main() -> u8 {
                 s.tray_mode = Win32Bridge.set_tray_mode(next) != 0
                 w.invalidate()
             }
+            if s.want_toggle_video_pause {
+                s.want_toggle_video_pause = false
+                s.viewer.video_playing = Win32Bridge.video_toggle_pause() != 0
+                w.invalidate()
+            }
             if !s.want_spawn_viewer.is_empty() {
                 let target = s.want_spawn_viewer.clone()
                 s.want_spawn_viewer = ""
@@ -2379,7 +2617,7 @@ pub fn main() -> u8 {
             if !s.pending_viewer_path.is_empty() {
                 let vp = s.pending_viewer_path.clone()
                 s.pending_viewer_path = ""
-                load_viewer_image_live(mut s, mut sh, vp)
+                load_viewer_media_live(mut s, mut sh, vp)
                 w.invalidate()
             }
 
@@ -2387,6 +2625,8 @@ pub fn main() -> u8 {
             let _ = sh.present(mut w, kind, true)
             frame_idx += 1u64
         }
+        let _ = Win32Bridge.video_close()
+        Win32Bridge.stop_ipc_server()
         sh.close()
         0u8
     }

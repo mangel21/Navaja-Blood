@@ -6,6 +6,14 @@ Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades expl
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería completo, las capacidades verificadas de Blood `v0.0.25`, las brechas reales en Windows y la hoja de ruta por fases.
 
+## Novedades en v0.5 (`FindFirstFileExW` en 40 ms, vídeo GPU D3D12 H.264/HEVC e Inicio rápido)
+
+- **`mapa` 10.000 archivos en 40,3 ms (`src/win32_fs.c` + `Win32FastFs` en `src/agent.blood`):** puente Win32 mínimo (`kernel32` `FindFirstFileExW` con `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH` en un único pase, cero `stat()`, manteniendo `--portable` y todas las pruebas deterministas en `MemFs`). Baja de **204,6 ms** (v0.4) a **40,3 ms** (mín. 35,7 / pico 45,3 ms — **5,1× más rápido**, **7,1× frente a Python** e incluso más rápido que Rust `46,8 ms`) e incorpora detección real de OneDrive `CLOUD_ONLY` en `mapa` (`cloud_only_files`) y `duplicados` (`skipped_cloud_only`).
+- **Visor de vídeo nativo GPU Direct3D 12 (H.264 y HEVC) en `ui_spike/navaja-blood-ui.exe`:** decodificador asíncrono con pre-arranque solapado en paralelo con `ui.Window.open`, `ffprobe` en hilo separado para etiquetar `h264`/`hevc` sin bloquear el fotograma 0, verificación de píxeles no negros, pausa/reanudar (`Espacio`), audio opcional (`NAVAJA_MUTED=1`) y guardia OneDrive `CLOUD_ONLY`.
+  - **H.264 720p en frío:** **954,5 ms** (mín. 934,0 / pico 962,2 ms) — **2,9× más rápido que Python (2.750 ms)** y **2,2× más rápido que WebView2 (2.139 ms)**.
+  - **HEVC `.mov` en frío:** **901,4 ms** (mín. 837,7 / pico 915,4 ms).
+- **Inicio rápido (`--precargar` + entrega loopback `NAVAJA_IPC_PORT`):** la instancia residente en bandeja recibe archivos en **42,3 ms** y pinta una foto JPEG 1200×800 nueva en GPU sobre el **mismo `HWND`** en **91,8 ms** (mín. 80,5 / pico 116,3 ms).
+
 ## Novedades en v0.4 (arranque D3D12 sin consola, `WM_DROPFILES`, EXIF y estabilidad visual)
 
 - **`SUBSYSTEM:WINDOWS` nativo en Blood `v0.0.25` (`ui_spike/package.blood` + `ui_spike/win32_bridge.c`):** verificado `ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]` → PE `Subsystem == 2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`), **cero ventana de consola adjunta** al abrir desde el lanzador o el Explorador.
@@ -47,17 +55,18 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 - **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto thin`.
 - `blood check`: **OK** en todo el workspace.
 - `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
-- `blood test`: **24/24 pruebas en verde** (19 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + orientación EXIF-6, `pkg/pdf`, `agent.blood` y propiedad `std.Tape` + 5 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` y lista virtualizada de 2.000 filas sobre los 4 temas).
+- `blood test`: **25/25 pruebas en verde** (20 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 5 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` y lista virtualizada de 2.000 filas sobre los 4 temas).
 - **Binarios compilados (`--release --opt 3 --lto thin`):**
-  - `navaja-blood.exe`: **2,16 MiB** (2.269.696 bytes, núcleo puro sin FFI).
-  - `ui_spike/navaja-blood-ui.exe`: **3,40 MiB** (3.561.472 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + puente mínimo `win32_bridge.c` para `WM_DROPFILES`/bandeja/pantalla completa/OneDrive, cero WebView2).
-- **Benchmarks gráficos v0.4 en esta máquina (perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
-  - Proceso creado: **24,5 ms** (pico 26,9 ms).
-  - Ventana principal · entrada disponible (1er `Present` + `WM_DROPFILES` + teclado): **561,9 ms** (pico **581,4 ms**; perfil nuevo 584,1 ms) · base v0.3: 639,9 ms (con consola) · Python: 996 ms.
-  - Ventana principal · desde lanzador real (`ShellExecuteExW`): **603,9 ms** (pico **638,7 ms**; todo montado **649,2 ms**, pico 693,3 ms).
-  - Ventana principal · todas las herramientas listas: **593,9 ms** (pico **609,0 ms**) frente a 1.560,2 ms Rust y 2.640 ms Python.
-  - JPEG 1200×800 en visor GPU (EXIF + subida D3D12): **573,4 ms** (pico **584,2 ms**; perfil nuevo 599,4 ms; todo montado 584,6 ms) frente a 980 ms Python (visor 2.440 ms) y 1.678,0 ms Rust.
-  - Agente `mapa` 10.000 archivos (20×500): **204,6 ms** (min 190,7 / pico 210,0 ms) vs 44,1 ms Rust (`FindFirstFileExW`) y 284,7 ms Python.
+  - `navaja-blood.exe`: **2,27 MiB** (2.380.288 bytes, CLI nativa con `FindFirstFileExW` en un pase y OneDrive `CLOUD_ONLY`).
+  - `ui_spike/navaja-blood-ui.exe`: **3,45 MiB** (3.615.232 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite, visor GPU de fotos EXIF y vídeo H.264/HEVC, Inicio rápido `--precargar`, cero WebView2).
+- **Benchmarks gráficos v0.5 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
+  - Proceso creado: **25,6 ms** (pico 28,0 ms).
+  - Ventana principal · entrada disponible / todo montado: **625,3 ms** (pico 658,0) / **672,4 ms** (pico 694,6) · desde lanzador `ShellExecuteExW`: **661,4 ms** / **693,5 ms** (vs 2.640 ms Python).
+  - JPEG 1200×800 en frío (EXIF + GPU D3D12): **653,0 ms** (pico 710,4; todo montado **665,0 ms** vs 2.440 ms Python).
+  - JPEG 1200×800 con Inicio rápido (`--precargar`, mismo `HWND`): **91,8 ms** (mín. 80,5 / pico 116,3 ms; entrega 42,3 ms).
+  - Vídeo H.264 720p en frío (GPU D3D12): **954,5 ms** (mín. 934,0 / pico **962,2 ms** vs 2.750 ms Python y 2.138,6 ms Rust).
+  - Vídeo HEVC `.mov` en frío (GPU D3D12): **901,4 ms** (mín. 837,7 / pico **915,4 ms** vs 2.500–2.900 ms Python y 2.206,1 ms Rust).
+  - Agente `mapa` 10.000 archivos (20×500): **40,3 ms** (mín. 35,7 / pico **45,3 ms**) vs 46,8 ms Rust y 284,7 ms Python.
 - **Benchmarks CLI y motores v0.3 (mediana, 16 hilos):**
   - Arranque frío CLI (`formatos`): **17,0 ms** (vs 21,8 ms Rust / 174,7 ms Python).
   - Listar 10.000 archivos (`ls`): **42,5 ms** (vs 40,3 ms Rust / 184,1 ms Python).
