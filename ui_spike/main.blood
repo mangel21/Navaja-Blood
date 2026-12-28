@@ -1,8 +1,6 @@
-/// Prototipo visual de Navaja sobre `pkg/ui` (D3D12 + DirectWrite en Windows).
-/// Respeta la paleta estrictamente monocroma y el contrato de tres columnas de `DESIGN.md`:
-///   - Rail izquierdo (208 pt, plegable a 62 pt)
-///   - Lista central de archivos con la etiqueta de formato (`HEIC → JPG`)
-///   - Inspector derecho (280 pt) con chips de salida y accion primaria en blanco papel (`#f2f2ef`)
+/// Aplicacion de escritorio nativa de Navaja en Blood (Direct3D 12 + DirectWrite, sin WebView2).
+/// Conectada al nucleo real de `navaja` (`list_dir`, `search_dir_par`, `convert_batch_par`,
+/// `human_size`, `size_change`) y a los dialogos/portapapeles nativos de Windows (`ui.desktop`).
 namespace navaja.ui_spike
 
 // Paleta estrictamente monocroma de Navaja (DESIGN.md -> tema Negro).
@@ -18,55 +16,544 @@ priv fn c_fg_2() -> ui.Color { ui.Color.from_rgb(0xa8a8a4u32, 1.0) }
 priv fn c_fg_3() -> ui.Color { ui.Color.from_rgb(0x82827du32, 1.0) }
 priv fn c_paper() -> ui.Color { ui.Color.from_rgb(0xf2f2efu32, 1.0) }
 priv fn c_ok() -> ui.Color { ui.Color.from_rgb(0x63c993u32, 1.0) }
+priv fn c_err() -> ui.Color { ui.Color.from_rgb(0xff7a6eu32, 1.0) }
 
-const NAV_MAIN: [str; 5] = ["Convertir", "PDF", "Descargar", "Abrir", "Archivos"]
-const NAV_SHORT: [str; 5] = ["CV", "PD", "DL", "AB", "AR"]
-const NAV_FOOT: [str; 3] = ["Capturar", "Actividad", "Ajustes"]
-const TARGETS: [str; 3] = ["JPG", "PNG", "WEBP"]
+const TARGETS: [str; 6] = ["jpg", "png", "webp", "bmp", "qoi", "gif"]
+const TARGET_LABELS: [str; 6] = ["JPG", "PNG", "WEBP", "BMP", "QOI", "GIF"]
+const QUALITIES: [u32; 3] = [70u32, 85u32, 95u32]
+const QUALITY_LABELS: [str; 3] = ["70%", "85%", "95%"]
+const MAX_SIDES: [u32; 3] = [0u32, 1920u32, 1280u32]
+const MAX_SIDE_LABELS: [str; 3] = ["Original", "1920 px", "1280 px"]
 
-const FILE_NAMES: [str; 4] = [
-    "viaje_costa.heic",
-    "captura_sesion.png",
-    "informe_q4.pdf",
-    "entrevista_master.wav",
-]
-const FILE_SRC: [str; 4] = ["HEIC", "PNG", "PDF", "WAV"]
-const FILE_META: [str; 4] = [
-    "4032 × 3024 · 3,4 MB",
-    "2560 × 1440 · 1,8 MB",
-    "18 páginas · A4 · 6,2 MB",
-    "48 kHz · 24-bit · 42,0 MB",
-]
+priv const VIEW_CONVERT: u64 = 0u64
+priv const VIEW_FILES: u64 = 1u64
+priv const MAX_VISIBLE_ROWS: u64 = 250u64
 
-@derive(Copy, Eq)
+@derive(Eq)
 enum Msg {
     ToggleRail
-    SelectSection(u64)
-    SelectFile(u64)
+    SelectView(u64)
+    // Archivos
+    OpenFolder(str)
+    GoUp
+    ReloadDir
+    PickFolder
+    ToggleHidden
+    SetQuery(str)
+    RunSearch
+    ClearSearch
+    SelectEntry(u64)
+    EnterSelectedDir
+    QueueSelectedEntry
+    CopySelectedEntry
+    RevealSelectedEntry
+    // Convertir
+    PickPhotos
+    PasteClipboardFiles
+    ClearQueue
+    SelectQueueItem(u64)
+    RemoveQueueItem(u64)
     SelectTarget(u64)
+    SelectQuality(u64)
+    SelectMaxSide(u64)
+    PickOutDir
+    ResetOutDir
+    ToggleOverwrite
     RunConvert
-    ResetStatus
+    CopyResults
+    RevealFirstResult
 }
 
-@derive(Copy)
-struct State {
-    section: u64 = 0
-    selected_file: u64 = 0
-    selected_target: u64 = 0
+priv struct QueueItem {
+    path: str
+    name: str
+    ext_upper: str
+    size_bytes: u64
+    status: u8 = 0u8 // 0 = pendiente, 1 = ok, 2 = error
+    dst: str = ""
+    summary: str = ""
+}
+
+priv struct State {
+    view: u64 = VIEW_FILES
     rail_collapsed: bool = false
-    converted: bool = false
-    runs: u64 = 0
+    // Explorador real
+    current_dir: str = "."
+    home_dir: str = ""
+    include_hidden: bool = false
+    query: str = ""
+    search_mode: bool = false
+    entries: Vec<navaja.ListedEntry> = []
+    selected_entry: Option<u64> = .None
+    selected_stat_size: Option<u64> = .None
+    dir_summary: str = ""
+    dir_error: str = ""
+    // Conversor real
+    queue: Vec<QueueItem> = []
+    selected_queue: Option<u64> = .None
+    target_ix: u64 = 0u64
+    quality_ix: u64 = 1u64
+    max_side_ix: u64 = 0u64
+    out_dir: str = ""
+    overwrite: bool = false
+    batch_summary: str = "Añade fotos o selecciona desde Archivos"
+    batch_error: bool = false
+    toast: str = ""
 }
 
-priv fn target_for_file(file_ix: u64, selected_target: u64) -> str {
-    if file_ix == 3 { "FLAC" } else { TARGETS[selected_target] }
+priv fn fmt_ms(elapsed_ns: u64) -> str {
+    let tenths = (elapsed_ns + 50_000u64) / 100_000u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole},${frac} ms"
+}
+
+priv fn leaf_name(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        out.push_byte(path.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        out.push_byte(up)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn load_dir(mut s: State, dir: str) needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let listed: Vec<navaja.ListedEntry> = try {
+        navaja.list_dir(dir, s.include_hidden)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.dir_error = "No se pudo abrir la carpeta (${kind})"
+            return
+        }
+    }
+    let dt = std.perf.now_ns() - t0
+    s.current_dir = dir.clone()
+    s.entries = move listed
+    s.search_mode = false
+    s.dir_error = ""
+    s.selected_entry = if s.entries.len() > 0u64 { .Some(0u64) } else { .None }
+    refresh_selected_stat(mut s)
+    s.dir_summary = "${s.entries.len()} elementos · ${fmt_ms(dt)}"
+}
+
+priv fn refresh_selected_stat(mut s: State) needs { std.sys.Fs } {
+    s.selected_stat_size = .None
+    let .Some(ix) = s.selected_entry else { return }
+    if ix >= s.entries.len() { return }
+    let e = s.entries[ix]
+    if !(e.kind is .File) { return }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st is .Some(info) {
+        s.selected_stat_size = .Some(info.len)
+    }
+}
+
+priv fn queue_contains(queue: [QueueItem], path: str) -> bool {
+    for item in queue {
+        if item.path == path { return true }
+    }
+    false
+}
+
+priv fn add_paths_to_queue(mut s: State, paths: [str]) -> u64 needs { std.sys.Fs } {
+    let added: u64 = 0u64
+    for p in paths {
+        if queue_contains(s.queue, p) { continue }
+        let ext = navaja.ext_of(p)
+        let ext_up = if ext.is_empty() { "FILE" } else { ascii_upper(ext) }
+        let size_bytes: u64 = try { std.sys.Fs.stat(p)?.len } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        s.queue.push(QueueItem {
+            path: p.clone(),
+            name: leaf_name(p),
+            ext_upper: move ext_up,
+            size_bytes,
+            status: 0u8,
+            dst: "",
+            summary: navaja.human_size(size_bytes),
+        })
+        added += 1u64
+    }
+    if s.queue.len() > 0u64 && s.selected_queue is .None {
+        s.selected_queue = .Some(0u64)
+    }
+    added
+}
+
+priv fn initial_state() -> State needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match std.sys.Env.var("USERPROFILE") {
+        .Some(v) => v
+        .None => match std.sys.Env.var("HOME") {
+            .Some(v) => v
+            .None => "."
+        }
+    }
+    let start_dir: str = if home == "." { "." } else {
+        let desk = std.path.join(home, "OneDrive\\Escritorio")
+        let has_desk: bool = try { std.sys.Fs.exists(desk)? } catch { std.sys.IoError { .. } => false }
+        if has_desk { desk } else { home.clone() }
+    }
+    let s = State { home_dir: home }
+    load_dir(mut s, start_dir)
+    s
+}
+
+priv fn entry_badge(e: navaja.ListedEntry) -> str {
+    match e.kind {
+        .Dir => "DIR"
+        .Symlink => "LINK"
+        .Other => "OTRO"
+        .File => match e.family {
+            .Some(k) => k.label()
+            .None => "Archivo"
+        }
+    }
+}
+
+priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+    s.toast = ""
+    match move msg {
+        .ToggleRail => s.rail_collapsed = !s.rail_collapsed
+        .SelectView(v) => s.view = v
+
+        .OpenFolder(dir) => {
+            s.view = VIEW_FILES
+            load_dir(mut s, dir)
+        }
+        .GoUp => {
+            let parent = navaja.parent_dir_of(s.current_dir)
+            load_dir(mut s, parent)
+        }
+        .ReloadDir => load_dir(mut s, s.current_dir.clone())
+        .PickFolder => {
+            let picked: Option<Vec<str>> = try {
+                ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Elegir carpeta"),
+                    directory: .Some(s.current_dir.clone()),
+                    can_choose_files: false,
+                    can_choose_directories: true,
+                    allows_multiple: false,
+                })?
+            } catch {
+                e => {
+                    s.toast = "Diálogo no disponible (${e})"
+                    .None
+                }
+            }
+            if picked is .Some(dirs) && dirs.len() > 0u64 {
+                load_dir(mut s, dirs[0])
+            }
+        }
+        .ToggleHidden => {
+            s.include_hidden = !s.include_hidden
+            load_dir(mut s, s.current_dir.clone())
+        }
+        .SetQuery(q) => s.query = move q
+        .RunSearch => {
+            let q = s.query.trim()
+            if q.is_empty() {
+                load_dir(mut s, s.current_dir.clone())
+            } else {
+                let t0 = std.perf.now_ns()
+                let hits: Vec<navaja.ListedEntry> = try {
+                    navaja.search_dir_par(s.current_dir, q, s.include_hidden, 500u64)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        s.dir_error = "Error al buscar (${kind})"
+                        return move cmds
+                    }
+                }
+                let dt = std.perf.now_ns() - t0
+                s.entries = move hits
+                s.search_mode = true
+                s.dir_error = ""
+                s.selected_entry = if s.entries.len() > 0u64 { .Some(0u64) } else { .None }
+                refresh_selected_stat(mut s)
+                s.dir_summary = "${s.entries.len()} resultados para «${q}» · ${fmt_ms(dt)}"
+            }
+        }
+        .ClearSearch => {
+            s.query = ""
+            load_dir(mut s, s.current_dir.clone())
+        }
+        .SelectEntry(ix) => {
+            if ix < s.entries.len() {
+                let same = s.selected_entry == .Some(ix)
+                if same && s.entries[ix].kind is .Dir {
+                    let next_dir = s.entries[ix].path.clone()
+                    load_dir(mut s, next_dir)
+                } else {
+                    s.selected_entry = .Some(ix)
+                    refresh_selected_stat(mut s)
+                }
+            }
+        }
+        .EnterSelectedDir => {
+            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
+                if s.entries[ix].kind is .Dir {
+                    let next_dir = s.entries[ix].path.clone()
+                    load_dir(mut s, next_dir)
+                }
+            }
+        }
+        .QueueSelectedEntry => {
+            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
+                let e = s.entries[ix]
+                if e.kind is .File {
+                    let added = add_paths_to_queue(mut s, [e.path.clone()])
+                    s.view = VIEW_CONVERT
+                    s.toast = if added > 0u64 { "Añadido a Convertir: ${e.name}" } else { "Ya estaba en la cola" }
+                }
+            }
+        }
+        .CopySelectedEntry => {
+            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
+                let p = s.entries[ix].path.clone()
+                let ok: bool = try { ui.desktop.clipboard_write_files([p])?; true } catch {
+                    e => {
+                        s.toast = "No se pudo copiar (${e})"
+                        false
+                    }
+                }
+                if ok { s.toast = "Archivo copiado al portapapeles (Ctrl+V)" }
+            }
+        }
+        .RevealSelectedEntry => {
+            if s.selected_entry is .Some(ix) && ix < s.entries.len() {
+                let p = s.entries[ix].path.clone()
+                let _ = try { ui.desktop.reveal_file(p)?; true } catch {
+                    e => {
+                        s.toast = "No se pudo abrir en el Explorador (${e})"
+                        false
+                    }
+                }
+            }
+        }
+
+        // --- Convertir ---
+        .PickPhotos => {
+            let picked: Option<Vec<str>> = try {
+                ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Elegir imágenes para convertir"),
+                    directory: .Some(s.current_dir.clone()),
+                    can_choose_files: true,
+                    can_choose_directories: false,
+                    allows_multiple: true,
+                    allowed_extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "qoi", "ppm"],
+                })?
+            } catch {
+                e => {
+                    s.toast = "No se pudo abrir el selector (${e})"
+                    .None
+                }
+            }
+            if picked is .Some(files) {
+                let added = add_paths_to_queue(mut s, files)
+                s.toast = "${added} archivo(s) añadido(s)"
+                s.batch_summary = "${s.queue.len()} archivo(s) listo(s)"
+                s.batch_error = false
+            }
+        }
+        .PasteClipboardFiles => {
+            let files: Vec<str> = try { ui.desktop.clipboard_read_files()? } catch {
+                e => {
+                    s.toast = "No se pudo leer el portapapeles (${e})"
+                    []
+                }
+            }
+            if files.is_empty() {
+                s.toast = "No hay archivos en el portapapeles"
+            } else {
+                let added = add_paths_to_queue(mut s, files)
+                s.toast = "${added} archivo(s) pegado(s) del portapapeles"
+                s.batch_summary = "${s.queue.len()} archivo(s) listo(s)"
+                s.batch_error = false
+            }
+        }
+        .ClearQueue => {
+            s.queue.clear()
+            s.selected_queue = .None
+            s.batch_summary = "Cola vacía"
+            s.batch_error = false
+        }
+        .SelectQueueItem(ix) => {
+            if ix < s.queue.len() { s.selected_queue = .Some(ix) }
+        }
+        .RemoveQueueItem(ix) => {
+            if ix < s.queue.len() {
+                let kept: Vec<QueueItem> = []
+                for i in 0..s.queue.len() {
+                    if i != ix {
+                        let it = s.queue[i]
+                        kept.push(QueueItem {
+                            path: it.path.clone(),
+                            name: it.name.clone(),
+                            ext_upper: it.ext_upper.clone(),
+                            size_bytes: it.size_bytes,
+                            status: it.status,
+                            dst: it.dst.clone(),
+                            summary: it.summary.clone(),
+                        })
+                    }
+                }
+                s.queue = move kept
+                s.selected_queue = if s.queue.len() > 0u64 { .Some(0u64) } else { .None }
+            }
+        }
+        .SelectTarget(ix) => {
+            if ix < 6u64 { s.target_ix = ix }
+        }
+        .SelectQuality(ix) => {
+            if ix < 3u64 { s.quality_ix = ix }
+        }
+        .SelectMaxSide(ix) => {
+            if ix < 3u64 { s.max_side_ix = ix }
+        }
+        .PickOutDir => {
+            let picked: Option<Vec<str>> = try {
+                ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Elegir carpeta de destino"),
+                    directory: .Some(s.current_dir.clone()),
+                    can_choose_files: false,
+                    can_choose_directories: true,
+                    allows_multiple: false,
+                })?
+            } catch {
+                e => {
+                    s.toast = "No se pudo elegir carpeta (${e})"
+                    .None
+                }
+            }
+            if picked is .Some(dirs) && dirs.len() > 0u64 {
+                s.out_dir = dirs[0].clone()
+            }
+        }
+        .ResetOutDir => s.out_dir = ""
+        .ToggleOverwrite => s.overwrite = !s.overwrite
+        .RunConvert => {
+            if s.queue.is_empty() {
+                s.batch_summary = "Añade imágenes primero"
+                s.batch_error = true
+                return move cmds
+            }
+            let paths: Vec<str> = []
+            for item in s.queue {
+                paths.push(item.path.clone())
+            }
+            let opts = navaja.ConvertOptions {
+                target: TARGETS[s.target_ix],
+                quality: QUALITIES[s.quality_ix],
+                max_side: MAX_SIDES[s.max_side_ix],
+                out_dir: s.out_dir.clone(),
+                overwrite: s.overwrite,
+            }
+            let t0 = std.perf.now_ns()
+            let outcomes: Vec<navaja.ConvertOutcome> = try {
+                navaja.convert_batch_par(paths, opts)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    s.batch_summary = "Error al crear carpeta de destino (${kind})"
+                    s.batch_error = true
+                    return move cmds
+                }
+            }
+            let dt = std.perf.now_ns() - t0
+            let ok_count: u64 = 0u64
+            let updated: Vec<QueueItem> = []
+            for i in 0..s.queue.len() {
+                let it = s.queue[i]
+                if i < outcomes.len() {
+                    let r = outcomes[i]
+                    if r.ok {
+                        ok_count += 1u64
+                        updated.push(QueueItem {
+                            path: it.path.clone(),
+                            name: it.name.clone(),
+                            ext_upper: it.ext_upper.clone(),
+                            size_bytes: r.before,
+                            status: 1u8,
+                            dst: r.dst.clone(),
+                            summary: navaja.size_change(r.before, r.after),
+                        })
+                    } else {
+                        updated.push(QueueItem {
+                            path: it.path.clone(),
+                            name: it.name.clone(),
+                            ext_upper: it.ext_upper.clone(),
+                            size_bytes: it.size_bytes,
+                            status: 2u8,
+                            dst: "",
+                            summary: r.error.clone(),
+                        })
+                    }
+                }
+            }
+            s.queue = move updated
+            s.batch_error = ok_count < s.queue.len()
+            s.batch_summary = "${ok_count}/${s.queue.len()} archivos · ${fmt_ms(dt)}"
+        }
+        .CopyResults => {
+            let outs: Vec<str> = []
+            for item in s.queue {
+                if item.status == 1u8 && !item.dst.is_empty() {
+                    outs.push(item.dst.clone())
+                }
+            }
+            if outs.is_empty() {
+                s.toast = "Aún no hay resultados que copiar"
+            } else {
+                let ok: bool = try { ui.desktop.clipboard_write_files(outs)?; true } catch {
+                    e => {
+                        s.toast = "Error al copiar resultados (${e})"
+                        false
+                    }
+                }
+                if ok { s.toast = "${outs.len()} resultado(s) copiado(s) (Ctrl+V)" }
+            }
+        }
+        .RevealFirstResult => {
+            for item in s.queue {
+                if item.status == 1u8 && !item.dst.is_empty() {
+                    let _ = try { ui.desktop.reveal_file(item.dst)?; true } catch {
+                        e => {
+                            s.toast = "No se pudo mostrar el resultado (${e})"
+                            false
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    move cmds
 }
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { bg: .Some(c_bg()) })
     let rail_st = v.style(ui.Style { bg: .Some(c_rail()), pad: ui.Insets.xy(12.0, 14.0) })
     let panel_st = v.style(ui.Style { bg: .Some(c_panel()), pad: ui.Insets.all(18.0) })
-    let center_st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(24.0, 18.0) })
+    let center_st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(22.0, 16.0) })
     let line_st = v.style(ui.Style { bg: .Some(c_line()) })
 
     let brand_st = v.style(ui.Style {
@@ -78,50 +565,46 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         radius: 5.0
         pad: ui.Insets.xy(10.0, 7.0)
     })
-    let title_st = v.style(ui.Style {
-        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
-        color: .Some(c_fg())
-    })
-    let group_st = v.style(ui.Style {
-        font: ui.Font.sized(16.0, ui.FACE_MEDIUM)
-        color: .Some(c_fg())
-    })
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
-        color: .Some(c_fg())
-    })
-    let meta_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MONO)
-        color: .Some(c_fg_3())
-    })
-    let sub_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-        color: .Some(c_fg_2())
-    })
-    let ok_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
-        color: .Some(c_ok())
-    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_fg()) })
+    let group_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM), color: .Some(c_fg()) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(c_fg()) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(c_fg_3()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_fg_2()) })
+    let ok_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c_ok()) })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c_err()) })
 
-    let nav_idle_box = v.style(ui.Style {
-        hover_bg: .Some(c_raise())
-        pressed_bg: .Some(c_raise_2())
-        radius: 5.0
-        pad: ui.Insets.xy(10.0, 7.0)
-    })
-    let nav_active_box = v.style(ui.Style {
+    let nav_idle_box = v.style(ui.Style { hover_bg: .Some(c_raise()), pressed_bg: .Some(c_raise_2()), radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let nav_active_box = v.style(ui.Style { bg: .Some(c_raise()), hover_bg: .Some(c_raise_2()), radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let nav_idle_txt = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(c_fg_2()) })
+    let nav_active_txt = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(c_fg()) })
+
+    let btn_sec = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+        color: .Some(c_fg())
         bg: .Some(c_raise())
         hover_bg: .Some(c_raise_2())
+        border_w: 1.0
+        border: .Some(c_line_2())
         radius: 5.0
-        pad: ui.Insets.xy(10.0, 7.0)
+        pad: ui.Insets.xy(10.0, 6.0)
     })
-    let nav_idle_txt = v.style(ui.Style {
-        font: ui.Font.sized(13.5, ui.FACE_MEDIUM)
-        color: .Some(c_fg_2())
+    let btn_pri = v.style(ui.Style {
+        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(c_bg())
+        bg: .Some(c_paper())
+        hover_bg: .Some(c_fg())
+        pressed_bg: .Some(c_fg_2())
+        radius: 5.0
+        pad: ui.Insets.xy(14.0, 9.0)
     })
-    let nav_active_txt = v.style(ui.Style {
-        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+    let field_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MONO)
         color: .Some(c_fg())
+        bg: .Some(c_panel())
+        border_w: 1.0
+        border: .Some(c_line_2())
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 6.0)
     })
     let row_idle = v.style(ui.Style {
         bg: .Some(c_bg())
@@ -130,225 +613,331 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         border_w: 1.0
         border: .Some(c_line())
         radius: 5.0
-        pad: ui.Insets.xy(14.0, 10.0)
+        pad: ui.Insets.xy(12.0, 7.0)
     })
-    let row_selected = v.style(ui.Style {
+    let row_sel = v.style(ui.Style {
         bg: .Some(c_raise_2())
         hover_bg: .Some(c_raise_2())
         border_w: 1.0
         border: .Some(c_line_2())
         radius: 5.0
-        pad: ui.Insets.xy(14.0, 10.0)
+        pad: ui.Insets.xy(12.0, 7.0)
     })
-    let tag_outline = v.style(ui.Style {
-        bg: .Some(c_bg())
-        border_w: 1.0
-        border: .Some(c_line_2())
-        radius: 4.0
-        pad: ui.Insets.xy(8.0, 4.0)
-    })
-    let tag_filled = v.style(ui.Style {
-        bg: .Some(c_paper())
-        border_w: 1.0
-        border: .Some(c_paper())
-        radius: 4.0
-        pad: ui.Insets.xy(8.0, 4.0)
-    })
-    let tag_text_light = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
-        color: .Some(c_fg())
-    })
-    let tag_text_ink = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
-        color: .Some(c_bg())
-    })
-    let chip_idle_box = v.style(ui.Style {
-        bg: .Some(c_panel())
-        hover_bg: .Some(c_raise())
-        border_w: 1.0
-        border: .Some(c_line_2())
-        radius: 4.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-    let chip_active_box = v.style(ui.Style {
-        bg: .Some(c_paper())
-        hover_bg: .Some(c_paper())
-        border_w: 1.0
-        border: .Some(c_paper())
-        radius: 4.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-    let chip_idle_txt = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
-        color: .Some(c_fg_2())
-    })
-    let chip_active_txt = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
-        color: .Some(c_bg())
-    })
-    let primary_btn = v.style(ui.Style {
-        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
-        color: .Some(c_bg())
-        bg: .Some(c_paper())
-        hover_bg: .Some(c_fg())
-        pressed_bg: .Some(c_fg_2())
-        radius: 5.0
-        pad: ui.Insets.xy(14.0, 10.0)
-    })
+    let tag_outline = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_line_2()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let tag_filled = v.style(ui.Style { bg: .Some(c_paper()), border_w: 1.0, border: .Some(c_paper()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let tag_err = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_err()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let tag_txt_light = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_fg()) })
+    let tag_txt_ink = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_bg()) })
+    let tag_txt_err = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_err()) })
+
+    let chip_idle = v.style(ui.Style { bg: .Some(c_panel()), hover_bg: .Some(c_raise()), border_w: 1.0, border: .Some(c_line_2()), radius: 4.0, pad: ui.Insets.xy(9.0, 5.0) })
+    let chip_active = v.style(ui.Style { bg: .Some(c_paper()), hover_bg: .Some(c_paper()), border_w: 1.0, border: .Some(c_paper()), radius: 4.0, pad: ui.Insets.xy(9.0, 5.0) })
+    let chip_txt_idle = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(c_fg_2()) })
+    let chip_txt_active = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(c_bg()) })
 
     let rail_w: f32 = if s.rail_collapsed { 62.0 } else { 208.0 }
 
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // 1. Rail lateral izquierdo (plegable)
-        v.col("rail", ui.Box { w: .Fixed(rail_w), h: .Fill, gap: 4.0, style: rail_st }) { mut v =>
+        // 1. Rail izquierdo
+        v.col("rail", ui.Box { w: .Fixed(rail_w), h: .Fill, gap: 6.0, style: rail_st }) { mut v =>
             let brand = if s.rail_collapsed { "N" } else { "Navaja" }
             v.button_box("brand", brand, .Fill, .Fixed(34.0), brand_st, .ToggleRail)
             v.rect("brand_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-            v.col("nav", ui.Box { gap: 2.0 }) { mut v =>
-                for i in 0..5u64 {
-                    let box_st = if s.section == i { nav_active_box } else { nav_idle_box }
-                    let txt_st = if s.section == i { nav_active_txt } else { nav_idle_txt }
-                    let label = if s.rail_collapsed { NAV_SHORT[i] } else { NAV_MAIN[i] }
-                    v.row_ix(i, ui.Box { h: .Fixed(34.0), align: .Center, style: box_st }) { mut v =>
-                        v.on_click(.SelectSection(i))
-                        v.text("lbl", label, txt_st)
-                    }
-                }
+
+            let conv_box = if s.view == VIEW_CONVERT { nav_active_box } else { nav_idle_box }
+            let conv_txt = if s.view == VIEW_CONVERT { nav_active_txt } else { nav_idle_txt }
+            v.row("nav_convert", ui.Box { h: .Fixed(34.0), align: .Center, style: conv_box }) { mut v =>
+                v.on_click(.SelectView(VIEW_CONVERT))
+                let lbl = if s.rail_collapsed { "CV" } else { "Convertir (${s.queue.len()})" }
+                v.text("lbl", lbl, conv_txt)
             }
+
+            let files_box = if s.view == VIEW_FILES { nav_active_box } else { nav_idle_box }
+            let files_txt = if s.view == VIEW_FILES { nav_active_txt } else { nav_idle_txt }
+            v.row("nav_files", ui.Box { h: .Fixed(34.0), align: .Center, style: files_box }) { mut v =>
+                v.on_click(.SelectView(VIEW_FILES))
+                let lbl = if s.rail_collapsed { "AR" } else { "Archivos" }
+                v.text("lbl", lbl, files_txt)
+            }
+
+            if !s.rail_collapsed && !s.home_dir.is_empty() {
+                v.rect("places_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+                v.text("places_hdr", "Lugares", meta_st)
+                let p_desk = std.path.join(s.home_dir, "OneDrive\\Escritorio")
+                let p_dl = std.path.join(s.home_dir, "Downloads")
+                let p_docs = std.path.join(s.home_dir, "OneDrive\\Documents")
+                v.button_box("place_desk", "Escritorio", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(p_desk))
+                v.button_box("place_dl", "Descargas", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(p_dl))
+                v.button_box("place_docs", "Documentos", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(p_docs))
+                v.button_box("place_home", "Inicio", .Fill, .Fixed(30.0), nav_idle_box, .OpenFolder(s.home_dir.clone()))
+            }
+
             v.space()
             v.rect("foot_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
             if !s.rail_collapsed {
-                for j in 0..3u64 {
-                    v.text("foot_${j}", NAV_FOOT[j], sub_st)
-                }
+                v.text("engine_tag", "Blood v0.0.25 · D3D12", meta_st)
+                v.text("engine_sub", "Sin WebView2 · PoolTasks", meta_st)
             }
         }
 
         v.rect("rail_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: line_st })
 
-        // 2. Superficie central: cabecera + lista de archivos con etiqueta de formato
-        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: center_st }) { mut v =>
-            v.row("header", ui.Box { align: .Center }) { mut v =>
-                v.text("view_title", NAV_MAIN[s.section], title_st)
-                v.space()
-                v.text("count", "4 archivos · lote activo", meta_st)
-            }
-            v.rect("head_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-            v.col("list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                for i in 0..4u64 {
-                    let st = if s.selected_file == i { row_selected } else { row_idle }
-                    let dst = target_for_file(i, s.selected_target)
-                    let tag_box = if s.converted { tag_filled } else { tag_outline }
-                    let tag_txt = if s.converted { tag_text_ink } else { tag_text_light }
-                    v.row_ix(i, ui.Box { h: .Fixed(64.0), align: .Center, gap: 12.0, style: st }) { mut v =>
-                        v.on_click(.SelectFile(i))
-                        v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                            v.text("name", FILE_NAMES[i], body_st)
-                            v.text("meta", FILE_META[i], meta_st)
+        // 2. Superficie central
+        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: center_st }) { mut v =>
+            if s.view == VIEW_FILES {
+                v.row("files_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("title", "Archivos", title_st)
+                    v.space()
+                    v.text("summary", s.dir_summary, meta_st)
+                }
+                v.row("files_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.button_box("up", "↑ Subir", .Hug, .Fixed(32.0), btn_sec, .GoUp)
+                    v.button_box("pick", "Carpeta…", .Hug, .Fixed(32.0), btn_sec, .PickFolder)
+                    v.button_box("reload", "Recargar", .Hug, .Fixed(32.0), btn_sec, .ReloadDir)
+                    let hid_lbl = if s.include_hidden { "Ocultos: Sí" } else { "Ocultos: No" }
+                    v.button_box("hidden", hid_lbl, .Hug, .Fixed(32.0), btn_sec, .ToggleHidden)
+                }
+                v.row("search_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.field("query", "Buscar en subcarpetas (* y ?)", s.query, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_st }, { move text: str => Msg.SetQuery(move text) })
+                    v.button_box("run_search", "Buscar", .Hug, .Fixed(32.0), btn_pri, .RunSearch)
+                    if s.search_mode {
+                        v.button_box("clear_search", "Limpiar", .Hug, .Fixed(32.0), btn_sec, .ClearSearch)
+                    }
+                }
+                v.text("cwd", s.current_dir, meta_st)
+                if !s.dir_error.is_empty() {
+                    v.text("dir_err", s.dir_error, err_st)
+                }
+                v.rect("files_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+
+                v.scroll("files_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("files_list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        let cap = if s.entries.len() < MAX_VISIBLE_ROWS { s.entries.len() } else { MAX_VISIBLE_ROWS }
+                        for i in 0..cap {
+                            let e = s.entries[i]
+                            let st = if s.selected_entry == .Some(i) { row_sel } else { row_idle }
+                            let badge = entry_badge(e)
+                            v.row_ix(i, ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+                                v.on_click(.SelectEntry(i))
+                                v.row("tag", ui.Box { w: .Fixed(64.0), h: .Hug, align: .Center, style: tag_outline }) { mut v =>
+                                    v.text("b", badge, tag_txt_light)
+                                }
+                                let display = if s.search_mode { e.path.clone() } else { e.name.clone() }
+                                v.text("name", display, body_st)
+                            }
                         }
-                        v.row("tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tag_box }) { mut v =>
-                            v.text("code", "${FILE_SRC[i]} → ${dst}", tag_txt)
+                        if s.entries.len() > MAX_VISIBLE_ROWS {
+                            v.text("more_rows", "Mostrando ${MAX_VISIBLE_ROWS} de ${s.entries.len()} (usa Buscar para filtrar)", meta_st)
                         }
                     }
                 }
+            } else {
+                v.row("conv_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("title", "Convertir", title_st)
+                    v.space()
+                    let st_lbl = if s.batch_error { err_st } else { ok_st }
+                    v.text("summary", s.batch_summary, st_lbl)
+                }
+                v.row("conv_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.button_box("add_photos", "Añadir fotos…", .Hug, .Fixed(32.0), btn_pri, .PickPhotos)
+                    v.button_box("paste", "Pegar archivos", .Hug, .Fixed(32.0), btn_sec, .PasteClipboardFiles)
+                    v.button_box("clear", "Limpiar", .Hug, .Fixed(32.0), btn_sec, .ClearQueue)
+                }
+                v.rect("conv_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+
+                v.scroll("conv_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("conv_list", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        if s.queue.is_empty() {
+                            v.text("empty", "Sin archivos en cola. Pulsa «Añadir fotos…» o añádelos desde Archivos.", sub_st)
+                        }
+                        let dst_lbl = TARGET_LABELS[s.target_ix]
+                        for i in 0..s.queue.len() {
+                            let it = s.queue[i]
+                            let st = if s.selected_queue == .Some(i) { row_sel } else { row_idle }
+                            let tag_box = if it.status == 1u8 { tag_filled } else if it.status == 2u8 { tag_err } else { tag_outline }
+                            let tag_txt = if it.status == 1u8 { tag_txt_ink } else if it.status == 2u8 { tag_txt_err } else { tag_txt_light }
+                            v.row_ix(i, ui.Box { h: .Fixed(58.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+                                v.on_click(.SelectQueueItem(i))
+                                v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("name", it.name, body_st)
+                                    let sum_st = if it.status == 2u8 { err_st } else if it.status == 1u8 { ok_st } else { meta_st }
+                                    v.text("sum", it.summary, sum_st)
+                                }
+                                v.row("tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tag_box }) { mut v =>
+                                    v.text("code", "${it.ext_upper} → ${dst_lbl}", tag_txt)
+                                }
+                                v.button_box("rm", "×", .Fixed(28.0), .Fixed(28.0), btn_sec, .RemoveQueueItem(i))
+                            }
+                        }
+                    }
+                }
+            }
+            if !s.toast.is_empty() {
+                v.text("toast", s.toast, ok_st)
             }
         }
 
         v.rect("panel_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: line_st })
 
-        // 3. Inspector derecho con chips de formato y accion primaria papel
-        v.col("inspector", ui.Box { w: .Fixed(280.0), h: .Fill, gap: 14.0, style: panel_st }) { mut v =>
-            v.text("insp_title", "Inspector", group_st)
-            v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-            v.col("selected", ui.Box { gap: 4.0 }) { mut v =>
-                v.text("sel_name", FILE_NAMES[s.selected_file], body_st)
-                v.text("sel_meta", FILE_META[s.selected_file], meta_st)
-            }
-            v.text("fmt_hdr", "Formato de salida", sub_st)
-            v.row("targets", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..3u64 {
-                    let box_st = if s.selected_target == i { chip_active_box } else { chip_idle_box }
-                    let txt_st = if s.selected_target == i { chip_active_txt } else { chip_idle_txt }
-                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: box_st }) { mut v =>
-                        v.on_click(.SelectTarget(i))
-                        v.text("t", TARGETS[i], txt_st)
+        // 3. Inspector derecho
+        v.col("inspector", ui.Box { w: .Fixed(296.0), h: .Fill, gap: 12.0, style: panel_st }) { mut v =>
+            if s.view == VIEW_FILES {
+                v.text("insp_title", "Detalles", group_st)
+                v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+                if s.selected_entry is .Some(ix) && ix < s.entries.len() {
+                    let e = s.entries[ix]
+                    v.text("sel_name", e.name, body_st)
+                    v.text("sel_badge", entry_badge(e), meta_st)
+                    if s.selected_stat_size is .Some(sz) {
+                        v.text("sel_size", navaja.human_size(sz), meta_st)
+                    }
+                    v.text("sel_path", e.path, meta_st)
+                    v.space()
+                    if e.kind is .Dir {
+                        v.button_box("enter_dir", "Abrir carpeta", .Fill, .Fixed(36.0), btn_pri, .EnterSelectedDir)
+                    } else {
+                        v.button_box("to_conv", "Añadir a Convertir", .Fill, .Fixed(36.0), btn_pri, .QueueSelectedEntry)
+                    }
+                    v.button_box("copy_sel", "Copiar archivo (Ctrl+V)", .Fill, .Fixed(32.0), btn_sec, .CopySelectedEntry)
+                    v.button_box("reveal_sel", "Mostrar en Explorador", .Fill, .Fixed(32.0), btn_sec, .RevealSelectedEntry)
+                } else {
+                    v.text("none", "Selecciona un archivo o carpeta.", sub_st)
+                }
+            } else {
+                v.text("insp_title", "Conversión en paralelo", group_st)
+                v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+
+                v.text("fmt_hdr", "Formato de salida", sub_st)
+                v.row("targets_1", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 0..3u64 {
+                        let b = if s.target_ix == i { chip_active } else { chip_idle }
+                        let t = if s.target_ix == i { chip_txt_active } else { chip_txt_idle }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.SelectTarget(i))
+                            v.text("t", TARGET_LABELS[i], t)
+                        }
                     }
                 }
+                v.row("targets_2", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 3..6u64 {
+                        let b = if s.target_ix == i { chip_active } else { chip_idle }
+                        let t = if s.target_ix == i { chip_txt_active } else { chip_txt_idle }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.SelectTarget(i))
+                            v.text("t", TARGET_LABELS[i], t)
+                        }
+                    }
+                }
+
+                if s.target_ix == 0u64 {
+                    v.text("q_hdr", "Calidad JPEG", sub_st)
+                    v.row("qualities", ui.Box { gap: 6.0 }) { mut v =>
+                        for i in 0..3u64 {
+                            let b = if s.quality_ix == i { chip_active } else { chip_idle }
+                            let t = if s.quality_ix == i { chip_txt_active } else { chip_txt_idle }
+                            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
+                                v.on_click(.SelectQuality(i))
+                                v.text("q", QUALITY_LABELS[i], t)
+                            }
+                        }
+                    }
+                }
+
+                v.text("ms_hdr", "Lado máximo", sub_st)
+                v.row("max_sides", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 0..3u64 {
+                        let b = if s.max_side_ix == i { chip_active } else { chip_idle }
+                        let t = if s.max_side_ix == i { chip_txt_active } else { chip_txt_idle }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.SelectMaxSide(i))
+                            v.text("m", MAX_SIDE_LABELS[i], t)
+                        }
+                    }
+                }
+
+                v.text("dest_hdr", "Destino", sub_st)
+                let dest_txt = if s.out_dir.is_empty() { "Misma carpeta (originales protegidos)" } else { s.out_dir.clone() }
+                v.text("dest_val", dest_txt, meta_st)
+                v.row("dest_btns", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button_box("pick_out", "Elegir…", .Fill, .Fixed(30.0), btn_sec, .PickOutDir)
+                    if !s.out_dir.is_empty() {
+                        v.button_box("reset_out", "Misma", .Hug, .Fixed(30.0), btn_sec, .ResetOutDir)
+                    }
+                }
+                let ow_lbl = if s.overwrite { "Reemplazar: Activado" } else { "Reemplazar: No (numerar)" }
+                v.button_box("overwrite", ow_lbl, .Fill, .Fixed(30.0), btn_sec, .ToggleOverwrite)
+
+                v.space()
+                v.button_box("copy_res", "Copiar resultados (Ctrl+V)", .Fill, .Fixed(32.0), btn_sec, .CopyResults)
+                v.button_box("reveal_res", "Mostrar primero", .Fill, .Fixed(32.0), btn_sec, .RevealFirstResult)
+                v.button_box("convert", "Convertir (${s.queue.len()})", .Fill, .Fixed(38.0), btn_pri, .RunConvert)
             }
-            v.text("dest_hdr", "Destino", sub_st)
-            v.text("dest_val", "Misma carpeta · proteger originales", meta_st)
-            if s.converted {
-                v.text("status", "Lista · ${s.runs} tanda(s) completada(s)", ok_st)
-            } else {
-                v.text("status", "Preparado · Esc limpia el estado", meta_st)
-            }
-            v.space()
-            let cta = if s.converted { "Convertir de nuevo" } else { "Convertir" }
-            v.button_box("convert", cta, .Fill, .Fixed(38.0), primary_btn, .RunConvert)
         }
 
-        v.key(ui.KeyIn.Escape, ui.Mods {}, .ResetStatus)
-        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SelectSection(0))
-        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SelectSection(1))
-        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .SelectSection(2))
-        v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .SelectSection(3))
-        v.key(ui.KeyIn.Char { ch: '5' }, ui.Mods {}, .SelectSection(4))
+        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .SelectView(VIEW_CONVERT))
+        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .SelectView(VIEW_FILES))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .EnterSelectedDir)
     }
-}
-
-priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
-        .ToggleRail => s.rail_collapsed = !s.rail_collapsed
-        .SelectSection(ix) => {
-            if ix < 5 { s.section = ix }
-        }
-        .SelectFile(ix) => {
-            if ix < 4 { s.selected_file = ix }
-        }
-        .SelectTarget(ix) => {
-            if ix < 3 {
-                s.selected_target = ix
-                s.converted = false
-            }
-        }
-        .RunConvert => {
-            s.converted = true
-            s.runs += 1
-        }
-        .ResetStatus => s.converted = false
-    }
-    move cmds
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
-        ui.run("Navaja", 1080.0, 680.0, State {}, draw, on)
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let init = initial_state()
+        ui.run("Navaja", 1120.0, 700.0, move init, draw, { mut s, move msg, move cmds =>
+            on_action(mut s, move msg, move cmds)
+        })
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pruebas headless sin ventana GPU (`ui.Scene` + `ui.FakeShell`)
+// Pruebas deterministicas completas (MemFs + Tasks.Deterministic + Host.Memory + FakeShell)
 // ---------------------------------------------------------------------------
 
-test "el prototipo permite plegar el rail, elegir archivo y convertir sin ventana" {
-    let s = State {}
-    let w = ui.Scene.open<Msg>(256, 1080.0, 680.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+test "explorador y conversor reales funcionan de punta a punta en MemFs y FakeShell" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/trabajo/fotos")?
+        std.sys.Fs.make_dir_all("/trabajo/docs")?
+        std.sys.Fs.make_dir_all("/salida")?
+        let pixels = Vec.filled<u8>(8 * 8 * 4, 180u8)
+        let png = image.png_encode(image.Image { w: 8, h: 8, pixels: move pixels })?
+        std.sys.Fs.write("/trabajo/fotos/viaje.png", png)?
+        std.sys.write_text("/trabajo/docs/notas.pdf", "pdf")?
 
-    let brand = ui.key("root").child("rail").child("brand")
-    w.input_with(mut s, .Activate { id: brand }, draw, on)
-    assert s.rail_collapsed
+        let s = State {}
+        load_dir(mut s, "/trabajo")
+        assert s.entries.len() == 2u64
+        assert s.entries[0].kind is .Dir
 
-    let row1 = ui.key("root").child("center").child("list").index(1)
-    w.input_with(mut s, .Activate { id: row1 }, draw, on)
-    assert s.selected_file == 1
+        // Buscar recursivamente en paralelo *.png
+        let _ = on_action(mut s, .SetQuery("*.png"), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .RunSearch, ui.Cmds.new<Msg>())
+        assert s.search_mode
+        assert s.entries.len() == 1u64
+        assert s.entries[0].name == "viaje.png"
 
-    let chip2 = ui.key("root").child("inspector").child("targets").index(2)
-    w.input_with(mut s, .Activate { id: chip2 }, draw, on)
-    assert s.selected_target == 2
+        // Mandar a Convertir, elegir carpeta de salida por dialogo simulado y convertir a JPG
+        let _ = on_action(mut s, .QueueSelectedEntry, ui.Cmds.new<Msg>())
+        assert s.view == VIEW_CONVERT
+        assert s.queue.len() == 1u64
 
-    let convert_btn = ui.key("root").child("inspector").child("convert")
-    w.input_with(mut s, .Activate { id: convert_btn }, draw, on)
-    assert s.converted && s.runs == 1
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/salida"]))
+        let _ = on_action(mut s, .PickOutDir, ui.Cmds.new<Msg>())
+        assert s.out_dir == "/salida"
+
+        let _ = on_action(mut s, .RunConvert, ui.Cmds.new<Msg>())
+        assert !s.batch_error
+        assert s.queue[0].status == 1u8
+        assert std.sys.Fs.exists("/salida/viaje.jpg")?
+
+        // Copiar resultado al portapapeles simulado
+        let _ = on_action(mut s, .CopyResults, ui.Cmds.new<Msg>())
+        let copied = ui.desktop.MemoryDesktopCtrl.clipboard_files_history()
+        assert copied.len() == 1u64
+        assert copied[0][0] == "/salida/viaje.jpg"
+
+        // Verificar renderizado completo en ui.Scene + ui.FakeShell sin abrir ventana GPU
+        let w = ui.Scene.open<Msg>(512, 1120.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
 }

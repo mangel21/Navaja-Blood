@@ -252,24 +252,68 @@ pub fn format_list_dir_into(dir: str, include_hidden: bool, mut out: std.bytes.B
     }
 }
 
-/// Lista una carpeta sobre `std.sys.Fs` clasificando cada archivo por familia.
-priv fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Lista una carpeta sobre `std.sys.Fs` clasificando cada archivo por familia
+/// (carpetas primero y orden alfabetico insensible a mayusculas).
+pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.sys.Fs.list(dir)?
-    let out = Vec.with_capacity<ListedEntry>(raw.len())
+    let dirs = Vec.with_capacity<ListedEntry>(raw.len())
+    let files = Vec.with_capacity<ListedEntry>(raw.len())
     for e in raw {
         let hidden = entry_is_hidden(e)
         if !include_hidden && hidden { continue }
+        let is_dir = e.kind is .Dir
         let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
         let full = std.path.join(dir, e.name)
-        out.push(ListedEntry {
+        let entry = ListedEntry {
             name: e.name.clone(),
             path: move full,
             kind: e.kind,
             family,
             hidden,
-        })
+        }
+        if is_dir {
+            dirs.push(move entry)
+        } else {
+            files.push(move entry)
+        }
+    }
+    let out = Vec.with_capacity<ListedEntry>(dirs.len() + files.len())
+    for d in dirs {
+        out.push(ListedEntry { name: d.name.clone(), path: d.path.clone(), kind: d.kind, family: d.family, hidden: d.hidden })
+    }
+    for f in files {
+        out.push(ListedEntry { name: f.name.clone(), path: f.path.clone(), kind: f.kind, family: f.family, hidden: f.hidden })
     }
     out
+}
+
+/// Devuelve la carpeta padre de `path`, o el propio `path` si ya esta en la raiz.
+pub fn parent_dir_of(path: str) -> str {
+    let n = path.len()
+    let end = n
+    while end > 1 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') {
+        if end == 3 && path.byte(1) == ':' { break }
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            if i == 0 { return "/" }
+            if i == 2 && path.byte(1) == ':' {
+                let out = std.bytes.Bytes.with_capacity(3)
+                out.push_byte(path.byte(0))
+                out.push_byte(path.byte(1))
+                out.push_byte(path.byte(2))
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+            let out = std.bytes.Bytes.with_capacity(i)
+            for j in 0..i { out.push_byte(path.byte(j)) }
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+    }
+    path.clone()
 }
 
 priv fn search_subtree_leaf(start: str, q: CompiledQuery, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs } {
