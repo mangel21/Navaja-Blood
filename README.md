@@ -6,6 +6,17 @@ Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades expl
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería completo, las capacidades verificadas de Blood `v0.0.25`, las brechas reales en Windows y la hoja de ruta por fases.
 
+## Novedades en v0.4 (arranque D3D12 sin consola, `WM_DROPFILES`, EXIF y estabilidad visual)
+
+- **`SUBSYSTEM:WINDOWS` nativo en Blood `v0.0.25` (`ui_spike/package.blood` + `ui_spike/win32_bridge.c`):** verificado `ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]` → PE `Subsystem == 2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`), **cero ventana de consola adjunta** al abrir desde el lanzador o el Explorador.
+- **Primer `Present` útil con teclado y arrastre desde el fotograma 1:** el bucle propio `ui.Window.open` + `ui.Scene.open` pinta el primer fotograma antes de escanear la carpeta inicial y activa `DragAcceptFiles(hwnd, TRUE)` (`WM_DROPFILES` UTF-16 → UTF-8 con deduplicación y preservación de `ñ` y tildes).
+- **Estabilidad visual, visor GPU, EXIF y OneDrive:**
+  - Barra superior fija de **34 pt lógicos** reservada desde el primer fotograma (sin saltos al cambiar entre visor y herramientas).
+  - Mismo `HWND` en pantalla completa (`F11`), bandeja (`Shell_NotifyIconW`, `NAVAJA_TRAY=1`) y cambio de vistas, más segundo visor independiente (`CreateProcessW --abrir`) y cierre limpio en el primer pintado (`WM_CLOSE` → salida `0`).
+  - **Orientación EXIF pura en Blood (cero FFI)** en `src/image_engine.blood` (`exif_orientation` JPEG APP1 / PNG `eXIf` + `apply_exif_orientation` 1..8), aplicada tanto en `convertir` como en el visor GPU D3D12 (`sh.upload_image`).
+  - Guardia Win32 `GetFileAttributesW` (`CLOUD_ONLY`) en el puente de escritorio para no descargar archivos de OneDrive solo en la nube al previsualizar.
+- **Investigación de `mapa` 10.000 archivos en Blood puro:** paralelización por lotes de `stat()` en carpetas planas y eliminación de ~10.000 asignaciones de `human_size` en `src/agent.blood`. Resultado verificado: en 10.000 archivos (20×500) Blood marca **204,6 ms** (min 190,7 / pico 210,0 ms) frente a **44,1 ms** de Rust (`FindFirstFileExW`); el suelo de ~190–205 ms sin FFI se debe a que `std.sys.DirEntry` en Blood `v0.0.25` solo expone `{ name, kind, hidden }` y no el tamaño ni atributos Win32 del propio directorio.
+
 ## Novedades en v0.3
 
 - **Toolkit CLI para agentes de IA (`src/agent.blood` + [`skills/navaja/SKILL.md`](skills/navaja/SKILL.md), cero FFI):**
@@ -33,14 +44,21 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 
 > **Aviso honesto (Blood `0.x` pre-alpha):** Blood no garantiza retrocompatibilidad antes de `1.0` y el objetivo `x86_64-pc-windows-msvc` es **experimental**. `std.crypto` y `pkg/tls` siguen sin auditoría; las descargas externas siguen delegando en `yt-dlp`.
 
-- **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto full`.
+- **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto thin`.
 - `blood check`: **OK** en todo el workspace.
 - `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
-- `blood test`: **21/21 pruebas en verde** (18 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image`, `pkg/pdf`, `agent.blood` y propiedad `std.Tape` + 3 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluida una lista virtualizada de 2.000 filas sobre los 4 temas).
-- **Binarios compilados (`--release --opt 3 --lto full`):**
-  - `navaja-blood.exe`: **2,12 MiB** (2.224.128 bytes, incluye `pkg/image` + `pkg/pdf` + `agent.blood`/BLAKE3 + `PoolTasks`, sin FFI).
-  - `ui_spike/navaja-blood-ui.exe`: **3,31 MiB** (3.468.288 bytes, Direct3D 12 + DirectWrite + `ui.desktop` + `pkg/image` + `pkg/pdf`, sin WebView2; ventana nativa `"Navaja"` verificada con 0 bytes en `stderr`).
-- **Benchmarks medidos v0.3 en esta máquina (Windows 11, 16 hilos, mediana):**
+- `blood test`: **24/24 pruebas en verde** (19 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + orientación EXIF-6, `pkg/pdf`, `agent.blood` y propiedad `std.Tape` + 5 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` y lista virtualizada de 2.000 filas sobre los 4 temas).
+- **Binarios compilados (`--release --opt 3 --lto thin`):**
+  - `navaja-blood.exe`: **2,16 MiB** (2.269.696 bytes, núcleo puro sin FFI).
+  - `ui_spike/navaja-blood-ui.exe`: **3,40 MiB** (3.561.472 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + puente mínimo `win32_bridge.c` para `WM_DROPFILES`/bandeja/pantalla completa/OneDrive, cero WebView2).
+- **Benchmarks gráficos v0.4 en esta máquina (perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
+  - Proceso creado: **24,5 ms** (pico 26,9 ms).
+  - Ventana principal · entrada disponible (1er `Present` + `WM_DROPFILES` + teclado): **561,9 ms** (pico **581,4 ms**; perfil nuevo 584,1 ms) · base v0.3: 639,9 ms (con consola) · Python: 996 ms.
+  - Ventana principal · desde lanzador real (`ShellExecuteExW`): **603,9 ms** (pico **638,7 ms**; todo montado **649,2 ms**, pico 693,3 ms).
+  - Ventana principal · todas las herramientas listas: **593,9 ms** (pico **609,0 ms**) frente a 1.560,2 ms Rust y 2.640 ms Python.
+  - JPEG 1200×800 en visor GPU (EXIF + subida D3D12): **573,4 ms** (pico **584,2 ms**; perfil nuevo 599,4 ms; todo montado 584,6 ms) frente a 980 ms Python (visor 2.440 ms) y 1.678,0 ms Rust.
+  - Agente `mapa` 10.000 archivos (20×500): **204,6 ms** (min 190,7 / pico 210,0 ms) vs 44,1 ms Rust (`FindFirstFileExW`) y 284,7 ms Python.
+- **Benchmarks CLI y motores v0.3 (mediana, 16 hilos):**
   - Arranque frío CLI (`formatos`): **17,0 ms** (vs 21,8 ms Rust / 174,7 ms Python).
   - Listar 10.000 archivos (`ls`): **42,5 ms** (vs 40,3 ms Rust / 184,1 ms Python).
   - Búsqueda recursiva paralela en 10.000 archivos (`buscar`, 250×40): **35,9 ms** (vs 29,3 ms Rust / 214,7 ms Python).

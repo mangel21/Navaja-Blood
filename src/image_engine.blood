@@ -1,5 +1,5 @@
-/// Motor nativo de conversion de imagenes en lote usando `pkg/image` puro (sin FFI)
-/// y paralelismo work-stealing sobre todos los nucleos con `std.tasks.par_map`.
+/// Motor nativo de conversion de imagenes en lote usando `pkg/image` puro (sin FFI),
+/// respeto completo de orientacion EXIF (1..8) y paralelismo work-stealing con `std.tasks.par_map`.
 namespace navaja
 
 pub struct ConvertOptions {
@@ -65,6 +65,147 @@ priv fn parent_dir(path: str) -> str {
     "."
 }
 
+priv fn read_u16_e(b: [u8], off: u64, little: bool) -> u16 {
+    if off + 2u64 > b.len() { return 0u16 }
+    if little {
+        b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+    } else {
+        (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+    }
+}
+
+priv fn read_u32_e(b: [u8], off: u64, little: bool) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    if little {
+        b[off].to_u32()
+            | (b[off + 1u64].to_u32() << 8u32)
+            | (b[off + 2u64].to_u32() << 16u32)
+            | (b[off + 3u64].to_u32() << 24u32)
+    } else {
+        (b[off].to_u32() << 24u32)
+            | (b[off + 1u64].to_u32() << 16u32)
+            | (b[off + 2u64].to_u32() << 8u32)
+            | b[off + 3u64].to_u32()
+    }
+}
+
+priv fn parse_tiff_orientation(tiff: [u8]) -> u8 {
+    if tiff.len() < 8u64 { return 1u8 }
+    let little = if tiff[0] == 'I' && tiff[1] == 'I' {
+        true
+    } else if tiff[0] == 'M' && tiff[1] == 'M' {
+        false
+    } else {
+        return 1u8
+    }
+    if read_u16_e(tiff, 2u64, little) != 42u16 { return 1u8 }
+    let ifd_off = read_u32_e(tiff, 4u64, little).to_u64()
+    if ifd_off + 2u64 > tiff.len() { return 1u8 }
+    let count = read_u16_e(tiff, ifd_off, little).to_u64()
+    let pos = ifd_off + 2u64
+    for _ in 0..count {
+        if pos + 12u64 > tiff.len() { break }
+        let tag = read_u16_e(tiff, pos, little)
+        if tag == 0x0112u16 {
+            let val = read_u16_e(tiff, pos + 8u64, little)
+            if val >= 1u16 && val <= 8u16 {
+                return val.to_u8()
+            }
+            return 1u8
+        }
+        pos += 12u64
+    }
+    1u8
+}
+
+/// Extrae la orientacion EXIF (1..8) de un JPEG (APP1 Exif) o PNG (chunk eXIf) en Blood puro.
+pub fn exif_orientation(bytes: [u8]) -> u8 {
+    let n = bytes.len()
+    // JPEG: SOI (FF D8) + segmentos APP1 (FF E1)
+    if n >= 4u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
+        let i: u64 = 2u64
+        while i + 4u64 <= n {
+            if bytes[i] != 0xFFu8 { break }
+            while i < n && bytes[i] == 0xFFu8 { i += 1u64 }
+            if i >= n { break }
+            let marker = bytes[i]
+            i += 1u64
+            if marker == 0xDAu8 || marker == 0xD9u8 { break } // SOS / EOI
+            if i + 2u64 > n { break }
+            let seg_len = ((bytes[i].to_u64() << 8u64) | bytes[i + 1u64].to_u64())
+            if seg_len < 2u64 || i + seg_len > n { break }
+            if marker == 0xE1u8 && seg_len >= 16u64 {
+                let p = i + 2u64
+                if bytes[p] == 'E' && bytes[p + 1u64] == 'x' && bytes[p + 2u64] == 'i'
+                    && bytes[p + 3u64] == 'f' && bytes[p + 4u64] == 0u8 && bytes[p + 5u64] == 0u8 {
+                    return parse_tiff_orientation(bytes[(p + 6u64)..(i + seg_len)])
+                }
+            }
+            i += seg_len
+        }
+        return 1u8
+    }
+    // PNG: firma de 8 bytes + chunk eXIf
+    if n >= 24u64 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        let i: u64 = 8u64
+        while i + 12u64 <= n {
+            let clen = read_u32_e(bytes, i, false).to_u64()
+            if i + 12u64 + clen > n { break }
+            if bytes[i + 4u64] == 'e' && bytes[i + 5u64] == 'X' && bytes[i + 6u64] == 'I' && bytes[i + 7u64] == 'f' {
+                return parse_tiff_orientation(bytes[(i + 8u64)..(i + 8u64 + clen)])
+            }
+            if bytes[i + 4u64] == 'I' && bytes[i + 5u64] == 'E' && bytes[i + 6u64] == 'N' && bytes[i + 7u64] == 'D' {
+                break
+            }
+            i += 12u64 + clen
+        }
+    }
+    1u8
+}
+
+/// Aplica la transformacion EXIF (1..8) sobre una imagen RGBA decodificada.
+pub fn apply_exif_orientation(move img: image.Image, orient: u8) -> image.Image {
+    if orient <= 1u8 || orient > 8u8 || img.w == 0u32 || img.h == 0u32 {
+        return move img
+    }
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    let swap_dims = orient >= 5u8
+    let dw = if swap_dims { sh } else { sw }
+    let dh = if swap_dims { sw } else { sh }
+    let dst = Vec.filled<u8>(dw * dh * 4u64, 0u8)
+    let src = img.pixels
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let (dx, dy) = match orient {
+                2u8 => (sw - 1u64 - sx, sy)
+                3u8 => (sw - 1u64 - sx, sh - 1u64 - sy)
+                4u8 => (sx, sh - 1u64 - sy)
+                5u8 => (sy, sx)
+                6u8 => (sh - 1u64 - sy, sx)
+                7u8 => (sh - 1u64 - sy, sw - 1u64 - sx)
+                8u8 => (sy, sw - 1u64 - sx)
+                _ => (sx, sy)
+            }
+            let soff = (sy * sw + sx) * 4u64
+            let doff = (dy * dw + dx) * 4u64
+            dst[doff] = src[soff]
+            dst[doff + 1u64] = src[soff + 1u64]
+            dst[doff + 2u64] = src[soff + 2u64]
+            dst[doff + 3u64] = src[soff + 3u64]
+        }
+    }
+    image.Image { w: dw.to_u32(), h: dh.to_u32(), pixels: move dst }
+}
+
+/// Decodifica una imagen aplicando automaticamente su orientacion EXIF.
+pub fn decode_oriented(raw: [u8]) -> (image.Image, u8) fails { image.Error } {
+    let orient = exif_orientation(raw)
+    let decoded = image.decode(raw, image.Caps.default())?
+    let oriented = apply_exif_orientation(move decoded, orient)
+    (move oriented, orient)
+}
+
 priv fn encode_target(img: image.Image, ext: str, quality: u32) -> Vec<u8> fails { image.Error } {
     match ext {
         "jpg" => image.jpeg_encode_420(img, quality)?
@@ -94,7 +235,7 @@ priv fn resize_if_needed(move img: image.Image, max_side: u32) -> image.Image fa
     image.resample(img, nw, nh, .Lanczos)?
 }
 
-/// Convierte una sola imagen en Blood puro.
+/// Convierte una sola imagen en Blood puro respetando orientacion EXIF.
 pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { std.sys.Fs } {
     let ext = target_ext(opts.target)
     let raw: Vec<u8> = try { std.sys.Fs.read(src)? } catch {
@@ -103,7 +244,7 @@ pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { std
         }
     }
     let before = raw.len()
-    let decoded: image.Image = try { image.decode(raw, image.Caps.default())? } catch {
+    let (decoded, _orient) = try { decode_oriented(raw)? } catch {
         e => {
             return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "decodificacion: ${e}" }
         }
@@ -146,7 +287,6 @@ test "convert_batch_par convierte PNG a JPG y QOI en paralelo sobre MemFs" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/in")?
         std.sys.Fs.make_dir_all("/out")?
-        // Crear una imagen RGBA 8x8 valida en memoria y codificarla como PNG.
         let pixels = Vec.filled<u8>(8 * 8 * 4, 200u8)
         let synthetic = image.Image { w: 8, h: 8, pixels: move pixels }
         let png_bytes = image.png_encode(synthetic)?
@@ -160,5 +300,54 @@ test "convert_batch_par convierte PNG a JPG y QOI en paralelo sobre MemFs" {
         assert res[1].ok && res[1].after > 0
         assert std.sys.Fs.exists("/out/a.jpg")?
         assert std.sys.Fs.exists("/out/b.jpg")?
+    }
+}
+
+test "decode_oriented y convert_one respetan la orientacion EXIF 6 (rotacion 90 horario)" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/exif")?
+        // Imagen 16x8 con mitad superior roja y mitad inferior azul
+        let pixels = Vec.filled<u8>(16u64 * 8u64 * 4u64, 255u8)
+        for y in 0..8u64 {
+            for x in 0..16u64 {
+                let off = (y * 16u64 + x) * 4u64
+                if y < 4u64 {
+                    pixels[off] = 220u8
+                    pixels[off + 1u64] = 20u8
+                    pixels[off + 2u64] = 20u8
+                } else {
+                    pixels[off] = 20u8
+                    pixels[off + 1u64] = 40u8
+                    pixels[off + 2u64] = 220u8
+                }
+            }
+        }
+        let jpg = image.jpeg_encode_420(image.Image { w: 16u32, h: 8u32, pixels: move pixels }, 95u32)?
+        // Inyectar APP1 Exif big-endian con Orientation = 6 (90 CW)
+        let app1: [u8; 32] = [
+            0xFFu8, 0xE1u8, 0x00u8, 0x1Eu8,
+            'E', 'x', 'i', 'f', 0u8, 0u8,
+            'M', 'M', 0u8, 42u8, 0u8, 0u8, 0u8, 8u8,
+            0u8, 1u8,
+            0x01u8, 0x12u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 6u8, 0u8, 0u8,
+        ]
+        let out = std.bytes.Bytes.with_capacity(jpg.len() + 36u64)
+        out.push_bytes(jpg[0..2])
+        out.push_bytes(app1)
+        out.push_bytes(jpg[2..jpg.len()])
+        let oriented_jpg = out.into_vec()
+        assert exif_orientation(oriented_jpg) == 6u8
+
+        std.sys.Fs.write("/exif/rotada.jpg", oriented_jpg)?
+        let r = convert_one("/exif/rotada.jpg", ConvertOptions { target: "png", out_dir: "/exif", overwrite: true })
+        assert r.ok
+        let png_raw = std.sys.Fs.read(r.dst)?
+        let decoded = image.decode(png_raw, image.Caps.default())?
+        assert decoded.w == 8u32 && decoded.h == 16u32
+        // Tras rotar 90 CW, el rojo (antes arriba) queda a la derecha (x=6, y=8)
+        let right_off = (8u64 * 8u64 + 6u64) * 4u64
+        let left_off = (8u64 * 8u64 + 1u64) * 4u64
+        assert decoded.pixels[right_off] > 160u8 && decoded.pixels[right_off + 2u64] < 80u8
+        assert decoded.pixels[left_off + 2u64] > 160u8 && decoded.pixels[left_off] < 80u8
     }
 }

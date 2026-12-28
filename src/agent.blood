@@ -1,5 +1,6 @@
 /// Utilidades CLI orientadas a agentes de IA en Blood puro (sin FFI):
-///   - `map_folder_par`: radiografia paralela de una carpeta (familias, top pesados, sin leer contenido)
+///   - `map_folder_par`: radiografia paralela de una carpeta (familias, top pesados, sin leer contenido),
+///     paralelizando los `stat()` en lotes por todos los nucleos y evitando asignaciones de cadena en el top.
 ///   - `find_duplicates_par`: detector exacto en 3 fases (tamano -> prefijo 4 KB -> BLAKE3 completo en paralelo)
 ///   - `move_entries` / `safe_rename`: organizacion segura con simulacion (`dry_run`) y `unique_path`
 namespace navaja
@@ -32,13 +33,19 @@ pub struct FolderMap {
     pub elapsed_ms: f64
 }
 
+priv struct RawTop {
+    path: str
+    bytes: u64
+    kind_ix: u64
+}
+
 priv struct SubScan {
     files: u64
     dirs: u64
     bytes: u64
     counts: [u64; 8]
     sizes: [u64; 8]
-    top: Vec<TopFile>
+    top: Vec<RawTop>
 }
 
 priv const KIND_SLUGS: [str; 8] = [
@@ -58,11 +65,21 @@ priv fn kind_index(name: str) -> u64 {
     }
 }
 
-priv fn insert_top(mut list: Vec<TopFile>, move item: TopFile, keep: u64) {
-    if keep == 0u64 { return }
+priv fn insert_raw_top(mut list: Vec<RawTop>, bytes: u64, full: str, kind_ix: u64, keep: u64, mut min_top: u64) -> u64 {
+    if keep == 0u64 { return min_top }
     if list.len() < keep {
-        list.push(move item)
-        return
+        list.push(RawTop { path: full.clone(), bytes, kind_ix })
+        if list.len() == keep {
+            let m = list[0].bytes
+            for i in 1..list.len() {
+                if list[i].bytes < m { m = list[i].bytes }
+            }
+            return m
+        }
+        return 0u64
+    }
+    if bytes <= min_top {
+        return min_top
     }
     let min_ix: u64 = 0u64
     for i in 1..list.len() {
@@ -70,9 +87,15 @@ priv fn insert_top(mut list: Vec<TopFile>, move item: TopFile, keep: u64) {
             min_ix = i
         }
     }
-    if item.bytes > list[min_ix].bytes {
-        list[min_ix] = move item
+    if bytes > list[min_ix].bytes {
+        list[min_ix] = RawTop { path: full.clone(), bytes, kind_ix }
+        let m = list[0].bytes
+        for i in 1..list.len() {
+            if list[i].bytes < m { m = list[i].bytes }
+        }
+        return m
     }
+    min_top
 }
 
 priv fn sort_top_desc(mut list: Vec<TopFile>) {
@@ -102,13 +125,42 @@ priv fn sort_top_desc(mut list: Vec<TopFile>) {
     }
 }
 
+priv struct FileRef {
+    path: str
+    kind_ix: u64
+}
+
+priv fn stat_file_chunk(chunk: [FileRef], keep: u64) -> SubScan needs { std.sys.Fs } {
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    let counts: [u64; 8] = [0u64; 8]
+    let sizes: [u64; 8] = [0u64; 8]
+    let top: Vec<RawTop> = []
+    let min_top: u64 = 0u64
+
+    for item in chunk {
+        files += 1u64
+        let sz: u64 = try { std.sys.Fs.stat(item.path)?.len } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        bytes += sz
+        counts[item.kind_ix] += 1u64
+        sizes[item.kind_ix] += sz
+        if top.len() < keep || sz > min_top {
+            min_top = insert_raw_top(mut top, sz, item.path, item.kind_ix, keep, mut min_top)
+        }
+    }
+    SubScan { files, dirs: 0u64, bytes, counts, sizes, top }
+}
+
 priv fn scan_subtree_map(start: str, keep: u64) -> SubScan needs { std.sys.Fs } {
     let files: u64 = 0u64
     let dirs: u64 = 0u64
     let bytes: u64 = 0u64
     let counts: [u64; 8] = [0u64; 8]
     let sizes: [u64; 8] = [0u64; 8]
-    let top: Vec<TopFile> = []
+    let top: Vec<RawTop> = []
+    let min_top: u64 = 0u64
     let stack: Vec<str> = [start.clone()]
 
     while stack.len() > 0u64 {
@@ -132,19 +184,44 @@ priv fn scan_subtree_map(start: str, keep: u64) -> SubScan needs { std.sys.Fs } 
                 let ix = kind_index(e.name)
                 counts[ix] += 1u64
                 sizes[ix] += sz
-                insert_top(mut top, TopFile {
-                    path: move full,
-                    bytes: sz,
-                    human: human_size(sz),
-                    kind: KIND_SLUGS[ix],
-                }, keep)
+                if top.len() < keep || sz > min_top {
+                    min_top = insert_raw_top(mut top, sz, full, ix, keep, mut min_top)
+                }
             }
         }
     }
     SubScan { files, dirs, bytes, counts, sizes, top }
 }
 
+priv fn merge_subscan(
+    mut files: u64,
+    mut dirs: u64,
+    mut total_bytes: u64,
+    mut counts: [u64; 8],
+    mut sizes: [u64; 8],
+    mut top: Vec<RawTop>,
+    mut min_top: u64,
+    c: SubScan,
+    keep: u64,
+) -> (u64, u64, u64, u64) {
+    files += c.files
+    dirs += c.dirs
+    total_bytes += c.bytes
+    for i in 0..8u64 {
+        counts[i] += c.counts[i]
+        sizes[i] += c.sizes[i]
+    }
+    for item in c.top {
+        if top.len() < keep || item.bytes > min_top {
+            min_top = insert_raw_top(mut top, item.bytes, item.path, item.kind_ix, keep, mut min_top)
+        }
+    }
+    (files, dirs, total_bytes, min_top)
+}
+
 /// Radiografia paralela de una carpeta en Blood puro (sin leer el contenido de los archivos).
+/// Paraleliza tanto subcarpetas como archivos planos en raiz (en bloques de 64) para saturar
+/// todos los nucleos al hacer `stat()` y evita formatear `human_size` fuera del top-N final.
 pub fn map_folder_par(root: str, top_n: u64) -> FolderMap needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let keep = if top_n == 0u64 { 10u64 } else if top_n > 100u64 { 100u64 } else { top_n }
     let first = std.sys.Fs.list(root)?
@@ -153,8 +230,10 @@ pub fn map_folder_par(root: str, top_n: u64) -> FolderMap needs { std.sys.Fs, st
     let total_bytes: u64 = 0u64
     let counts: [u64; 8] = [0u64; 8]
     let sizes: [u64; 8] = [0u64; 8]
-    let top: Vec<TopFile> = []
+    let raw_top: Vec<RawTop> = []
+    let min_top: u64 = 0u64
     let subdirs: Vec<str> = []
+    let root_files: Vec<FileRef> = []
 
     for e in first {
         if e.kind is .Dir {
@@ -163,48 +242,134 @@ pub fn map_folder_par(root: str, top_n: u64) -> FolderMap needs { std.sys.Fs, st
                 subdirs.push(std.path.join(root, e.name))
             }
         } else if e.kind is .File {
-            files += 1u64
-            let full = std.path.join(root, e.name)
-            let sz: u64 = try { std.sys.Fs.stat(full)?.len } catch {
-                std.sys.IoError { .. } => 0u64
-            }
-            total_bytes += sz
-            let ix = kind_index(e.name)
-            counts[ix] += 1u64
-            sizes[ix] += sz
-            insert_top(mut top, TopFile {
-                path: move full,
-                bytes: sz,
-                human: human_size(sz),
-                kind: KIND_SLUGS[ix],
-            }, keep)
+            root_files.push(FileRef {
+                path: std.path.join(root, e.name),
+                kind_ix: kind_index(e.name),
+            })
         }
     }
 
-    if !subdirs.is_empty() {
-        let tile: u64 = if subdirs.len() >= 64u64 { 4u64 } else { 1u64 }
-        let chunks: Vec<SubScan> = std.tasks.par_map_dynamic(subdirs, tile, { sub: str =>
+    // Si hay muchos archivos directos en raiz (>= 128), paralelizar sus stat() en bloques de 64.
+    if root_files.len() >= 128u64 {
+        let batches: Vec<Vec<FileRef>> = []
+        let cur: Vec<FileRef> = []
+        for rf in move root_files {
+            cur.push(move rf)
+            if cur.len() == 64u64 {
+                batches.push(move cur)
+                cur = []
+            }
+        }
+        if !cur.is_empty() {
+            batches.push(move cur)
+        }
+        let parts: Vec<SubScan> = std.tasks.par_map_dynamic(batches, 1u64, { batch: Vec<FileRef> =>
+            stat_file_chunk(batch, keep)
+        })
+        for c in parts {
+            let (nf, nd, nb, nm) = merge_subscan(
+                mut files, mut dirs, mut total_bytes, mut counts, mut sizes, mut raw_top, mut min_top, c, keep
+            )
+            files = nf
+            dirs = nd
+            total_bytes = nb
+            min_top = nm
+        }
+    } else if !root_files.is_empty() {
+        let c = stat_file_chunk(root_files, keep)
+        let (nf, nd, nb, nm) = merge_subscan(
+            mut files, mut dirs, mut total_bytes, mut counts, mut sizes, mut raw_top, mut min_top, c, keep
+        )
+        files = nf
+        dirs = nd
+        total_bytes = nb
+        min_top = nm
+    }
+
+    // Expandir un nivel extra si hay pocas subcarpetas raiz (< 16) para repartir mejor entre hilos.
+    let work_dirs: Vec<str> = []
+    if !subdirs.is_empty() && subdirs.len() < 16u64 {
+        for sub in subdirs {
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(sub)? } catch {
+                std.sys.IoError { .. } => continue
+            }
+            let level_files: Vec<FileRef> = []
+            for e in entries {
+                if e.kind is .Dir {
+                    dirs += 1u64
+                    if !is_skipped_dir(e.name) {
+                        work_dirs.push(std.path.join(sub, e.name))
+                    }
+                } else if e.kind is .File {
+                    level_files.push(FileRef {
+                        path: std.path.join(sub, e.name),
+                        kind_ix: kind_index(e.name),
+                    })
+                }
+            }
+            if level_files.len() >= 128u64 {
+                let batches: Vec<Vec<FileRef>> = []
+                let cur: Vec<FileRef> = []
+                for rf in move level_files {
+                    cur.push(move rf)
+                    if cur.len() == 64u64 {
+                        batches.push(move cur)
+                        cur = []
+                    }
+                }
+                if !cur.is_empty() { batches.push(move cur) }
+                let parts: Vec<SubScan> = std.tasks.par_map_dynamic(batches, 1u64, { batch: Vec<FileRef> =>
+                    stat_file_chunk(batch, keep)
+                })
+                for c in parts {
+                    let (nf, nd, nb, nm) = merge_subscan(
+                        mut files, mut dirs, mut total_bytes, mut counts, mut sizes, mut raw_top, mut min_top, c, keep
+                    )
+                    files = nf
+                    dirs = nd
+                    total_bytes = nb
+                    min_top = nm
+                }
+            } else if !level_files.is_empty() {
+                let c = stat_file_chunk(level_files, keep)
+                let (nf, nd, nb, nm) = merge_subscan(
+                    mut files, mut dirs, mut total_bytes, mut counts, mut sizes, mut raw_top, mut min_top, c, keep
+                )
+                files = nf
+                dirs = nd
+                total_bytes = nb
+                min_top = nm
+            }
+        }
+    } else {
+        work_dirs = move subdirs
+    }
+
+    if !work_dirs.is_empty() {
+        let tile: u64 = if work_dirs.len() >= 64u64 { 4u64 } else { 1u64 }
+        let chunks: Vec<SubScan> = std.tasks.par_map_dynamic(work_dirs, tile, { sub: str =>
             scan_subtree_map(sub, keep)
         })
         for c in chunks {
-            files += c.files
-            dirs += c.dirs
-            total_bytes += c.bytes
-            for i in 0..8u64 {
-                counts[i] += c.counts[i]
-                sizes[i] += c.sizes[i]
-            }
-            for item in c.top {
-                insert_top(mut top, TopFile {
-                    path: item.path.clone(),
-                    bytes: item.bytes,
-                    human: item.human.clone(),
-                    kind: item.kind.clone(),
-                }, keep)
-            }
+            let (nf, nd, nb, nm) = merge_subscan(
+                mut files, mut dirs, mut total_bytes, mut counts, mut sizes, mut raw_top, mut min_top, c, keep
+            )
+            files = nf
+            dirs = nd
+            total_bytes = nb
+            min_top = nm
         }
     }
 
+    let top: Vec<TopFile> = []
+    for item in raw_top {
+        top.push(TopFile {
+            path: item.path.clone(),
+            bytes: item.bytes,
+            human: human_size(item.bytes),
+            kind: KIND_SLUGS[item.kind_ix],
+        })
+    }
     sort_top_desc(mut top)
     let by_kind: Vec<KindBucket> = []
     for i in 0..8u64 {

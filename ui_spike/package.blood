@@ -1,9 +1,11 @@
 /// `navaja.ui_spike`: aplicacion de escritorio nativa GPU (Direct3D 12 + DirectWrite)
-/// conectada al nucleo real de `navaja` (`explorer`, `image_engine`, `registry`, `jobs`)
-/// y a los dialogos/portapapeles nativos de Windows (`ui.desktop`).
+/// conectada al nucleo real de `navaja` (`explorer`, `image_engine`, `pdf_engine`, `registry`, `jobs`),
+/// sin consola adjunta (`-Wl,/SUBSYSTEM:WINDOWS`), con `WM_DROPFILES` desde el primer fotograma,
+/// visor GPU de imagenes con orientacion EXIF, proteccion OneDrive CLOUD_ONLY, pantalla completa
+/// y bandeja en el mismo HWND.
 Package {
     name: "navaja.ui_spike"
-    version: "0.3.0"
+    version: "0.4.0"
     src: "."
     entry: "navaja.ui_spike.main"
     caps: [.Env, .Fs, .Scheduler, .Stdio]
@@ -11,14 +13,20 @@ Package {
     windows: Windows {
         icon: "navaja.ico"
         product: "Navaja (Blood)"
-        description: "Explora, busca y convierte archivos en local (Blood + Direct3D 12)"
+        description: "Explora, ve y convierte archivos en local (Blood + Direct3D 12)"
+    }
+    ffi: Ffi {
+        symbols: ["navaja_win32_*"]
+        windows: Link {
+            c_sources: ["win32_bridge.c"]
+            libs: ["user32", "shell32", "kernel32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
     }
     deps: [
         Dep { name: "navaja", source: .Path { path: ".." }, caps: [.Env, .Fs, .Scheduler, .Stdio] }
+        Dep { name: "image", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
-    ]
-    test_deps: [
-        Dep { name: "image", source: .Blood }
     ]
 }
