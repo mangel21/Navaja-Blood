@@ -8,6 +8,10 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 
 ## Novedades en v0.3
 
+- **Toolkit CLI para agentes de IA (`src/agent.blood` + [`skills/navaja/SKILL.md`](skills/navaja/SKILL.md), cero FFI):**
+  - `navaja mapa <carpeta> [--top 15] [--json]`: radiografía paralela (`par_map_dynamic`) con conteo/peso por familia y archivos más pesados.
+  - `navaja duplicados <carpeta> [--min-kb 1] [--limite 200] [--json]`: detector exacto en 3 fases (tamaño → prefijo 4 KB → **BLAKE3** paralelo en `std.hash.blake3`).
+  - `navaja mover <rutas...> -d <destino> [--simular] [--reemplazar] [--json]`: organización protegida contra colisiones (`unique_path`) con previsualización `--simular`.
 - **Motor PDF puro en Blood (`src/pdf_engine.blood`, `pkg/pdf`, `caps: []`, sin FFI):**
   - `pdf_info`: validación estructural completa (`pdf.check_doc`), recuento de páginas, versión PDF, objetos, streams y tamaño.
   - `pdf_merge`: unión de múltiples PDFs con reserva atómica `unique_path` (`unido (1).pdf`).
@@ -31,16 +35,20 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 
 - **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto full`.
 - `blood check`: **OK** en todo el workspace.
-- `blood lint`: **0 avisos** en todo el workspace (`navaja` + `navaja.ui_spike`).
-- `blood test`: **20/20 pruebas en verde** (17 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image`, `pkg/pdf` y propiedad `std.Tape` + 3 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluida una lista virtualizada de 2.000 filas sobre los 4 temas).
+- `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
+- `blood test`: **21/21 pruebas en verde** (18 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image`, `pkg/pdf`, `agent.blood` y propiedad `std.Tape` + 3 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluida una lista virtualizada de 2.000 filas sobre los 4 temas).
 - **Binarios compilados (`--release --opt 3 --lto full`):**
-  - `navaja-blood.exe`: **1,92 MB** (2.010.112 bytes, incluye `pkg/image` + `pkg/pdf` + `PoolTasks`, sin FFI).
-  - `ui_spike/navaja-blood-ui.exe`: **3,31 MB** (3.468.288 bytes, Direct3D 12 + DirectWrite + `ui.desktop` + `pkg/image` + `pkg/pdf`, sin WebView2; ventana nativa `"Navaja"` verificada con 0 bytes en `stderr`).
-- **Benchmarks medidos en esta máquina (mediana sobre 11 ejecuciones en árbol de 10.000 archivos):**
-  - Arranque CLI (`formatos`): **19,95 ms** (mín. **16,7 ms**).
-  - Listar 10.000 archivos (`ls`): **31,6 ms** (mín. **25,94 ms**, bajando desde 37,0 ms en v0.2).
-  - Búsqueda recursiva paralela en 10.000 archivos (`buscar`, 250×40): **34,46 ms** (mín. **32,5 ms**, bajando desde 39,53 ms en v0.2).
-  - Convertir 24 PNG (1600×1200) → JPG q=85 en paralelo: **210,8 ms** (1,44× más rápido que Rust `image`+`rayon`).
+  - `navaja-blood.exe`: **2,12 MiB** (2.224.128 bytes, incluye `pkg/image` + `pkg/pdf` + `agent.blood`/BLAKE3 + `PoolTasks`, sin FFI).
+  - `ui_spike/navaja-blood-ui.exe`: **3,31 MiB** (3.468.288 bytes, Direct3D 12 + DirectWrite + `ui.desktop` + `pkg/image` + `pkg/pdf`, sin WebView2; ventana nativa `"Navaja"` verificada con 0 bytes en `stderr`).
+- **Benchmarks medidos v0.3 en esta máquina (Windows 11, 16 hilos, mediana):**
+  - Arranque frío CLI (`formatos`): **17,0 ms** (vs 21,8 ms Rust / 174,7 ms Python).
+  - Listar 10.000 archivos (`ls`): **42,5 ms** (vs 40,3 ms Rust / 184,1 ms Python).
+  - Búsqueda recursiva paralela en 10.000 archivos (`buscar`, 250×40): **35,9 ms** (vs 29,3 ms Rust / 214,7 ms Python).
+  - Convertir 24 PNG (1600×1200) → JPG q=85 en paralelo: **139,1 ms** (vs 113,6 ms Rust SIMD / 577,0 ms Python).
+  - PDF unir (20 × 2 pág = 40 pág): **24,2 ms** (**73,5×** vs Python 1.776,6 ms; más rápido que Rust 29,8 ms).
+  - PDF extraer (`1-10, 20-30`): **25,6 ms** (**54,4×** vs Python 1.392,4 ms; más rápido que Rust 29,5 ms).
+  - Agente `duplicados` (600 archivos, 30 grupos, BLAKE3): **55,5 ms** (vs 42,4 ms Rust / 159,8 ms Python).
+  - Agente `mapa` (10.000 archivos): **192,6 ms** (cuello de botella identificado: `std.sys.DirEntry` de Blood `v0.0.25` no incluye tamaño de archivo, obligando a 10.000 `stat()` frente a `FindFirstFileExW` en 1 pase de Rust en 29,4 ms).
 
 ## Requisitos previos en Windows
 
@@ -101,6 +109,11 @@ blood build navaja.ui_spike.main --release --opt 3 --lto full -o ui_spike/navaja
 .\navaja-blood.exe pdf info documento.pdf
 .\navaja-blood.exe pdf unir parte1.pdf parte2.pdf -o completo.pdf
 .\navaja-blood.exe pdf extraer completo.pdf "1-3, 5" -o seleccion.pdf
+
+# Toolkit para agentes de IA (JSON + BLAKE3 + --simular)
+.\navaja-blood.exe mapa . --top 15 --json
+.\navaja-blood.exe duplicados . --min-kb 10 --json
+.\navaja-blood.exe mover a.pdf b.pdf -d C:\Archivo --simular --json
 ```
 
 ## Estructura del repositorio
@@ -114,6 +127,8 @@ blood build navaja.ui_spike.main --release --opt 3 --lto full -o ui_spike/navaja
 | [`src/explorer.blood`](src/explorer.blood) | Comodines `*`/`?`, `list_dir`, `filter_entries`, `search_dir_par` (`par_map_dynamic`), `create_dir`, `rename_entry` y `delete_file_safe` |
 | [`src/image_engine.blood`](src/image_engine.blood) | Conversión de imágenes en lote paralelo con `pkg/image` puro |
 | [`src/pdf_engine.blood`](src/pdf_engine.blood) | Motor PDF puro (`pdf_info`, `pdf_merge`, `pdf_extract`) con `pkg/pdf` sin FFI |
+| [`src/agent.blood`](src/agent.blood) | Toolkit CLI para agentes (`map_folder_par`, `find_duplicates_par` BLAKE3, `move_entries_safe` con `--simular`) |
+| [`skills/navaja/SKILL.md`](skills/navaja/SKILL.md) | Skill lista para instalar en agentes de IA |
 | [`src/main.blood`](src/main.blood) | Entrada CLI (`formatos`, `paginas`, `ls`, `buscar`, `convertir`, `pdf`, `visor`, `reservar`, `cambio`) |
 | [`ui_spike/main.blood`](ui_spike/main.blood) | App de escritorio nativa Direct3D 12 + DirectWrite (3 vistas, 4 temas, lista virtualizada, pestañas, multiselección, PDF y pruebas `FakeShell`) |
 | [`scripts/setup-blood-windows.ps1`](scripts/setup-blood-windows.ps1) | Verificación de requisitos e instalación de LLVM + Blood `v0.0.25` en Windows |

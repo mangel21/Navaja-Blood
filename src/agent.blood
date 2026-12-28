@@ -1,0 +1,553 @@
+/// Utilidades CLI orientadas a agentes de IA en Blood puro (sin FFI):
+///   - `map_folder_par`: radiografia paralela de una carpeta (familias, top pesados, sin leer contenido)
+///   - `find_duplicates_par`: detector exacto en 3 fases (tamano -> prefijo 4 KB -> BLAKE3 completo en paralelo)
+///   - `move_entries` / `safe_rename`: organizacion segura con simulacion (`dry_run`) y `unique_path`
+namespace navaja
+
+@derive(std.Json)
+pub struct KindBucket {
+    pub kind: str
+    pub count: u64
+    pub bytes: u64
+    pub human: str
+}
+
+@derive(std.Json)
+pub struct TopFile {
+    pub path: str
+    pub bytes: u64
+    pub human: str
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct FolderMap {
+    pub root: str
+    pub files: u64
+    pub dirs: u64
+    pub total_bytes: u64
+    pub total_human: str
+    pub by_kind: Vec<KindBucket>
+    pub top_files: Vec<TopFile>
+    pub elapsed_ms: f64
+}
+
+priv struct SubScan {
+    files: u64
+    dirs: u64
+    bytes: u64
+    counts: [u64; 8]
+    sizes: [u64; 8]
+    top: Vec<TopFile>
+}
+
+priv const KIND_SLUGS: [str; 8] = [
+    "video", "audio", "image", "pdf", "document", "data", "model3d", "other",
+]
+
+priv fn kind_index(name: str) -> u64 {
+    match kind_of(name) {
+        .Some(.Video) => 0u64
+        .Some(.Audio) => 1u64
+        .Some(.Image) => 2u64
+        .Some(.Pdf) => 3u64
+        .Some(.Document) => 4u64
+        .Some(.Data) => 5u64
+        .Some(.Model3d) => 6u64
+        .None => 7u64
+    }
+}
+
+priv fn insert_top(mut list: Vec<TopFile>, move item: TopFile, keep: u64) {
+    if keep == 0u64 { return }
+    if list.len() < keep {
+        list.push(move item)
+        return
+    }
+    let min_ix: u64 = 0u64
+    for i in 1..list.len() {
+        if list[i].bytes < list[min_ix].bytes {
+            min_ix = i
+        }
+    }
+    if item.bytes > list[min_ix].bytes {
+        list[min_ix] = move item
+    }
+}
+
+priv fn sort_top_desc(mut list: Vec<TopFile>) {
+    let n = list.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if list[j].bytes > list[best].bytes {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = TopFile {
+                path: list[i].path.clone(),
+                bytes: list[i].bytes,
+                human: list[i].human.clone(),
+                kind: list[i].kind.clone(),
+            }
+            list[i] = TopFile {
+                path: list[best].path.clone(),
+                bytes: list[best].bytes,
+                human: list[best].human.clone(),
+                kind: list[best].kind.clone(),
+            }
+            list[best] = move tmp
+        }
+    }
+}
+
+priv fn scan_subtree_map(start: str, keep: u64) -> SubScan needs { std.sys.Fs } {
+    let files: u64 = 0u64
+    let dirs: u64 = 0u64
+    let bytes: u64 = 0u64
+    let counts: [u64; 8] = [0u64; 8]
+    let sizes: [u64; 8] = [0u64; 8]
+    let top: Vec<TopFile> = []
+    let stack: Vec<str> = [start.clone()]
+
+    while stack.len() > 0u64 {
+        let cur = stack.pop() catch { NotFound {} => break }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for e in entries {
+            if e.kind is .Dir {
+                dirs += 1u64
+                if !is_skipped_dir(e.name) {
+                    stack.push(std.path.join(cur, e.name))
+                }
+            } else if e.kind is .File {
+                files += 1u64
+                let full = std.path.join(cur, e.name)
+                let sz: u64 = try { std.sys.Fs.stat(full)?.len } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                bytes += sz
+                let ix = kind_index(e.name)
+                counts[ix] += 1u64
+                sizes[ix] += sz
+                insert_top(mut top, TopFile {
+                    path: move full,
+                    bytes: sz,
+                    human: human_size(sz),
+                    kind: KIND_SLUGS[ix],
+                }, keep)
+            }
+        }
+    }
+    SubScan { files, dirs, bytes, counts, sizes, top }
+}
+
+/// Radiografia paralela de una carpeta en Blood puro (sin leer el contenido de los archivos).
+pub fn map_folder_par(root: str, top_n: u64) -> FolderMap needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let keep = if top_n == 0u64 { 10u64 } else if top_n > 100u64 { 100u64 } else { top_n }
+    let first = std.sys.Fs.list(root)?
+    let files: u64 = 0u64
+    let dirs: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let counts: [u64; 8] = [0u64; 8]
+    let sizes: [u64; 8] = [0u64; 8]
+    let top: Vec<TopFile> = []
+    let subdirs: Vec<str> = []
+
+    for e in first {
+        if e.kind is .Dir {
+            dirs += 1u64
+            if !is_skipped_dir(e.name) {
+                subdirs.push(std.path.join(root, e.name))
+            }
+        } else if e.kind is .File {
+            files += 1u64
+            let full = std.path.join(root, e.name)
+            let sz: u64 = try { std.sys.Fs.stat(full)?.len } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            total_bytes += sz
+            let ix = kind_index(e.name)
+            counts[ix] += 1u64
+            sizes[ix] += sz
+            insert_top(mut top, TopFile {
+                path: move full,
+                bytes: sz,
+                human: human_size(sz),
+                kind: KIND_SLUGS[ix],
+            }, keep)
+        }
+    }
+
+    if !subdirs.is_empty() {
+        let tile: u64 = if subdirs.len() >= 64u64 { 4u64 } else { 1u64 }
+        let chunks: Vec<SubScan> = std.tasks.par_map_dynamic(subdirs, tile, { sub: str =>
+            scan_subtree_map(sub, keep)
+        })
+        for c in chunks {
+            files += c.files
+            dirs += c.dirs
+            total_bytes += c.bytes
+            for i in 0..8u64 {
+                counts[i] += c.counts[i]
+                sizes[i] += c.sizes[i]
+            }
+            for item in c.top {
+                insert_top(mut top, TopFile {
+                    path: item.path.clone(),
+                    bytes: item.bytes,
+                    human: item.human.clone(),
+                    kind: item.kind.clone(),
+                }, keep)
+            }
+        }
+    }
+
+    sort_top_desc(mut top)
+    let by_kind: Vec<KindBucket> = []
+    for i in 0..8u64 {
+        if counts[i] > 0u64 {
+            by_kind.push(KindBucket {
+                kind: KIND_SLUGS[i],
+                count: counts[i],
+                bytes: sizes[i],
+                human: human_size(sizes[i]),
+            })
+        }
+    }
+    FolderMap {
+        root: root.clone(),
+        files,
+        dirs,
+        total_bytes,
+        total_human: human_size(total_bytes),
+        by_kind,
+        top_files: move top,
+        elapsed_ms: 0.0,
+    }
+}
+
+@derive(std.Json)
+pub struct DuplicateGroup {
+    pub blake3: str
+    pub bytes: u64
+    pub human: str
+    pub wasted_bytes: u64
+    pub wasted_human: str
+    pub files: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DuplicateReport {
+    pub root: str
+    pub scanned_files: u64
+    pub total_groups: u64
+    pub total_wasted_bytes: u64
+    pub total_wasted_human: str
+    pub groups: Vec<DuplicateGroup>
+    pub elapsed_ms: f64
+}
+
+priv struct SizedPath {
+    size: u64
+    path: str
+}
+
+priv struct HashedPath {
+    size: u64
+    digest: str
+    path: str
+    ok: bool
+}
+
+priv fn hex_32(digest: [u8; 32]) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for b in digest {
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 15u8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn collect_sized_subtree(start: str, min_bytes: u64) -> (Vec<SizedPath>, u64) needs { std.sys.Fs } {
+    let out: Vec<SizedPath> = []
+    let scanned: u64 = 0u64
+    let stack: Vec<str> = [start.clone()]
+    while stack.len() > 0u64 {
+        let cur = stack.pop() catch { NotFound {} => break }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for e in entries {
+            if e.kind is .Dir {
+                if !is_skipped_dir(e.name) {
+                    stack.push(std.path.join(cur, e.name))
+                }
+            } else if e.kind is .File {
+                scanned += 1u64
+                let full = std.path.join(cur, e.name)
+                let sz: u64 = try { std.sys.Fs.stat(full)?.len } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                if sz >= min_bytes {
+                    out.push(SizedPath { size: sz, path: move full })
+                }
+            }
+        }
+    }
+    (out, scanned)
+}
+
+priv fn hash_prefix_one(item: SizedPath) -> HashedPath needs { std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        let fd = std.sys.Fs.open(item.path, std.sys.OpenHow.Read)?
+        defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_at(fd, 0u64, 4096u64, mut buf)?
+        std.bytes.Bytes.into_vec(move buf)
+    } catch {
+        std.sys.IoError { .. } => return HashedPath { size: item.size, digest: "", path: item.path.clone(), ok: false }
+    }
+    HashedPath { size: item.size, digest: hex_32(std.hash.blake3(raw)), path: item.path.clone(), ok: true }
+}
+
+priv fn hash_full_one(item: SizedPath) -> HashedPath needs { std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(item.path)? } catch {
+        std.sys.IoError { .. } => return HashedPath { size: item.size, digest: "", path: item.path.clone(), ok: false }
+    }
+    HashedPath { size: item.size, digest: hex_32(std.hash.blake3(raw)), path: item.path.clone(), ok: true }
+}
+
+/// Detector exacto de duplicados en 3 fases: tamano -> prefijo 4 KB -> BLAKE3 completo en paralelo.
+pub fn find_duplicates_par(root: str, min_bytes: u64, limit: u64) -> DuplicateReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let first = std.sys.Fs.list(root)?
+    let all_files: Vec<SizedPath> = []
+    let subdirs: Vec<str> = []
+    let scanned: u64 = 0u64
+
+    for e in first {
+        if e.kind is .Dir {
+            if !is_skipped_dir(e.name) {
+                subdirs.push(std.path.join(root, e.name))
+            }
+        } else if e.kind is .File {
+            scanned += 1u64
+            let full = std.path.join(root, e.name)
+            let sz: u64 = try { std.sys.Fs.stat(full)?.len } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if sz >= min_bytes {
+                all_files.push(SizedPath { size: sz, path: move full })
+            }
+        }
+    }
+
+    if !subdirs.is_empty() {
+        let tile: u64 = if subdirs.len() >= 64u64 { 4u64 } else { 1u64 }
+        let chunks: Vec<(Vec<SizedPath>, u64)> = std.tasks.par_map_dynamic(subdirs, tile, { sub: str =>
+            collect_sized_subtree(sub, min_bytes)
+        })
+        for pair in chunks {
+            let (items, sc) = pair
+            scanned += sc
+            for it in items {
+                all_files.push(SizedPath { size: it.size, path: it.path.clone() })
+            }
+        }
+    }
+
+    // Fase 1: agrupar por tamano exacto
+    let by_size: Map<u64, Vec<str>> = Map.new()
+    for it in all_files {
+        let cur = by_size.get_cloned(it.size) ?? []
+        cur.push(it.path.clone())
+        let _ = by_size.insert(it.size, move cur)
+    }
+    let size_cands: Vec<SizedPath> = []
+    for (sz, paths) in by_size.entries() {
+        if paths.len() >= 2u64 {
+            for p in paths {
+                size_cands.push(SizedPath { size: sz, path: p.clone() })
+            }
+        }
+    }
+
+    // Fase 2: hash BLAKE3 de los primeros 4 KB en paralelo
+    let prefix_done: Vec<HashedPath> = std.tasks.par_map_dynamic(size_cands, 4u64, { it: SizedPath => hash_prefix_one(it) })
+    let by_prefix: Map<str, Vec<SizedPath>> = Map.new()
+    for h in prefix_done {
+        if !h.ok { continue }
+        let key = "${h.size}:${h.digest}"
+        let cur = by_prefix.get_cloned(key) ?? []
+        cur.push(SizedPath { size: h.size, path: h.path.clone() })
+        let _ = by_prefix.insert(key, move cur)
+    }
+    let full_cands: Vec<SizedPath> = []
+    for (_k, items) in by_prefix.entries() {
+        if items.len() >= 2u64 {
+            for it in items {
+                full_cands.push(SizedPath { size: it.size, path: it.path.clone() })
+            }
+        }
+    }
+
+    // Fase 3: hash BLAKE3 completo en paralelo
+    let full_done: Vec<HashedPath> = std.tasks.par_map_dynamic(full_cands, 1u64, { it: SizedPath => hash_full_one(it) })
+    let by_full: Map<str, Vec<str>> = Map.new()
+    let size_by_key: Map<str, u64> = Map.new()
+    for h in full_done {
+        if !h.ok { continue }
+        let cur = by_full.get_cloned(h.digest) ?? []
+        cur.push(h.path.clone())
+        let _ = by_full.insert(h.digest.clone(), move cur)
+        let _ = size_by_key.insert(h.digest.clone(), h.size)
+    }
+
+    let groups: Vec<DuplicateGroup> = []
+    let total_wasted: u64 = 0u64
+    for (digest, files) in by_full.entries() {
+        if files.len() >= 2u64 {
+            let sz = size_by_key.get_cloned(digest) ?? 0u64
+            let wasted = sz * (files.len() - 1u64)
+            total_wasted += wasted
+            if limit == 0u64 || groups.len() < limit {
+                groups.push(DuplicateGroup {
+                    blake3: digest.clone(),
+                    bytes: sz,
+                    human: human_size(sz),
+                    wasted_bytes: wasted,
+                    wasted_human: human_size(wasted),
+                    files: files.clone(),
+                })
+            }
+        }
+    }
+
+    DuplicateReport {
+        root: root.clone(),
+        scanned_files: scanned,
+        total_groups: groups.len(),
+        total_wasted_bytes: total_wasted,
+        total_wasted_human: human_size(total_wasted),
+        groups,
+        elapsed_ms: 0.0,
+    }
+}
+
+@derive(Copy)
+pub struct MoveOptions {
+    pub overwrite: bool = false
+    pub dry_run: bool = false
+}
+
+@derive(std.Json)
+pub struct AgentMoveStep {
+    pub from: str
+    pub to: str
+    pub collision_renamed: bool
+    pub dry_run: bool
+}
+
+priv fn leaf_of(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n { out.push_byte(path.byte(i)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn preview_unique(dest_dir: str, name: str, overwrite: bool) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.path.join(dest_dir, name)
+    if overwrite || !std.sys.Fs.exists(base)? {
+        return (base, false)
+    }
+    let dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+    }
+    let stem: str = match dot {
+        .Some(d) if d > 0u64 => {
+            let b = std.bytes.Bytes.with_capacity(d)
+            for j in 0..d { b.push_byte(name.byte(j)) }
+            std.text.from_utf8_lossy(b.view_of())
+        }
+        _ => name.clone()
+    }
+    let suffix: str = match dot {
+        .Some(d) if d > 0u64 => {
+            let b = std.bytes.Bytes.with_capacity(name.len() - d)
+            for j in d..name.len() { b.push_byte(name.byte(j)) }
+            std.text.from_utf8_lossy(b.view_of())
+        }
+        _ => ""
+    }
+    loop (n: u64 = 1u64) {
+        let cand = std.path.join(dest_dir, "${stem} (${n})${suffix}")
+        if !std.sys.Fs.exists(cand)? {
+            break (cand, true)
+        }
+        continue(n + 1u64)
+    }
+}
+
+/// Mueve archivos a `dest_dir` protegiendo colisiones (`unique_path`). Con `opts.dry_run: true` solo devuelve el plan.
+pub fn move_entries_safe(paths: [str], dest_dir: str, opts: MoveOptions) -> Vec<AgentMoveStep> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !opts.dry_run {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    }
+    let steps: Vec<AgentMoveStep> = []
+    for src in paths {
+        if !std.sys.Fs.exists(src)? {
+            fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: src.clone() }
+        }
+        let name = leaf_of(src)
+        let (target, renamed) = preview_unique(dest_dir, name, opts.overwrite)?
+        if !opts.dry_run {
+            std.sys.Fs.rename(src, target)?
+        }
+        steps.push(AgentMoveStep {
+            from: src.clone(),
+            to: move target,
+            collision_renamed: renamed,
+            dry_run: opts.dry_run,
+        })
+    }
+    steps
+}
+
+test "map_folder_par, find_duplicates_par y move_entries_safe funcionan en MemFs" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/datos/fotos")?
+        std.sys.Fs.make_dir_all("/destino")?
+        std.sys.write_text("/datos/fotos/a.jpg", "contenido-duplicado-123456")?
+        std.sys.write_text("/datos/fotos/b.jpg", "contenido-duplicado-123456")?
+        std.sys.write_text("/datos/informe.pdf", "pdf-unico")?
+        std.sys.write_text("/destino/informe.pdf", "ya-existe")?
+
+        let m = map_folder_par("/datos", 10u64)?
+        assert m.files == 3u64
+        assert m.dirs == 1u64
+
+        let d = find_duplicates_par("/datos", 1u64, 50u64)?
+        assert d.total_groups == 1u64
+        assert d.groups[0].files.len() == 2u64
+
+        let sim = move_entries_safe(["/datos/informe.pdf"], "/destino", MoveOptions { overwrite: false, dry_run: true })?
+        assert sim[0].dry_run && sim[0].collision_renamed
+        assert std.sys.Fs.exists("/datos/informe.pdf")?
+
+        let real = move_entries_safe(["/datos/informe.pdf"], "/destino", MoveOptions { overwrite: false, dry_run: false })?
+        assert !real[0].dry_run && real[0].collision_renamed
+        assert !std.sys.Fs.exists("/datos/informe.pdf")?
+        assert std.sys.Fs.exists(real[0].to)?
+    }
+}

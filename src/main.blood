@@ -8,7 +8,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
         "Navaja-Blood v0.3.0 (Blood v0.0.25 · paralelo · PDF puro)\n\n"
     )?
     std.sys.Stdio.write_out(
-        "Uso:\n  navaja formatos [familia]\n  navaja paginas <especificacion> <total>\n  navaja ls [ruta] [--ocultos]\n  navaja buscar <ruta> <consulta> [--ocultos]\n  navaja convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif> [-o carpeta] [--calidad 85] [--max-lado 0] [--reemplazar]\n  navaja pdf info <archivo.pdf>\n  navaja pdf unir <archivos...> -o <salida.pdf> [--reemplazar]\n  navaja pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]\n  navaja visor <ruta...>\n  navaja reservar <ruta> [--reemplazar]\n  navaja cambio <antes_bytes> <despues_bytes>\n"
+        "Uso:\n  navaja formatos [familia]\n  navaja paginas <especificacion> <total>\n  navaja ls [ruta] [--ocultos]\n  navaja buscar <ruta> <consulta> [--ocultos]\n  navaja mapa <carpeta> [--top 15] [--json]\n  navaja duplicados <carpeta> [--min-kb 1] [--limite 200] [--json]\n  navaja mover <rutas...> -d <destino> [--simular] [--reemplazar] [--json]\n  navaja convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif> [-o carpeta] [--calidad 85] [--max-lado 0] [--reemplazar]\n  navaja pdf info <archivo.pdf>\n  navaja pdf unir <archivos...> -o <salida.pdf> [--reemplazar]\n  navaja pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]\n  navaja visor <ruta...>\n  navaja reservar <ruta> [--reemplazar]\n  navaja cambio <antes_bytes> <despues_bytes>\n"
     )?
 }
 
@@ -365,6 +365,129 @@ priv fn cmd_cambio(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys
     0
 }
 
+priv fn cmd_mapa(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir: str = "."
+    let top_n: u64 = 15u64
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "--top" && i + 1u64 < args.len() {
+            top_n = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { return 2 }
+                std.Overflow { .. } => { return 2 }
+            }
+            i += 2u64
+        } else {
+            dir = a.clone()
+            i += 1u64
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let report = map_folder_par(dir, top_n)?
+    report.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    } else {
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("${report.root}  [${report.files} archivos · ${report.dirs} carpetas · ${report.total_human}]\n")
+        for b in report.by_kind {
+            out.push_str("  ${b.kind}: ${b.count} archivos (${b.human})\n")
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+    0
+}
+
+priv fn cmd_duplicados(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir: str = "."
+    let min_kb: u64 = 1u64
+    let limit: u64 = 200u64
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "--min-kb" && i + 1u64 < args.len() {
+            min_kb = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { return 2 }
+                std.Overflow { .. } => { return 2 }
+            }
+            i += 2u64
+        } else if a == "--limite" && i + 1u64 < args.len() {
+            limit = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { return 2 }
+                std.Overflow { .. } => { return 2 }
+            }
+            i += 2u64
+        } else {
+            dir = a.clone()
+            i += 1u64
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let report = find_duplicates_par(dir, min_kb * 1024u64, limit)?
+    report.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    } else {
+        std.sys.Stdio.write_out("${report.total_groups} grupo(s) · ${report.total_wasted_human} recuperables · ${report.scanned_files} archivos\n")?
+    }
+    0
+}
+
+priv fn cmd_mover(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let dest: str = ""
+    let overwrite = false
+    let dry_run = false
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-d" || a == "--destino") && i + 1u64 < args.len() {
+            dest = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--simular" {
+            dry_run = true
+            i += 1u64
+        } else if a == "--reemplazar" {
+            overwrite = true
+            i += 1u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else {
+            paths.push(a.clone())
+            i += 1u64
+        }
+    }
+    if paths.is_empty() || dest.is_empty() {
+        std.sys.Stdio.eprintln("Uso: navaja mover <rutas...> -d <destino> [--simular] [--reemplazar] [--json]")
+        return 2
+    }
+    let steps = move_entries_safe(paths, dest, MoveOptions { overwrite, dry_run })?
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(steps)}\n")?
+    } else {
+        let out = std.bytes.Bytes.with_capacity(steps.len() * 64u64)
+        for s in steps {
+            if s.dry_run { out.push_str("[SIMULACION] ") }
+            out.push_str(s.from)
+            out.push_str(" -> ")
+            out.push_str(s.to)
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+    0
+}
+
 priv fn run_serial_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() == 0 {
         print_help()?
@@ -374,6 +497,7 @@ priv fn run_serial_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         "formatos" => cmd_formatos(args)?
         "paginas" => cmd_paginas(args)?
         "ls" => cmd_ls(args)?
+        "mover" => cmd_mover(args)?
         "pdf" => cmd_pdf(args)?
         "visor" => cmd_visor(args)?
         "reservar" => cmd_reservar(args)?
@@ -393,10 +517,15 @@ priv fn run_serial_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() > 0 && (args[0] == "buscar" || args[0] == "convertir") {
+        if args.len() > 0 && (args[0] == "buscar" || args[0] == "convertir" || args[0] == "mapa" || args[0] == "duplicados") {
             provide { std.tasks.PoolTasks } {
                 let res: u8 = try {
-                    if args[0] == "buscar" { cmd_buscar(args)? } else { cmd_convertir(args)? }
+                    match args[0] {
+                        "buscar" => cmd_buscar(args)?
+                        "convertir" => cmd_convertir(args)?
+                        "mapa" => cmd_mapa(args)?
+                        _ => cmd_duplicados(args)?
+                    }
                 } catch {
                     std.sys.IoError { kind, path } => {
                         std.sys.Stdio.eprintln("Error de E/S (${path}): ${kind}")
