@@ -6,6 +6,9 @@ Package {
     src: "src"
     entry: "navaja.main"
     toolchain: "0.0.25"
-    caps: [.Env, .Fs, .Stdio]
-    test_caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "image", source: .Blood }
+    ]
 }

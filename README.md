@@ -13,12 +13,12 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 - **Compilador, `std` y CLI:** en `v0.0.25` existe paquete oficial de Windows (`blood-0.0.25-windows-x86_64.zip`) y el compilador ya completa *bootstrap* auto-hospedado en CI de Windows.
 - **Interfaz nativa GPU (`pkg/ui`):** usa Win32, DirectComposition, Direct3D 12, DirectWrite y UIA sin WebView2 ni DLLs externas, pero tras la reescritura del *store* del compilador aún no se ha vuelto a validar en CI de Windows. Por eso el prototipo visual vive aislado en [`ui_spike/`](ui_spike/main.blood).
 - **Criptografía y TLS:** `std.crypto`, `pkg/tls` y `pkg/http/tls` no están auditados y no deben usarse en producción. Las descargas seguirán delegando en `yt-dlp` externo.
-- **Verificación real en este equipo (Windows 11 x86-64, LLVM 23.1.7 + Blood `v0.0.25`):**
+- **Verificación real en este equipo (Windows 11 x86-64, LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto full`):**
   - `blood check`: **OK** (comprobación incremental medida: **61 ms**).
   - `blood lint`: **0 avisos** tanto en el núcleo como en `ui_spike`.
-  - `blood test`: **14/14 pruebas en verde** en el núcleo (incl. `std.sys.MemFs` y test de propiedades con `std.Tape`) + **1/1 prueba headless en verde** en `ui_spike` (`ui.Scene` + `ui.FakeShell`).
-  - `blood build`: compila **`navaja-blood.exe` (286 KB)** y **`ui_spike/navaja-blood-ui.exe` (1,24 MB, Direct3D 12 + DirectWrite nativo sin WebView2)**.
-  - Arranque CLI en frío (`formatos`): **21,6 ms** (vs 183,5 ms en Python). Búsqueda recursiva secuencial sobre 10.000 archivos: **101,5 ms** (siguiente optimización: `pkg/walk` paralelo).
+  - `blood test`: **15/15 pruebas en verde** en el núcleo (incl. `std.sys.MemFs`, `std.tasks.Tasks.Deterministic`, `pkg/image` PNG→JPG en paralelo y test de propiedades con `std.Tape`) + **1/1 prueba headless en verde** en `ui_spike`.
+  - `blood build --release --opt 3 --lto full`: compila **`navaja-blood.exe` (1,87 MB con `pkg/image` + `PoolTasks`)** y **`ui_spike/navaja-blood-ui.exe` (1,30 MB, Direct3D 12 + DirectWrite nativo sin WebView2)**.
+  - Benchmarks medidos (mediana): arranque CLI **19,4 ms**, listar 10.000 archivos **32,7 ms**, búsqueda recursiva paralela en 10.000 archivos **31,6 ms** (bajando desde 101,5 ms), convertir 24 PNG (1600×1200) → JPG q=85 en paralelo **210,8 ms** (1,44× más rápido que Rust `image`+`rayon` y 5,0× más rápido que Python Pillow).
 
 ## Requisitos previos en Windows
 

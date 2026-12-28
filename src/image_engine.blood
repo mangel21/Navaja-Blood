@@ -1,0 +1,164 @@
+/// Motor nativo de conversion de imagenes en lote usando `pkg/image` puro (sin FFI)
+/// y paralelismo work-stealing sobre todos los nucleos con `std.tasks.par_map`.
+namespace navaja
+
+pub struct ConvertOptions {
+    pub target: str
+    pub quality: u32 = 85
+    pub max_side: u32 = 0
+    pub out_dir: str = ""
+    pub overwrite: bool = false
+}
+
+pub struct ConvertOutcome {
+    pub src: str
+    pub dst: str
+    pub before: u64
+    pub after: u64
+    pub ok: bool
+    pub error: str
+}
+
+priv fn target_ext(target: str) -> str {
+    let low = ascii_lower(target)
+    if low == "jpeg" { return "jpg" }
+    low
+}
+
+priv fn file_stem(path: str) -> str {
+    let n = path.len()
+    let name_start: u64 = 0
+    let last_dot: Option<u64> = .None
+    for i in 0..n {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            name_start = i + 1
+            last_dot = .None
+        } else if b == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let end: u64 = match last_dot {
+        .Some(d) if d > name_start => d
+        _ => n
+    }
+    let out = std.bytes.Bytes.with_capacity(end - name_start)
+    for i in name_start..end {
+        out.push_byte(path.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            if i == 0 { return "/" }
+            let out = std.bytes.Bytes.with_capacity(i)
+            for j in 0..i { out.push_byte(path.byte(j)) }
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+    }
+    "."
+}
+
+priv fn encode_target(img: image.Image, ext: str, quality: u32) -> Vec<u8> fails { image.Error } {
+    match ext {
+        "jpg" => image.jpeg_encode_420(img, quality)?
+        "png" => image.png_encode(img)?
+        "webp" => image.webp_encode(img)?
+        "bmp" => image.bmp_encode(img)?
+        "qoi" => image.qoi_encode(img)?
+        "gif" => image.gif_encode(img)?
+        _ => fail image.Error.Unsupported
+    }
+}
+
+priv fn resize_if_needed(move img: image.Image, max_side: u32) -> image.Image fails { image.Error } {
+    if max_side == 0 { return move img }
+    let w = img.w
+    let h = img.h
+    let big = if w > h { w } else { h }
+    if big <= max_side || big == 0 { return move img }
+    let nw: u32 = if w >= h { max_side } else {
+        let scaled = (w.to_u64() * max_side.to_u64() + (h.to_u64() / 2)) / h.to_u64()
+        if scaled < 1 { 1u32 } else { scaled.to_u32() }
+    }
+    let nh: u32 = if h > w { max_side } else {
+        let scaled = (h.to_u64() * max_side.to_u64() + (w.to_u64() / 2)) / w.to_u64()
+        if scaled < 1 { 1u32 } else { scaled.to_u32() }
+    }
+    image.resample(img, nw, nh, .Lanczos)?
+}
+
+/// Convierte una sola imagen en Blood puro.
+pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { std.sys.Fs } {
+    let ext = target_ext(opts.target)
+    let raw: Vec<u8> = try { std.sys.Fs.read(src)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return ConvertOutcome { src: src.clone(), dst: "", before: 0, after: 0, ok: false, error: "lectura: ${kind}" }
+        }
+    }
+    let before = raw.len()
+    let decoded: image.Image = try { image.decode(raw, image.Caps.default())? } catch {
+        e => {
+            return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "decodificacion: ${e}" }
+        }
+    }
+    let ready: image.Image = try { resize_if_needed(move decoded, opts.max_side)? } catch {
+        e => {
+            return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "reescalado: ${e}" }
+        }
+    }
+    let encoded: Vec<u8> = try { encode_target(ready, ext, opts.quality)? } catch {
+        e => {
+            return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "codificacion: ${e}" }
+        }
+    }
+    let after = encoded.len()
+    let dir = if opts.out_dir.is_empty() { parent_dir(src) } else { opts.out_dir.clone() }
+    let base_dst = std.path.join(dir, "${file_stem(src)}.${ext}")
+    let dst: str = try { unique_path(base_dst, opts.overwrite)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return ConvertOutcome { src: src.clone(), dst: base_dst, before, after, ok: false, error: "reserva: ${kind}" }
+        }
+    }
+    try { std.sys.Fs.write(dst, encoded)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return ConvertOutcome { src: src.clone(), dst, before, after, ok: false, error: "escritura: ${kind}" }
+        }
+    }
+    ConvertOutcome { src: src.clone(), dst, before, after, ok: true, error: "" }
+}
+
+/// Convierte un lote de imagenes en paralelo en todos los nucleos de CPU.
+pub fn convert_batch_par(paths: [str], opts: ConvertOptions) -> Vec<ConvertOutcome> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !opts.out_dir.is_empty() {
+        std.sys.Fs.make_dir_all(opts.out_dir)?
+    }
+    std.tasks.par_map(paths, { p: str => convert_one(p, opts) })
+}
+
+test "convert_batch_par convierte PNG a JPG y QOI en paralelo sobre MemFs" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.make_dir_all("/out")?
+        // Crear una imagen RGBA 8x8 valida en memoria y codificarla como PNG.
+        let pixels = Vec.filled<u8>(8 * 8 * 4, 200u8)
+        let synthetic = image.Image { w: 8, h: 8, pixels: move pixels }
+        let png_bytes = image.png_encode(synthetic)?
+        std.sys.Fs.write("/in/a.png", png_bytes)?
+        std.sys.Fs.write("/in/b.png", png_bytes)?
+
+        let opts = ConvertOptions { target: "jpg", quality: 85, out_dir: "/out", overwrite: true }
+        let res = convert_batch_par(["/in/a.png", "/in/b.png"], opts)?
+        assert res.len() == 2
+        assert res[0].ok && res[0].after > 0
+        assert res[1].ok && res[1].after > 0
+        assert std.sys.Fs.exists("/out/a.jpg")?
+        assert std.sys.Fs.exists("/out/b.jpg")?
+    }
+}

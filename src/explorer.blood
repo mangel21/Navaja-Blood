@@ -1,5 +1,5 @@
-/// Explorador de archivos: comodines `*` y `?`, carpetas excluidas y busqueda iterativa.
-/// Espeja `SKIP_DIRS`, `compile_query`, `list_dir` y `search` de `navaja/files.py`.
+/// Explorador de archivos: comodines `*` y `?` sin asignaciones en ruta rapida ASCII,
+/// listado tamponado en un solo buffer y busqueda recursiva paralela con `std.tasks.par_map`.
 namespace navaja
 
 /// Carpetas omitidas por defecto en la busqueda recursiva de subcarpetas.
@@ -11,11 +11,32 @@ pub const SKIP_DIRS: [str; 5] = [
     "system volume information",
 ]
 
-/// Indica si una carpeta debe omitirse al descender en subcarpetas.
+@inline
+priv fn ascii_low_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@inline
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+priv fn eq_ascii_ci(a: str, lower_b: str) -> bool {
+    let n = a.len()
+    if n != lower_b.len() { return false }
+    for i in 0..n {
+        if ascii_low_byte(a.byte(i)) != lower_b.byte(i) { return false }
+    }
+    true
+}
+
+/// Indica si una carpeta debe omitirse al descender en subcarpetas (sin asignar en heap).
 pub fn is_skipped_dir(name: str) -> bool {
-    let low = ascii_lower(name)
     for skip in SKIP_DIRS {
-        if low == skip { return true }
+        if eq_ascii_ci(name, skip) { return true }
     }
     false
 }
@@ -29,9 +50,73 @@ priv fn to_lower_scalars(s: str) -> Vec<u32> {
     out
 }
 
+/// Coincidencia glob sobre bytes ASCII en minuscula (cero asignaciones en heap).
+priv fn glob_match_ascii_low(pat_low: str, text: str) -> bool {
+    let plen = pat_low.len()
+    let tlen = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+
+    while ti < tlen {
+        let tb = ascii_low_byte(text.byte(ti))
+        if pi < plen {
+            let pb = pat_low.byte(pi)
+            if pb == '?' || pb == tb {
+                pi += 1
+                ti += 1
+                continue
+            }
+            if pb == '*' {
+                star_pi = pi
+                pi += 1
+                star_ti = ti
+                continue
+            }
+        }
+        if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pat_low.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == plen
+}
+
+priv fn contains_ascii_ci(hay: str, needle_low: str) -> bool {
+    let nlen = needle_low.len()
+    if nlen == 0 { return true }
+    let hlen = hay.len()
+    if nlen > hlen { return false }
+    let first = needle_low.byte(0)
+    let limit = hlen - nlen
+    for i in 0..=limit {
+        if ascii_low_byte(hay.byte(i)) == first {
+            let ok = for j in 1..nlen {
+                if ascii_low_byte(hay.byte(i + j)) != needle_low.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
 /// Coincidencia glob iterativa (`*` cero o mas caracteres, `?` un caracter Unicode),
 /// insensible a mayusculas ASCII y sin backtracking exponencial.
 pub fn glob_match(pattern: str, text: str) -> bool {
+    if is_ascii_str(pattern) && is_ascii_str(text) {
+        return glob_match_ascii_low(ascii_lower(pattern), text)
+    }
     let pat = to_lower_scalars(pattern)
     let txt = to_lower_scalars(text)
     let star: u32 = '*'
@@ -63,14 +148,27 @@ pub fn glob_match(pattern: str, text: str) -> bool {
     pi == pat.len()
 }
 
-priv fn split_query_terms(query: str) -> Vec<str> {
-    let terms: Vec<str> = []
+priv struct CompiledTerm {
+    low: str
+    is_glob: bool
+    is_ascii: bool
+}
+
+priv struct CompiledQuery {
+    terms: Vec<CompiledTerm>
+}
+
+priv fn compile_query(query: str) -> CompiledQuery {
+    let terms: Vec<CompiledTerm> = []
     let cur = std.bytes.Bytes.new()
     for i in 0..query.len() {
         let b: u8 = query.byte(i)
         if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
             if !cur.is_empty() {
-                terms.push(std.text.from_utf8_lossy(cur.view_of()))
+                let raw = std.text.from_utf8_lossy(cur.view_of())
+                let is_glob = raw.contains("*") || raw.contains("?")
+                let ascii = is_ascii_str(raw)
+                terms.push(CompiledTerm { low: ascii_lower(raw), is_glob, is_ascii: ascii })
                 cur.clear()
             }
         } else {
@@ -78,25 +176,40 @@ priv fn split_query_terms(query: str) -> Vec<str> {
         }
     }
     if !cur.is_empty() {
-        terms.push(std.text.from_utf8_lossy(cur.view_of()))
+        let raw = std.text.from_utf8_lossy(cur.view_of())
+        let is_glob = raw.contains("*") || raw.contains("?")
+        let ascii = is_ascii_str(raw)
+        terms.push(CompiledTerm { low: ascii_lower(raw), is_glob, is_ascii: ascii })
     }
-    terms
+    CompiledQuery { terms }
+}
+
+priv fn matches_compiled(q: CompiledQuery, name: str) -> bool {
+    if q.terms.is_empty() { return true }
+    let name_ascii = is_ascii_str(name)
+    for t in q.terms {
+        if t.is_glob {
+            if t.is_ascii && name_ascii {
+                if !glob_match_ascii_low(t.low, name) { return false }
+            } else {
+                if !glob_match(t.low, name) { return false }
+            }
+        } else {
+            if t.is_ascii && name_ascii {
+                if !contains_ascii_ci(name, t.low) { return false }
+            } else {
+                if !ascii_lower(name).contains(t.low) { return false }
+            }
+        }
+    }
+    true
 }
 
 /// Evalua una consulta de Navaja: varios terminos separados por espacios deben coincidir todos;
 /// los terminos con `*` o `?` usan `glob_match` y el resto buscan subcadena.
-pub fn matches_query(query: str, name: str) -> bool {
-    let terms = split_query_terms(query)
-    if terms.is_empty() { return true }
-    let low_name = ascii_lower(name)
-    for term in terms {
-        if term.contains("*") || term.contains("?") {
-            if !glob_match(term, name) { return false }
-        } else {
-            if !low_name.contains(ascii_lower(term)) { return false }
-        }
-    }
-    true
+priv fn matches_query(query: str, name: str) -> bool {
+    let q = compile_query(query)
+    matches_compiled(q, name)
 }
 
 /// Entrada devuelta por el listado o la busqueda del explorador.
@@ -109,12 +222,38 @@ pub struct ListedEntry {
     pub hidden: bool
 }
 
+@inline
 priv fn entry_is_hidden(e: std.sys.DirEntry) -> bool {
     e.hidden || e.name.starts_with(".")
 }
 
+priv fn tag_for_kind(kind: std.sys.FileKind, name: str) -> str {
+    match kind {
+        .Dir => "DIR"
+        .Symlink => "LINK"
+        .Other => "OTRO"
+        .File => match kind_of(name) {
+            .Some(k) => k.label()
+            .None => "Archivo"
+        }
+    }
+}
+
+/// Formatea una carpeta directamente en un buffer de bytes para salida CLI en una sola escritura.
+pub fn format_list_dir_into(dir: str, include_hidden: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.list(dir)?
+    for e in raw {
+        if !include_hidden && entry_is_hidden(e) { continue }
+        out.push_byte('[')
+        out.push_str(tag_for_kind(e.kind, e.name))
+        out.push_str("] ")
+        out.push_str(e.name)
+        out.push_byte('\n')
+    }
+}
+
 /// Lista una carpeta sobre `std.sys.Fs` clasificando cada archivo por familia.
-pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = std.sys.Fs.list(dir)?
     let out = Vec.with_capacity<ListedEntry>(raw.len())
     for e in raw {
@@ -133,50 +272,33 @@ pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.
     out
 }
 
-/// Busca entradas en `root` y sus subcarpetas sin recursion, omitiendo `SKIP_DIRS`
-/// y deteniendose al alcanzar `limit` coincidencias.
-pub fn search_dir(root: str, query: str, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn search_subtree_leaf(start: str, q: CompiledQuery, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs } {
     let results: Vec<ListedEntry> = []
-    if limit == 0 { return results }
-
-    // Comprobar la raiz directamente para propagar errores de ruta inexistente.
-    let first = std.sys.Fs.list(root)?
-    let stack: Vec<str> = []
-    for e in first {
-        let hidden = entry_is_hidden(e)
-        if !include_hidden && hidden { continue }
-        let full = std.path.join(root, e.name)
-        if e.kind is .Dir && !is_skipped_dir(e.name) {
-            stack.push(full.clone())
-        }
-        if matches_query(query, e.name) && results.len() < limit {
-            let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
-            results.push(ListedEntry {
-                name: e.name.clone(),
-                path: move full,
-                kind: e.kind,
-                family,
-                hidden,
-            })
-        }
-    }
-
+    let stack: Vec<str> = [start.clone()]
     while stack.len() > 0 && results.len() < limit {
         let cur = stack.pop() catch { NotFound {} => break }
         let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
-            std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => continue
-            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue
-            std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => continue
-            _ => ?
+            std.sys.IoError { .. } => continue
         }
         for e in entries {
             let hidden = entry_is_hidden(e)
             if !include_hidden && hidden { continue }
-            let full = std.path.join(cur, e.name)
-            if e.kind == .Dir && !is_skipped_dir(e.name) {
-                stack.push(full.clone())
-            }
-            if matches_query(query, e.name) && results.len() < limit {
+            let is_dir = e.kind is .Dir
+            let matched = results.len() < limit && matches_compiled(q, e.name)
+            if is_dir && !is_skipped_dir(e.name) {
+                let full = std.path.join(cur, e.name)
+                if matched {
+                    results.push(ListedEntry {
+                        name: e.name.clone(),
+                        path: full.clone(),
+                        kind: e.kind,
+                        family: .None,
+                        hidden,
+                    })
+                }
+                stack.push(move full)
+            } else if matched {
+                let full = std.path.join(cur, e.name)
                 let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
                 results.push(ListedEntry {
                     name: e.name.clone(),
@@ -191,8 +313,143 @@ pub fn search_dir(root: str, query: str, include_hidden: bool, limit: u64) -> Ve
     results
 }
 
+priv struct LevelChunk {
+    hits: Vec<ListedEntry>
+    subdirs: Vec<str>
+}
+
+priv fn expand_one_level(dir: str, q: CompiledQuery, include_hidden: bool, limit: u64) -> LevelChunk needs { std.sys.Fs } {
+    let hits: Vec<ListedEntry> = []
+    let subdirs: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return LevelChunk { hits, subdirs }
+    }
+    for e in entries {
+        let hidden = entry_is_hidden(e)
+        if !include_hidden && hidden { continue }
+        let is_dir = e.kind is .Dir
+        let matched = hits.len() < limit && matches_compiled(q, e.name)
+        if is_dir && !is_skipped_dir(e.name) {
+            let full = std.path.join(dir, e.name)
+            if matched {
+                hits.push(ListedEntry {
+                    name: e.name.clone(),
+                    path: full.clone(),
+                    kind: e.kind,
+                    family: .None,
+                    hidden,
+                })
+            }
+            subdirs.push(move full)
+        } else if matched {
+            let full = std.path.join(dir, e.name)
+            let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
+            hits.push(ListedEntry {
+                name: e.name.clone(),
+                path: move full,
+                kind: e.kind,
+                family,
+                hidden,
+            })
+        }
+    }
+    LevelChunk { hits, subdirs }
+}
+
+/// Busca entradas en `root` y sus subcarpetas en paralelo (expansion en 2 oleadas con `std.tasks.par_map`),
+/// omitiendo `SKIP_DIRS` y deteniendose al alcanzar `limit` coincidencias.
+pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let results: Vec<ListedEntry> = []
+    if limit == 0 { return results }
+
+    let q = compile_query(query)
+    let first = std.sys.Fs.list(root)?
+    let frontier: Vec<str> = []
+    for e in first {
+        let hidden = entry_is_hidden(e)
+        if !include_hidden && hidden { continue }
+        let is_dir = e.kind is .Dir
+        let matched = results.len() < limit && matches_compiled(q, e.name)
+        if is_dir && !is_skipped_dir(e.name) {
+            let full = std.path.join(root, e.name)
+            if matched {
+                results.push(ListedEntry {
+                    name: e.name.clone(),
+                    path: full.clone(),
+                    kind: e.kind,
+                    family: .None,
+                    hidden,
+                })
+            }
+            frontier.push(move full)
+        } else if matched {
+            let full = std.path.join(root, e.name)
+            let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
+            results.push(ListedEntry {
+                name: e.name.clone(),
+                path: move full,
+                kind: e.kind,
+                family,
+                hidden,
+            })
+        }
+    }
+
+    if frontier.is_empty() || results.len() >= limit {
+        return results
+    }
+
+    let work_dirs: Vec<str> = []
+    if frontier.len() < 16 {
+        let rem1 = limit - results.len()
+        let wave1: Vec<LevelChunk> = std.tasks.par_map(frontier, { sub: str =>
+            expand_one_level(sub, q, include_hidden, rem1)
+        })
+        for chunk in wave1 {
+            for item in chunk.hits {
+                if results.len() >= limit { break }
+                results.push(ListedEntry {
+                    name: item.name.clone(),
+                    path: item.path.clone(),
+                    kind: item.kind,
+                    family: item.family,
+                    hidden: item.hidden,
+                })
+            }
+            for d in chunk.subdirs {
+                work_dirs.push(d.clone())
+            }
+        }
+    } else {
+        work_dirs = move frontier
+    }
+
+    if work_dirs.is_empty() || results.len() >= limit {
+        return results
+    }
+
+    let rem = limit - results.len()
+    let chunks: Vec<Vec<ListedEntry>> = std.tasks.par_map(work_dirs, { sub: str =>
+        search_subtree_leaf(sub, q, include_hidden, rem)
+    })
+    for chunk in chunks {
+        for item in chunk {
+            if results.len() >= limit { break }
+            results.push(ListedEntry {
+                name: item.name.clone(),
+                path: item.path.clone(),
+                kind: item.kind,
+                family: item.family,
+                hidden: item.hidden,
+            })
+        }
+        if results.len() >= limit { break }
+    }
+    results
+}
+
 // ---------------------------------------------------------------------------
-// Pruebas unitarias y deterministicas con MemFs
+// Pruebas unitarias y deterministicas con MemFs + Tasks.Deterministic
 // ---------------------------------------------------------------------------
 
 test "glob_match admite *, ? y evita backtracking exponencial" {
@@ -219,8 +476,8 @@ test "is_skipped_dir detecta carpetas excluidas sin distinguir mayusculas" {
     assert !is_skipped_dir("Documentos")
 }
 
-test "list_dir y search_dir funcionan sobre MemFs omitiendo SKIP_DIRS y ocultos" {
-    provide { std.sys.MemFs } {
+test "list_dir y search_dir_par funcionan sobre MemFs omitiendo SKIP_DIRS y ocultos" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/proyecto/fotos")?
         std.sys.Fs.make_dir_all("/proyecto/docs")?
         std.sys.Fs.make_dir_all("/proyecto/node_modules/paquete")?
@@ -237,12 +494,12 @@ test "list_dir y search_dir funcionan sobre MemFs omitiendo SKIP_DIRS y ocultos"
         let all = list_dir("/proyecto", true)?
         assert all.len() == 5
 
-        let pdfs = search_dir("/proyecto", "*.pdf", false, 100)?
+        let pdfs = search_dir_par("/proyecto", "*.pdf", false, 100)?
         assert pdfs.len() == 1
         assert pdfs[0].name == "informe.pdf"
         assert pdfs[0].family == .Some(.Pdf)
 
-        let with_hidden = search_dir("/proyecto", "*.pdf", true, 100)?
+        let with_hidden = search_dir_par("/proyecto", "*.pdf", true, 100)?
         assert with_hidden.len() == 2
     }
 }
