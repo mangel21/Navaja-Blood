@@ -7,6 +7,8 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -26,6 +28,7 @@ static int g_tray_added = 0;
 static int g_hidden_in_tray = 0;
 static int g_close_requested = 0;
 static int g_fullscreen = 0;
+static int g_key_repeat = 0;
 static LONG_PTR g_saved_style = 0;
 static LONG_PTR g_saved_exstyle = 0;
 static WINDOWPLACEMENT g_saved_placement;
@@ -56,7 +59,7 @@ static void ensure_lock(void) {
     InitOnceExecuteOnce(&g_lock_once, init_lock_cb, NULL, NULL);
 }
 
-static void video_stop_audio_active(void);
+static void media_pause_active(void);
 
 static void push_drop_utf8(const char *s, size_t len) {
     if (!s || len == 0 || len >= MAX_PATH_UTF8) return;
@@ -153,10 +156,15 @@ static LRESULT CALLBACK navaja_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
         DragFinish(hdrop);
         return 0;
     }
+    if (msg == WM_KEYDOWN) {
+        g_key_repeat = (lp & 0x40000000) ? 1 : 0;
+    } else if (msg == WM_KEYUP) {
+        g_key_repeat = 0;
+    }
     if (msg == WM_CLOSE) {
         if (g_tray_mode) {
             g_hidden_in_tray = 1;
-            video_stop_audio_active();
+            media_pause_active();
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
@@ -312,7 +320,7 @@ int32_t navaja_win32_hide_to_tray(void) {
     if (!g_hwnd) return 0;
     tray_install(g_hwnd);
     g_hidden_in_tray = 1;
-    video_stop_audio_active();
+    media_pause_active();
     ShowWindow(g_hwnd, SW_HIDE);
     return 1;
 }
@@ -329,6 +337,11 @@ int32_t navaja_win32_is_hidden_in_tray(void) {
 
 int32_t navaja_win32_close_requested(void) {
     return g_close_requested;
+}
+
+/* 1 mientras se mantiene pulsada una tecla (autorrepeticion): evita borrar fotos en cadena. */
+int32_t navaja_win32_key_repeat(void) {
+    return g_key_repeat;
 }
 
 int32_t navaja_win32_toggle_fullscreen(void) {
@@ -448,15 +461,6 @@ static const wchar_t *get_ffprobe_exe(void) {
     static LONG state = 0;
     if (state == 0) {
         state = resolve_tool_from_path(L"ffprobe.exe", cached, 2048) ? 1 : -1;
-    }
-    return state == 1 ? cached : NULL;
-}
-
-static const wchar_t *get_ffplay_exe(void) {
-    static wchar_t cached[2048];
-    static LONG state = 0;
-    if (state == 0) {
-        state = resolve_tool_from_path(L"ffplay.exe", cached, 2048) ? 1 : -1;
     }
     return state == 1 ? cached : NULL;
 }
@@ -735,27 +739,70 @@ void navaja_win32_stop_ipc_server(void) {
 }
 
 /* =========================================================================
- * Decodificador de video GPU nativo con VideoSession con contador de referencias
- * y Job Object (KILL_ON_JOB_CLOSE):
- *   1) Via rapida sin procesos externos: Windows Media Foundation (IMFSourceReader)
- *   2) Fallback automatico solapado: ffmpeg RGBA pipe (HEVC sin extension MS, MKV, WebM)
+ * Motor multimedia nativo (cero reproductores externos):
+ *   - Audio: IMFSourceReader (PCM) + WASAPI compartido. Su IAudioClock es el reloj maestro.
+ *   - Video: IMFSourceReader (RGB32) sincronizado con ese reloj, o con QPC si no hay audio.
+ *   - Fallback solo de imagen: ffmpeg RGBA por tuberia (HEVC sin extension MS, MKV, WebM).
+ * Cada sesion lleva contador de referencias: cerrar nunca espera en el hilo de interfaz.
  * ========================================================================= */
+
+#define AUDIO_PEAKS 240
+#define AUDIO_BUFFER_100NS 1200000LL
+#define AUDIO_SPARSE_PEAKS_100NS (15LL * 60LL * 10000000LL)
+#define AUDIO_OPENING 0
+#define AUDIO_READY 1
+#define AUDIO_FAILED 2
+
+static const GUID kClsidMMDeviceEnumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
+static const GUID kIidIMMDeviceEnumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
+static const GUID kIidIAudioClient = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
+static const GUID kIidIAudioRenderClient = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
+static const GUID kIidIAudioClock = {0xCD63314F, 0x3FBA, 0x4A1B, {0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7}};
+
+typedef struct AudioSession {
+    volatile LONG refs;
+    volatile LONG stop;
+    volatile LONG paused;
+    volatile LONG state;
+    volatile LONG eof;
+    volatile LONG gain_pct;
+    volatile LONG seek_gen;
+    volatile LONG done_gen;
+    volatile LONG64 seek_ms;
+    volatile LONG64 duration_ms;
+    volatile LONG rate;
+    volatile LONG channels;
+    volatile LONG peaks_ready;
+    CRITICAL_SECTION clk_lock;
+    LONGLONG clk_pos;
+    LONGLONG clk_qpc;
+    int clk_running;
+    HANDLE wake_ev;
+    uint16_t peaks[AUDIO_PEAKS];
+    wchar_t path[2048];
+} AudioSession;
 
 typedef struct VideoSession {
     volatile LONG refs;
     volatile LONG stop;
     volatile LONG paused;
-    HANDLE resume_ev;
+    volatile LONG seek_gen;
+    volatile LONG done_gen;
+    volatile LONG64 seek_ms;
+    HANDLE wake_ev;
     HANDLE job;
-    HANDLE aud_proc;
+    AudioSession *aud; /* protegido por g_media_lock */
     wchar_t path[2048];
     uint32_t max_w;
     uint32_t max_h;
-    int muted;
+    uint32_t fps_num;
+    uint32_t fps_den;
 } VideoSession;
 
-static CRITICAL_SECTION g_vid_lock;
-static INIT_ONCE g_vid_lock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_media_lock;
+static INIT_ONCE g_media_lock_once = INIT_ONCE_STATIC_INIT;
+static volatile LONG g_media_threads = 0;
+static AudioSession *g_active_audio = NULL;
 static VideoSession *g_active_session = NULL;
 static uint8_t *g_vid_front = NULL;
 static size_t g_vid_frame_bytes = 0;
@@ -767,17 +814,707 @@ static int g_vid_is_hevc = 0;
 static int g_vid_non_blank = 0;
 static int g_vid_eof = 0;
 static uint64_t g_vid_duration_ms = 0;
+static uint64_t g_vid_pos_ms = 0;
 static char g_vid_codec[32] = {0};
 
-static BOOL CALLBACK init_vid_lock_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+static BOOL CALLBACK init_media_lock_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
-    InitializeCriticalSection(&g_vid_lock);
+    InitializeCriticalSection(&g_media_lock);
     return TRUE;
 }
 
-static void ensure_vid_lock(void) {
-    InitOnceExecuteOnce(&g_vid_lock_once, init_vid_lock_cb, NULL, NULL);
+static void ensure_media_lock(void) {
+    InitOnceExecuteOnce(&g_media_lock_once, init_media_lock_cb, NULL, NULL);
 }
+
+static LONGLONG now_100ns(void) {
+    static LONGLONG freq = 0;
+    LARGE_INTEGER q;
+    if (freq == 0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart;
+    }
+    QueryPerformanceCounter(&q);
+    return (q.QuadPart / freq) * 10000000LL + (q.QuadPart % freq) * 10000000LL / freq;
+}
+
+/* Media Foundation pierde handles si se reinicia tras abrir un formato sin codec: el primer hilo
+ * toma una referencia extra que solo se suelta al salir. */
+static volatile LONG g_mf_kept = 0;
+
+static int media_mf_startup(void) {
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) return 0;
+    if (InterlockedExchange(&g_mf_kept, 1) == 0) MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    return 1;
+}
+
+static int start_media_thread(LPTHREAD_START_ROUTINE fn, void *param, int priority) {
+    InterlockedIncrement(&g_media_threads);
+    HANDLE th = CreateThread(NULL, 0, fn, param, 0, NULL);
+    if (!th) {
+        InterlockedDecrement(&g_media_threads);
+        return 0;
+    }
+    if (priority != THREAD_PRIORITY_NORMAL) SetThreadPriority(th, priority);
+    CloseHandle(th);
+    return 1;
+}
+
+static int copy_utf8_path(const uint8_t *path_utf8, size_t len, wchar_t *out, int cap) {
+    if (!path_utf8 || len == 0 || len > 0x7FFF) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, NULL, 0);
+    if (wlen <= 0 || wlen >= cap) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, out, wlen);
+    out[wlen] = L'\0';
+    return 1;
+}
+
+static LONGLONG reader_duration_100ns(IMFSourceReader *reader) {
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    LONGLONG dur = 0;
+    if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute(reader, (DWORD)MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &pv))) {
+        if (pv.vt == VT_UI8) dur = (LONGLONG)pv.uhVal.QuadPart;
+    }
+    PropVariantClear(&pv);
+    return dur;
+}
+
+static HRESULT reader_seek_100ns(IMFSourceReader *reader, LONGLONG pos) {
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    pv.vt = VT_I8;
+    pv.hVal.QuadPart = pos < 0 ? 0 : pos;
+    return IMFSourceReader_SetCurrentPosition(reader, &GUID_NULL, &pv);
+}
+
+/* ---------------------------------------------------------------- Audio */
+
+static AudioSession *audio_addref(AudioSession *a) {
+    if (a) InterlockedIncrement(&a->refs);
+    return a;
+}
+
+static void audio_release(AudioSession *a) {
+    if (a && InterlockedDecrement(&a->refs) == 0) {
+        if (a->wake_ev) CloseHandle(a->wake_ev);
+        DeleteCriticalSection(&a->clk_lock);
+        free(a);
+    }
+}
+
+static void audio_clock_set(AudioSession *a, LONGLONG pos, int running) {
+    EnterCriticalSection(&a->clk_lock);
+    a->clk_pos = pos;
+    a->clk_qpc = now_100ns();
+    a->clk_running = running;
+    LeaveCriticalSection(&a->clk_lock);
+}
+
+static LONGLONG audio_position(AudioSession *a) {
+    EnterCriticalSection(&a->clk_lock);
+    LONGLONG pos = a->clk_pos;
+    if (a->clk_running) {
+        LONGLONG extra = now_100ns() - a->clk_qpc;
+        if (extra > 500000LL) extra = 500000LL;
+        if (extra > 0) pos += extra;
+    }
+    LeaveCriticalSection(&a->clk_lock);
+    return pos;
+}
+
+static int audio_is_pending(AudioSession *a) {
+    return a->state == AUDIO_OPENING || (a->state == AUDIO_READY && a->seek_gen != a->done_gen);
+}
+
+static int audio_drives_clock(AudioSession *a) {
+    return a->state == AUDIO_READY && a->seek_gen == a->done_gen && !a->eof;
+}
+
+static void audio_request_seek(AudioSession *a, uint64_t ms) {
+    InterlockedExchange64(&a->seek_ms, (LONG64)ms);
+    InterlockedExchange(&a->eof, 0);
+    InterlockedIncrement(&a->seek_gen);
+    SetEvent(a->wake_ev);
+}
+
+static void audio_request_pause(AudioSession *a, int paused) {
+    InterlockedExchange(&a->paused, paused ? 1 : 0);
+    SetEvent(a->wake_ev);
+}
+
+static void audio_request_stop(AudioSession *a) {
+    InterlockedExchange(&a->stop, 1);
+    SetEvent(a->wake_ev);
+}
+
+typedef struct PcmReader {
+    IMFSourceReader *reader;
+    DWORD rate;
+    WORD channels;
+    WORD bits;
+    int is_float;
+    DWORD mask;
+    LONGLONG duration;
+    float *buf;
+    size_t cap;
+} PcmReader;
+
+static int pcm_read_format(PcmReader *p) {
+    IMFMediaType *mt = NULL;
+    if (FAILED(IMFSourceReader_GetCurrentMediaType(p->reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &mt)) || !mt) return 0;
+    GUID sub = {0};
+    UINT32 rate = 0, ch = 0, bits = 0, mask = 0;
+    IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &sub);
+    IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+    IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &ch);
+    IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+    IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_CHANNEL_MASK, &mask);
+    IMFMediaType_Release(mt);
+    p->is_float = IsEqualGUID(&sub, &MFAudioFormat_Float);
+    if (!p->is_float && !IsEqualGUID(&sub, &MFAudioFormat_PCM)) return 0;
+    if (p->is_float && bits != 32) return 0;
+    if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return 0;
+    if (rate < 1000 || rate > 768000 || ch == 0 || ch > 8) return 0;
+    p->rate = rate;
+    p->channels = (WORD)ch;
+    p->bits = (WORD)bits;
+    p->mask = mask;
+    return 1;
+}
+
+static int pcm_open(PcmReader *p, const wchar_t *path) {
+    ZeroMemory(p, sizeof(*p));
+    if (FAILED(MFCreateSourceReaderFromURL(path, NULL, &p->reader)) || !p->reader) return 0;
+    IMFSourceReader_SetStreamSelection(p->reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(IMFSourceReader_SetStreamSelection(p->reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE))) return 0;
+    const GUID *subtypes[2] = {&MFAudioFormat_Float, &MFAudioFormat_PCM};
+    for (int i = 0; i < 2; i++) {
+        IMFMediaType *mt = NULL;
+        if (FAILED(MFCreateMediaType(&mt))) return 0;
+        IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, subtypes[i]);
+        HRESULT hr = IMFSourceReader_SetCurrentMediaType(p->reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, mt);
+        IMFMediaType_Release(mt);
+        if (SUCCEEDED(hr) && pcm_read_format(p)) {
+            p->duration = reader_duration_100ns(p->reader);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void pcm_close(PcmReader *p) {
+    if (p->reader) IMFSourceReader_Release(p->reader);
+    free(p->buf);
+    ZeroMemory(p, sizeof(*p));
+}
+
+/* Devuelve fotogramas PCM en p->buf (0 si aun no hay), -1 al acabar y -2 si cambio el formato. */
+static int pcm_read(PcmReader *p, LONGLONG *ts) {
+    DWORD flags = 0;
+    IMFSample *sample = NULL;
+    HRESULT hr = IMFSourceReader_ReadSample(p->reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, &flags, ts, &sample);
+    if (FAILED(hr) || (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR))) {
+        if (sample) IMFSample_Release(sample);
+        return -1;
+    }
+    int result = 0;
+    if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+        DWORD old_rate = p->rate;
+        WORD old_ch = p->channels;
+        if (!pcm_read_format(p)) {
+            if (sample) IMFSample_Release(sample);
+            return -1;
+        }
+        if (p->rate != old_rate || p->channels != old_ch) result = -2;
+    }
+    if (!sample) return result;
+    IMFMediaBuffer *mb = NULL;
+    if (result == 0 && SUCCEEDED(IMFSample_ConvertToContiguousBuffer(sample, &mb)) && mb) {
+        BYTE *src = NULL;
+        DWORD len = 0;
+        if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &src, NULL, &len))) {
+            size_t bytes = p->bits / 8u;
+            size_t frames = len / (bytes * p->channels);
+            size_t n = frames * p->channels;
+            if (n > p->cap) {
+                float *next = (float *)realloc(p->buf, n * sizeof(float));
+                if (next) {
+                    p->buf = next;
+                    p->cap = n;
+                } else {
+                    n = 0;
+                    frames = 0;
+                }
+            }
+            if (p->is_float) {
+                if (n) memcpy(p->buf, src, n * sizeof(float));
+            } else if (bytes == 2) {
+                for (size_t i = 0; i < n; i++) p->buf[i] = (float)((const int16_t *)src)[i] / 32768.0f;
+            } else if (bytes == 4) {
+                for (size_t i = 0; i < n; i++) p->buf[i] = (float)((double)((const int32_t *)src)[i] / 2147483648.0);
+            } else if (bytes == 3) {
+                for (size_t i = 0; i < n; i++) {
+                    const uint8_t *b = src + i * 3;
+                    int32_t v = (int32_t)(((uint32_t)b[0] << 8) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 24));
+                    p->buf[i] = (float)((double)v / 2147483648.0);
+                }
+            } else {
+                for (size_t i = 0; i < n; i++) p->buf[i] = ((float)src[i] - 128.0f) / 128.0f;
+            }
+            IMFMediaBuffer_Unlock(mb);
+            result = (int)frames;
+        }
+    }
+    if (mb) IMFMediaBuffer_Release(mb);
+    IMFSample_Release(sample);
+    return result;
+}
+
+typedef struct WasapiOut {
+    IAudioClient *client;
+    IAudioRenderClient *render;
+    IAudioClock *clock;
+    UINT32 frames;
+    UINT64 freq;
+    int started;
+} WasapiOut;
+
+static void wasapi_close(WasapiOut *o) {
+    if (o->client && o->started) IAudioClient_Stop(o->client);
+    if (o->clock) IAudioClock_Release(o->clock);
+    if (o->render) IAudioRenderClient_Release(o->render);
+    if (o->client) IAudioClient_Release(o->client);
+    ZeroMemory(o, sizeof(*o));
+}
+
+static int wasapi_open(WasapiOut *o, const PcmReader *p) {
+    ZeroMemory(o, sizeof(*o));
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    HRESULT hr = CoCreateInstance(&kClsidMMDeviceEnumerator, NULL, CLSCTX_ALL, &kIidIMMDeviceEnumerator, (void **)&en);
+    if (SUCCEEDED(hr)) hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eMultimedia, &dev);
+    if (SUCCEEDED(hr)) hr = IMMDevice_Activate(dev, &kIidIAudioClient, CLSCTX_ALL, NULL, (void **)&o->client);
+    if (SUCCEEDED(hr)) {
+        static const DWORD masks[9] = {0, 0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x13F, 0x63F};
+        WAVEFORMATEXTENSIBLE wf;
+        ZeroMemory(&wf, sizeof(wf));
+        wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        wf.Format.nChannels = p->channels;
+        wf.Format.nSamplesPerSec = p->rate;
+        wf.Format.wBitsPerSample = 32;
+        wf.Format.nBlockAlign = (WORD)(p->channels * 4);
+        wf.Format.nAvgBytesPerSec = p->rate * wf.Format.nBlockAlign;
+        wf.Format.cbSize = sizeof(wf) - sizeof(WAVEFORMATEX);
+        wf.Samples.wValidBitsPerSample = 32;
+        wf.dwChannelMask = p->mask ? p->mask : masks[p->channels];
+        wf.SubFormat = MFAudioFormat_Float;
+        hr = IAudioClient_Initialize(
+            o->client, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            AUDIO_BUFFER_100NS, 0, &wf.Format, NULL
+        );
+    }
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(o->client, &o->frames);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetService(o->client, &kIidIAudioRenderClient, (void **)&o->render);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetService(o->client, &kIidIAudioClock, (void **)&o->clock);
+    if (SUCCEEDED(hr)) hr = IAudioClock_GetFrequency(o->clock, &o->freq);
+    if (dev) IMMDevice_Release(dev);
+    if (en) IMMDeviceEnumerator_Release(en);
+    if (FAILED(hr) || o->freq == 0 || o->frames == 0) {
+        wasapi_close(o);
+        return 0;
+    }
+    return 1;
+}
+
+static void wasapi_pause(WasapiOut *o) {
+    if (o->started) {
+        IAudioClient_Stop(o->client);
+        o->started = 0;
+    }
+}
+
+static LONGLONG wasapi_played_100ns(WasapiOut *o) {
+    UINT64 pos = 0;
+    if (!o->clock || FAILED(IAudioClock_GetPosition(o->clock, &pos, NULL))) return 0;
+    return (LONGLONG)((double)pos * 10000000.0 / (double)o->freq);
+}
+
+/* Reintenta el dispositivo por defecto (auriculares desenchufados, cambio de salida...). */
+static int wasapi_reopen(AudioSession *a, WasapiOut *o, const PcmReader *p) {
+    wasapi_close(o);
+    for (int i = 0; i < 8 && !a->stop; i++) {
+        if (wasapi_open(o, p)) return 1;
+        WaitForSingleObject(a->wake_ev, 200);
+    }
+    return 0;
+}
+
+static void audio_play_loop(AudioSession *a, PcmReader *p, WasapiOut *o) {
+    LONG gen_done = 0;
+    LONGLONG base = 0;      /* instante del primer fotograma escrito desde el ultimo Reset */
+    LONGLONG skip_to = 0;   /* se descarta todo lo anterior a este instante */
+    int have_base = 0;
+    int src_eof = 0;
+    int format_changes = 0;
+    size_t pend_at = 0, pend_n = 0;
+    float gain = (float)a->gain_pct / 100.0f;
+
+    while (!a->stop) {
+        LONG gen = a->seek_gen;
+        int reposition = gen != gen_done;
+        LONGLONG target = reposition ? a->seek_ms * 10000LL : 0;
+        int lost = 0;
+
+        if (!reposition && a->paused) {
+            if (o->started) {
+                wasapi_pause(o);
+                audio_clock_set(a, base + wasapi_played_100ns(o), 0);
+            }
+            WaitForSingleObject(a->wake_ev, 200);
+            continue;
+        }
+        if (!reposition && a->eof) {
+            WaitForSingleObject(a->wake_ev, 200);
+            continue;
+        }
+
+        if (!reposition && pend_n == 0 && !src_eof) {
+            LONGLONG ts = 0;
+            int n = pcm_read(p, &ts);
+            if (n == -1) {
+                src_eof = 1;
+            } else if (n == -2) {
+                if (++format_changes > 8) src_eof = 1;
+                else lost = 1;
+            } else if (n > 0) {
+                pend_at = 0;
+                pend_n = (size_t)n;
+                if (ts < skip_to) {
+                    size_t drop = (size_t)(((skip_to - ts) * (LONGLONG)p->rate) / 10000000LL);
+                    if (drop > pend_n) drop = pend_n;
+                    pend_at = drop;
+                    pend_n -= drop;
+                    ts = skip_to;
+                }
+                if (pend_n == 0) continue;
+                if (!have_base) {
+                    base = ts;
+                    have_base = 1;
+                    audio_clock_set(a, base, 0);
+                }
+            } else {
+                continue;
+            }
+        }
+
+        UINT32 pad = 0;
+        if (!reposition && !lost) {
+            if (FAILED(IAudioClient_GetCurrentPadding(o->client, &pad))) {
+                lost = 1;
+            } else {
+                UINT32 room = o->frames > pad ? o->frames - pad : 0;
+                UINT32 n = pend_n < room ? (UINT32)pend_n : room;
+                if (n > 0) {
+                    BYTE *dst = NULL;
+                    if (FAILED(IAudioRenderClient_GetBuffer(o->render, n, &dst))) {
+                        lost = 1;
+                    } else {
+                        const float *src = p->buf + pend_at * p->channels;
+                        float *out = (float *)dst;
+                        float want = (float)a->gain_pct / 100.0f;
+                        want *= want;
+                        for (UINT32 i = 0; i < n; i++) {
+                            gain += (want - gain) * 0.004f;
+                            for (WORD c = 0; c < p->channels; c++) *out++ = *src++ * gain;
+                        }
+                        IAudioRenderClient_ReleaseBuffer(o->render, n, 0);
+                        pend_at += n;
+                        pend_n -= n;
+                        pad += n;
+                    }
+                }
+            }
+        }
+
+        if (lost) {
+            target = audio_position(a);
+            InterlockedExchange(&a->state, AUDIO_OPENING);
+            if (!wasapi_reopen(a, o, p)) return;
+            InterlockedExchange(&a->rate, (LONG)p->rate);
+            InterlockedExchange(&a->channels, (LONG)p->channels);
+            if (gen == a->seek_gen) reposition = 1;
+        }
+
+        if (reposition) {
+            wasapi_pause(o);
+            IAudioClient_Reset(o->client);
+            if (p->duration > 0 && target > p->duration) target = p->duration;
+            reader_seek_100ns(p->reader, target);
+            pend_n = 0;
+            src_eof = 0;
+            have_base = 0;
+            base = target;
+            skip_to = target;
+            audio_clock_set(a, target, 0);
+            gen_done = gen;
+            InterlockedExchange(&a->eof, 0);
+            InterlockedExchange(&a->done_gen, gen);
+            InterlockedExchange(&a->state, AUDIO_READY);
+            continue;
+        }
+
+        if (!o->started && pad > 0 && (pad >= o->frames / 2 || src_eof)) {
+            if (FAILED(IAudioClient_Start(o->client))) {
+                WaitForSingleObject(a->wake_ev, 50);
+                continue;
+            }
+            o->started = 1;
+        }
+        if (o->started) audio_clock_set(a, base + wasapi_played_100ns(o), 1);
+
+        if (src_eof && pend_n == 0 && pad == 0) {
+            wasapi_pause(o);
+            audio_clock_set(a, base + wasapi_played_100ns(o), 0);
+            InterlockedExchange(&a->eof, 1);
+        } else if (pend_n > 0 || src_eof) {
+            WaitForSingleObject(a->wake_ev, 10);
+        }
+    }
+}
+
+static DWORD WINAPI audio_thread(LPVOID param) {
+    AudioSession *a = (AudioSession *)param;
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (media_mf_startup()) {
+        PcmReader p;
+        WasapiOut o;
+        ZeroMemory(&o, sizeof(o));
+        if (pcm_open(&p, a->path)) {
+            InterlockedExchange(&a->rate, (LONG)p.rate);
+            InterlockedExchange(&a->channels, (LONG)p.channels);
+            InterlockedExchange64(&a->duration_ms, p.duration / 10000LL);
+            if (!a->stop && wasapi_open(&o, &p)) {
+                InterlockedExchange(&a->state, AUDIO_READY);
+                audio_play_loop(a, &p, &o);
+            }
+        }
+        wasapi_close(&o);
+        pcm_close(&p);
+        MFShutdown();
+    }
+    InterlockedExchange(&a->state, AUDIO_FAILED);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+    audio_release(a);
+    InterlockedDecrement(&g_media_threads);
+    return 0;
+}
+
+static float pcm_peak(const PcmReader *p, size_t from, size_t to) {
+    float peak = 0.0f;
+    for (size_t i = from * p->channels; i < to * p->channels; i++) {
+        float v = p->buf[i] < 0.0f ? -p->buf[i] : p->buf[i];
+        if (v > peak) peak = v;
+    }
+    return peak;
+}
+
+static void peak_store(AudioSession *a, int ix, float peak) {
+    int v = (int)(peak * 65535.0f + 0.5f);
+    if (v > 65535) v = 65535;
+    if (v > a->peaks[ix]) a->peaks[ix] = (uint16_t)v;
+}
+
+/* Pistas normales: descodifica entera. Muy largas: toma una muestra corta por barra. */
+static DWORD WINAPI audio_peaks_thread(LPVOID param) {
+    AudioSession *a = (AudioSession *)param;
+    while (a->state == AUDIO_OPENING && !a->stop) Sleep(10);
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (a->state == AUDIO_READY && media_mf_startup()) {
+        PcmReader p;
+        if (pcm_open(&p, a->path) && p.duration > 0) {
+            LONGLONG ts = 0;
+            if (p.duration > AUDIO_SPARSE_PEAKS_100NS) {
+                for (int i = 0; i < AUDIO_PEAKS && !a->stop; i++) {
+                    if (FAILED(reader_seek_100ns(p.reader, p.duration / AUDIO_PEAKS * i))) break;
+                    size_t got = 0;
+                    while (got < p.rate / 10 && !a->stop) {
+                        int n = pcm_read(&p, &ts);
+                        if (n < 0) break;
+                        peak_store(a, i, pcm_peak(&p, 0, (size_t)n));
+                        got += (size_t)n;
+                    }
+                    InterlockedExchange(&a->peaks_ready, i + 1);
+                }
+            } else {
+                while (!a->stop) {
+                    int n = pcm_read(&p, &ts);
+                    if (n == -1) break;
+                    size_t at = 0;
+                    while (n > 0 && at < (size_t)n) {
+                        LONGLONG t = ts + (LONGLONG)at * 10000000LL / p.rate;
+                        int ix = (int)(t * AUDIO_PEAKS / p.duration);
+                        if (ix < 0) ix = 0;
+                        if (ix >= AUDIO_PEAKS) ix = AUDIO_PEAKS - 1;
+                        LONGLONG until = p.duration / AUDIO_PEAKS * (ix + 1);
+                        size_t to = until > ts ? (size_t)((until - ts) * p.rate / 10000000LL) + 1 : at + 1;
+                        if (to <= at) to = at + 1;
+                        if (to > (size_t)n || ix == AUDIO_PEAKS - 1) to = (size_t)n;
+                        peak_store(a, ix, pcm_peak(&p, at, to));
+                        if (ix > a->peaks_ready) InterlockedExchange(&a->peaks_ready, ix);
+                        at = to;
+                    }
+                }
+            }
+            if (!a->stop) InterlockedExchange(&a->peaks_ready, AUDIO_PEAKS);
+        }
+        pcm_close(&p);
+        MFShutdown();
+    }
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+    audio_release(a);
+    InterlockedDecrement(&g_media_threads);
+    return 0;
+}
+
+/* Devuelve la sesion con una referencia para quien la pide. */
+static AudioSession *audio_session_start(const wchar_t *path, uint32_t gain_pct, int paused, uint64_t start_ms, int with_peaks) {
+    AudioSession *a = (AudioSession *)calloc(1, sizeof(AudioSession));
+    if (!a) return NULL;
+    a->refs = 1;
+    InitializeCriticalSection(&a->clk_lock);
+    a->wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    a->gain_pct = (LONG)(gain_pct > 100u ? 100u : gain_pct);
+    a->paused = paused ? 1 : 0;
+    lstrcpynW(a->path, path, 2048);
+    if (start_ms > 0) {
+        a->seek_ms = (LONG64)start_ms;
+        a->seek_gen = 1;
+    }
+    audio_addref(a);
+    if (!a->wake_ev || !start_media_thread(audio_thread, a, THREAD_PRIORITY_ABOVE_NORMAL)) {
+        audio_release(a);
+        audio_release(a);
+        return NULL;
+    }
+    if (with_peaks) {
+        audio_addref(a);
+        if (!start_media_thread(audio_peaks_thread, a, THREAD_PRIORITY_BELOW_NORMAL)) audio_release(a);
+    }
+    return a;
+}
+
+int32_t navaja_win32_audio_close(void) {
+    ensure_media_lock();
+    EnterCriticalSection(&g_media_lock);
+    AudioSession *old = g_active_audio;
+    g_active_audio = NULL;
+    LeaveCriticalSection(&g_media_lock);
+    if (old) {
+        audio_request_stop(old);
+        audio_release(old);
+    }
+    return 1;
+}
+
+int32_t navaja_win32_audio_open(const uint8_t *path_utf8, size_t len, uint32_t volume_pct) {
+    wchar_t path[2048];
+    navaja_win32_audio_close();
+    if (!copy_utf8_path(path_utf8, len, path, 2048)) return 0;
+    AudioSession *a = audio_session_start(path, volume_pct, 0, 0, 1);
+    if (!a) return 0;
+    EnterCriticalSection(&g_media_lock);
+    g_active_audio = a;
+    LeaveCriticalSection(&g_media_lock);
+    return 1;
+}
+
+/* Estado: -1 sin sesion o sin codec/dispositivo, 0 abriendo, 1 lista.
+ * meta: pos_ms, duration_ms, sonando, fin, Hz, canales, volumen, barras listas. */
+int32_t navaja_win32_audio_poll(uint64_t *meta_out, size_t meta_len) {
+    ensure_media_lock();
+    int32_t res = -1;
+    EnterCriticalSection(&g_media_lock);
+    AudioSession *a = g_active_audio;
+    if (a) {
+        res = a->state == AUDIO_READY ? 1 : (a->state == AUDIO_OPENING ? 0 : -1);
+        if (meta_out && meta_len >= 8) {
+            LONGLONG pos = a->seek_gen != a->done_gen ? a->seek_ms : audio_position(a) / 10000LL;
+            meta_out[0] = (uint64_t)(pos < 0 ? 0 : pos);
+            meta_out[1] = (uint64_t)a->duration_ms;
+            meta_out[2] = (uint64_t)(!a->paused && !a->eof && res >= 0);
+            meta_out[3] = (uint64_t)a->eof;
+            meta_out[4] = (uint64_t)a->rate;
+            meta_out[5] = (uint64_t)a->channels;
+            meta_out[6] = (uint64_t)a->gain_pct;
+            meta_out[7] = (uint64_t)a->peaks_ready;
+        }
+    }
+    LeaveCriticalSection(&g_media_lock);
+    return res;
+}
+
+int32_t navaja_win32_audio_toggle_pause(void) {
+    ensure_media_lock();
+    int32_t playing = 0;
+    EnterCriticalSection(&g_media_lock);
+    AudioSession *a = g_active_audio;
+    if (a) {
+        playing = (a->paused || a->eof) ? 1 : 0;
+        if (playing && a->eof) audio_request_seek(a, 0);
+        audio_request_pause(a, !playing);
+    }
+    LeaveCriticalSection(&g_media_lock);
+    return playing;
+}
+
+int32_t navaja_win32_audio_seek(uint64_t pos_ms) {
+    ensure_media_lock();
+    int32_t ok = 0;
+    EnterCriticalSection(&g_media_lock);
+    AudioSession *a = g_active_audio;
+    if (a && a->state != AUDIO_FAILED) {
+        uint64_t dur = (uint64_t)a->duration_ms;
+        audio_request_seek(a, dur > 0 && pos_ms > dur ? dur : pos_ms);
+        ok = 1;
+    }
+    LeaveCriticalSection(&g_media_lock);
+    return ok;
+}
+
+int32_t navaja_win32_audio_set_volume(uint32_t volume_pct) {
+    ensure_media_lock();
+    int32_t ok = 0;
+    EnterCriticalSection(&g_media_lock);
+    if (g_active_audio) {
+        InterlockedExchange(&g_active_audio->gain_pct, (LONG)(volume_pct > 100u ? 100u : volume_pct));
+        ok = 1;
+    }
+    LeaveCriticalSection(&g_media_lock);
+    return ok;
+}
+
+/* Copia las barras listas (0..255, relativas a la mas alta hasta ahora) y devuelve cuantas son. */
+int32_t navaja_win32_audio_peaks(uint8_t *out, size_t cap) {
+    ensure_media_lock();
+    int32_t ready = 0;
+    EnterCriticalSection(&g_media_lock);
+    AudioSession *a = g_active_audio;
+    if (a && out) {
+        ready = (int32_t)a->peaks_ready;
+        if ((size_t)ready > cap) ready = (int32_t)cap;
+        unsigned top = 64; /* por debajo es silencio: no amplificar el ruido */
+        for (int32_t i = 0; i < ready; i++) if (a->peaks[i] > top) top = a->peaks[i];
+        for (int32_t i = 0; i < ready; i++) out[i] = (uint8_t)((unsigned)a->peaks[i] * 255u / top);
+    }
+    LeaveCriticalSection(&g_media_lock);
+    return ready;
+}
+
+/* ---------------------------------------------------------------- Video */
 
 static HANDLE create_kill_job(void) {
     HANDLE job = CreateJobObjectW(NULL, NULL);
@@ -797,28 +1534,45 @@ static VideoSession *session_addref(VideoSession *s) {
 static void session_release(VideoSession *s) {
     if (!s) return;
     if (InterlockedDecrement(&s->refs) == 0) {
-        if (s->aud_proc) CloseHandle(s->aud_proc);
+        if (s->aud) {
+            audio_request_stop(s->aud);
+            audio_release(s->aud);
+        }
         if (s->job) CloseHandle(s->job);
-        if (s->resume_ev) CloseHandle(s->resume_ev);
+        if (s->wake_ev) CloseHandle(s->wake_ev);
         free(s);
     }
 }
 
-static void session_kill_audio_locked(VideoSession *s) {
-    if (s && s->aud_proc) {
-        TerminateProcess(s->aud_proc, 0);
-        CloseHandle(s->aud_proc);
-        s->aud_proc = NULL;
-    }
+static AudioSession *session_audio(VideoSession *s) {
+    EnterCriticalSection(&g_media_lock);
+    AudioSession *a = audio_addref(s->aud);
+    LeaveCriticalSection(&g_media_lock);
+    return a;
 }
 
-static void video_stop_audio_active(void) {
-    ensure_vid_lock();
-    EnterCriticalSection(&g_vid_lock);
-    if (g_active_session) {
-        session_kill_audio_locked(g_active_session);
-    }
-    LeaveCriticalSection(&g_vid_lock);
+static void session_set_paused_locked(VideoSession *s, int paused) {
+    InterlockedExchange(&s->paused, paused ? 1 : 0);
+    if (s->aud) audio_request_pause(s->aud, paused);
+    SetEvent(s->wake_ev);
+}
+
+static void session_seek_locked(VideoSession *s, uint64_t ms) {
+    /* El ultimo fotograma empieza antes del final: deja margen para que siempre haya imagen. */
+    if (g_vid_duration_ms > 100 && ms > g_vid_duration_ms - 100) ms = g_vid_duration_ms - 100;
+    InterlockedExchange64(&s->seek_ms, (LONG64)ms);
+    InterlockedIncrement(&s->seek_gen);
+    if (s->aud) audio_request_seek(s->aud, ms);
+    g_vid_eof = 0;
+    SetEvent(s->wake_ev);
+}
+
+static void media_pause_active(void) {
+    ensure_media_lock();
+    EnterCriticalSection(&g_media_lock);
+    if (g_active_session) session_set_paused_locked(g_active_session, 1);
+    if (g_active_audio) audio_request_pause(g_active_audio, 1);
+    LeaveCriticalSection(&g_media_lock);
 }
 
 static int check_non_blank_rgba(const uint8_t *rgba, size_t nbytes) {
@@ -828,14 +1582,15 @@ static int check_non_blank_rgba(const uint8_t *rgba, size_t nbytes) {
     return 0;
 }
 
-static void publish_rgba_frame(VideoSession *s, const uint8_t *rgba, uint32_t w, uint32_t h, int non_blank) {
+static void publish_rgba_frame(VideoSession *s, const uint8_t *rgba, uint32_t w, uint32_t h, LONGLONG pts) {
     size_t nbytes = (size_t)w * (size_t)h * 4;
-    EnterCriticalSection(&g_vid_lock);
+    int non_blank = check_non_blank_rgba(rgba, nbytes);
+    EnterCriticalSection(&g_media_lock);
     if (g_active_session == s && !s->stop) {
         if (g_vid_frame_bytes != nbytes) {
             uint8_t *next = (uint8_t *)realloc(g_vid_front, nbytes);
             if (!next) {
-                LeaveCriticalSection(&g_vid_lock);
+                LeaveCriticalSection(&g_media_lock);
                 return;
             }
             g_vid_front = next;
@@ -845,9 +1600,115 @@ static void publish_rgba_frame(VideoSession *s, const uint8_t *rgba, uint32_t w,
         g_vid_h = h;
         memcpy(g_vid_front, rgba, nbytes);
         g_vid_seq++;
+        g_vid_pos_ms = (uint64_t)(pts > 0 ? pts / 10000LL : 0);
         if (non_blank) g_vid_non_blank = 1;
     }
-    LeaveCriticalSection(&g_vid_lock);
+    LeaveCriticalSection(&g_media_lock);
+}
+
+/* Reloj del hilo de video: sigue al audio y, si no hay, avanza con QPC desde el ultimo ancla. */
+typedef struct VideoClock {
+    LONGLONG base;
+    LONGLONG qpc;
+    LONGLONG give_up_audio_at;
+    int dropped;
+    HANDLE timer;
+} VideoClock;
+
+static void vclock_init(VideoClock *c) {
+    ZeroMemory(c, sizeof(*c));
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    c->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+}
+
+static void vclock_free(VideoClock *c) {
+    if (c->timer) CloseHandle(c->timer);
+}
+
+static void vclock_sleep(VideoClock *c, LONGLONG t100ns) {
+    LARGE_INTEGER due;
+    due.QuadPart = -t100ns;
+    if (c->timer && SetWaitableTimer(c->timer, &due, 0, NULL, NULL, FALSE)) {
+        WaitForSingleObject(c->timer, 100);
+    } else {
+        Sleep((DWORD)(t100ns / 10000LL) + 1);
+    }
+}
+
+static void vclock_anchor(VideoClock *c, LONGLONG pts) {
+    c->base = pts;
+    c->qpc = now_100ns();
+    c->give_up_audio_at = c->qpc + 20000000LL;
+    c->dropped = 0;
+}
+
+static LONGLONG vclock_now(VideoSession *s, VideoClock *c) {
+    LONGLONG now = now_100ns();
+    AudioSession *a = session_audio(s);
+    if (a) {
+        if (audio_drives_clock(a)) {
+            c->base = audio_position(a);
+            c->qpc = now;
+        } else if (audio_is_pending(a) && now < c->give_up_audio_at) {
+            c->qpc = now;
+        }
+        audio_release(a);
+    }
+    return c->base + (now - c->qpc);
+}
+
+static int vclock_is_late(VideoSession *s, VideoClock *c, LONGLONG pts) {
+    if (s->paused || c->dropped >= 8 || pts - vclock_now(s, c) >= -800000LL) {
+        c->dropped = 0;
+        return 0;
+    }
+    c->dropped++;
+    return 1;
+}
+
+/* Espera hasta que toque mostrar `pts`; 0 si la sesion se cierra o salta mientras tanto. */
+static int vclock_wait(VideoSession *s, VideoClock *c, LONGLONG pts, LONG gen) {
+    for (;;) {
+        if (s->stop || s->seek_gen != gen) return 0;
+        LONGLONG diff = pts - vclock_now(s, c);
+        if (s->paused) {
+            c->base = pts - diff;
+            WaitForSingleObject(s->wake_ev, 50);
+            c->qpc = now_100ns();
+            continue;
+        }
+        if (diff <= 10000LL) return 1;
+        vclock_sleep(c, diff > 100000LL ? 100000LL : diff);
+    }
+}
+
+/* Fin de la imagen: deja sonar la cola de audio y espera un salto o el cierre. */
+static void session_wait_after_end(VideoSession *s, LONG gen) {
+    while (!s->stop && s->seek_gen == gen) {
+        AudioSession *a = session_audio(s);
+        int sounding = a && audio_drives_clock(a);
+        if (a) audio_release(a);
+        if (!sounding) {
+            EnterCriticalSection(&g_media_lock);
+            if (g_active_session == s && s->seek_gen == gen) g_vid_eof = 1;
+            LeaveCriticalSection(&g_media_lock);
+        }
+        WaitForSingleObject(s->wake_ev, 100);
+    }
+}
+
+static void session_publish_info(VideoSession *s, const char *codec, int is_hevc, uint64_t dur_ms) {
+    EnterCriticalSection(&g_media_lock);
+    if (g_active_session == s && !s->stop) {
+        if (codec && codec[0]) {
+            strncpy_s(g_vid_codec, sizeof(g_vid_codec), codec, _TRUNCATE);
+            g_vid_is_hevc = is_hevc;
+        }
+        if (dur_ms > 0) g_vid_duration_ms = dur_ms;
+    }
+    LeaveCriticalSection(&g_media_lock);
 }
 
 static int run_ffprobe_info(VideoSession *s, uint32_t *out_w, uint32_t *out_h, char *codec, size_t codec_cap, uint64_t *dur_ms) {
@@ -940,17 +1801,10 @@ static DWORD WINAPI video_probe_thread(LPVOID param) {
     char codec[32] = {0};
     uint64_t dur = 0;
     if (run_ffprobe_info(s, &sw, &sh, codec, sizeof(codec), &dur) && !s->stop) {
-        EnterCriticalSection(&g_vid_lock);
-        if (g_active_session == s && !s->stop) {
-            if (codec[0]) {
-                strncpy_s(g_vid_codec, sizeof(g_vid_codec), codec, _TRUNCATE);
-                g_vid_is_hevc = (_stricmp(g_vid_codec, "hevc") == 0 || _stricmp(g_vid_codec, "h265") == 0) ? 1 : 0;
-            }
-            g_vid_duration_ms = dur;
-        }
-        LeaveCriticalSection(&g_vid_lock);
+        session_publish_info(s, codec, _stricmp(codec, "hevc") == 0 || _stricmp(codec, "h265") == 0, dur);
     }
     session_release(s);
+    InterlockedDecrement(&g_media_threads);
     return 0;
 }
 
@@ -970,7 +1824,7 @@ static int read_mf_type_info(IMFSourceReader *reader, UINT32 *w, UINT32 *h, LONG
     if (SUCCEEDED(IMFMediaType_GetUINT32(cur_mt, &MF_MT_DEFAULT_STRIDE, &raw_stride))) {
         *stride = (LONG)raw_stride;
     } else {
-        *stride = (LONG)(*w * 4);
+        *stride = 0;
     }
     UINT32 r = 0;
     if (SUCCEEDED(IMFMediaType_GetUINT32(cur_mt, &MF_MT_VIDEO_ROTATION, &r)) && *rot == 0) {
@@ -980,33 +1834,169 @@ static int read_mf_type_info(IMFSourceReader *reader, UINT32 *w, UINT32 *h, LONG
     return ok;
 }
 
-static int run_mf_video_loop(VideoSession *s) {
-    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-    if (FAILED(mf_hr)) {
-        if (SUCCEEDED(co_hr)) CoUninitialize();
-        return 0;
-    }
+typedef struct FrameLayout {
+    uint32_t vis_w, vis_h;   /* recorte visible original */
+    uint32_t buf_w, buf_h;   /* tamano real del bufer (alineado) */
+    LONG stride;
+    uint32_t rotation;
+    uint32_t disp_w, disp_h; /* tras rotar */
+    uint32_t out_w, out_h;
+    int nv12;
+    const int *yuv;          /* {escala Y, base Y, V->R, U->G, V->G, U->B} en 1/256 */
+    uint32_t *map;           /* por columna: luma y croma; por fila: luma y croma */
+} FrameLayout;
 
-    IMFAttributes *attrs = NULL;
-    MFCreateAttributes(&attrs, 2);
-    if (attrs) {
-        IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-        IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-    }
+static const int kYuvTables[3][2][6] = {
+    {{298, 16, 409, -100, -208, 516}, {256, 0, 359, -88, -183, 454}},  /* BT.601 */
+    {{298, 16, 459, -55, -136, 541}, {256, 0, 403, -48, -120, 475}},   /* BT.709 */
+    {{298, 16, 430, -48, -167, 548}, {256, 0, 377, -42, -146, 482}},   /* BT.2020 */
+};
 
-    IMFSourceReader *reader = NULL;
-    HRESULT hr = MFCreateSourceReaderFromURL(s->path, attrs, &reader);
-    if (attrs) IMFAttributes_Release(attrs);
-    if (FAILED(hr) || !reader) {
-        MFShutdown();
-        if (SUCCEEDED(co_hr)) CoUninitialize();
-        return 0;
+static void read_yuv_colors(IMFSourceReader *reader, FrameLayout *f) {
+    UINT32 matrix = 0, range = 0;
+    IMFMediaType *mt = NULL;
+    if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &mt)) && mt) {
+        IMFMediaType_GetUINT32(mt, &MF_MT_YUV_MATRIX, &matrix);
+        IMFMediaType_GetUINT32(mt, &MF_MT_VIDEO_NOMINAL_RANGE, &range);
+        IMFMediaType_Release(mt);
     }
+    int t = f->vis_h >= 720 || f->vis_w >= 1280;
+    if (matrix == MFVideoTransferMatrix_BT709) t = 1;
+    if (matrix == MFVideoTransferMatrix_BT601) t = 0;
+    if (matrix == MFVideoTransferMatrix_BT2020_10 || matrix == MFVideoTransferMatrix_BT2020_12) t = 2;
+    f->yuv = kYuvTables[t][range == MFNominalRange_0_255 ? 1 : 0];
+}
 
+/* Precalcula el origen de cada fila y columna de salida (escala + rotacion). */
+static void build_nv12_map(FrameLayout *f, size_t stride) {
+    uint32_t *lx = f->map, *cx = lx + f->out_w, *ly = cx + f->out_w, *cy = ly + f->out_h;
+    uint32_t crop_w = f->vis_w, crop_h = f->vis_h, st = (uint32_t)stride;
+    int swap = f->rotation == 90 || f->rotation == 270;
+    for (uint32_t x = 0; x < f->out_w; x++) {
+        uint32_t d = (uint32_t)(((uint64_t)x * f->disp_w) / f->out_w);
+        uint32_t top = swap ? crop_h : crop_w;
+        if (f->rotation == 90 || f->rotation == 180) d = top - 1u - d;
+        lx[x] = swap ? d * st : d;
+        cx[x] = swap ? (d / 2u) * st : (d & ~1u);
+    }
+    for (uint32_t y = 0; y < f->out_h; y++) {
+        uint32_t d = (uint32_t)(((uint64_t)y * f->disp_h) / f->out_h);
+        uint32_t top = swap ? crop_w : crop_h;
+        if (f->rotation == 180 || f->rotation == 270) d = top - 1u - d;
+        ly[y] = swap ? d : d * st;
+        cy[y] = swap ? (d & ~1u) : (d / 2u) * st;
+    }
+}
+
+static uint8_t clamp_u8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static int convert_nv12_frame(FrameLayout *f, const uint8_t *src, size_t len, uint8_t *rgba) {
+    size_t stride = f->stride > 0 ? (size_t)f->stride : (size_t)f->buf_w;
+    if (stride < f->vis_w) return 0;
+    size_t rows = f->buf_h;
+    if (stride * rows * 3 / 2 > len) rows = len * 2 / 3 / stride;
+    if (rows < f->vis_h) return 0;
+    const uint8_t *chroma = src + stride * rows;
+    const int *k = f->yuv;
+    build_nv12_map(f, stride);
+    const uint32_t *lx = f->map, *cx = lx + f->out_w, *ly = cx + f->out_w, *cy = ly + f->out_h;
+    for (uint32_t y = 0; y < f->out_h; y++) {
+        const uint8_t *lrow = src + ly[y];
+        const uint8_t *crow = chroma + cy[y];
+        uint8_t *d = rgba + (size_t)y * f->out_w * 4;
+        for (uint32_t x = 0; x < f->out_w; x++, d += 4) {
+            int l = (lrow[lx[x]] - k[1]) * k[0] + 128;
+            int u = crow[cx[x]] - 128;
+            int v = crow[cx[x] + 1u] - 128;
+            d[0] = clamp_u8((l + k[2] * v) >> 8);
+            d[1] = clamp_u8((l + k[3] * u + k[4] * v) >> 8);
+            d[2] = clamp_u8((l + k[5] * u) >> 8);
+            d[3] = 255;
+        }
+    }
+    return 1;
+}
+
+static int convert_sample(IMFSample *sample, FrameLayout *f, uint8_t *rgba) {
+    IMFMediaBuffer *buf = NULL;
+    if (FAILED(IMFSample_ConvertToContiguousBuffer(sample, &buf)) || !buf) return 0;
+    BYTE *ptr = NULL;
+    DWORD max_len = 0, cur_len = 0;
+    int copied = 0;
+    if (f->nv12) {
+        if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, &max_len, &cur_len))) {
+            copied = convert_nv12_frame(f, ptr, cur_len, rgba);
+            IMFMediaBuffer_Unlock(buf);
+        }
+    } else if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, &max_len, &cur_len))) {
+        const uint32_t out_w = f->out_w, out_h = f->out_h, buf_h = f->buf_h;
+        int bottom_up = (f->stride < 0);
+        uint32_t crop_w = f->vis_w < f->buf_w ? f->vis_w : f->buf_w;
+        uint32_t crop_h = f->vis_h < buf_h ? f->vis_h : buf_h;
+        size_t abs_stride = f->stride != 0 ? (size_t)(bottom_up ? -f->stride : f->stride) : (size_t)f->buf_w * 4;
+        if (abs_stride < (size_t)crop_w * 4) abs_stride = (size_t)crop_w * 4;
+        size_t needed = (buf_h > 0 && crop_w > 0) ? (abs_stride * (size_t)(buf_h - 1u) + (size_t)crop_w * 4) : 0;
+
+        if (ptr && crop_w > 0 && crop_h > 0 && (size_t)cur_len >= needed) {
+            if (f->rotation == 0 && out_w == crop_w && out_h == crop_h) {
+                for (uint32_t y = 0; y < out_h; y++) {
+                    uint32_t sy = bottom_up ? (buf_h - 1u - y) : y;
+                    const uint8_t *srow = ptr + (size_t)sy * abs_stride;
+                    uint8_t *drow = rgba + (size_t)y * (size_t)out_w * 4;
+                    for (uint32_t x = 0; x < out_w; x++) {
+                        drow[x * 4 + 0] = srow[x * 4 + 2];
+                        drow[x * 4 + 1] = srow[x * 4 + 1];
+                        drow[x * 4 + 2] = srow[x * 4 + 0];
+                        drow[x * 4 + 3] = 255;
+                    }
+                }
+            } else {
+                for (uint32_t y = 0; y < out_h; y++) {
+                    uint8_t *drow = rgba + (size_t)y * (size_t)out_w * 4;
+                    uint32_t dy = (uint32_t)(((uint64_t)y * f->disp_h) / out_h);
+                    for (uint32_t x = 0; x < out_w; x++) {
+                        uint32_t dx = (uint32_t)(((uint64_t)x * f->disp_w) / out_w);
+                        uint32_t sx = dx, sy_top = dy;
+                        if (f->rotation == 90) {
+                            sx = dy;
+                            sy_top = (crop_h - 1u) - dx;
+                        } else if (f->rotation == 180) {
+                            sx = (crop_w - 1u) - dx;
+                            sy_top = (crop_h - 1u) - dy;
+                        } else if (f->rotation == 270) {
+                            sx = (crop_w - 1u) - dy;
+                            sy_top = dx;
+                        }
+                        if (sx >= crop_w) sx = crop_w - 1u;
+                        if (sy_top >= crop_h) sy_top = crop_h - 1u;
+                        uint32_t sy = bottom_up ? (buf_h - 1u - sy_top) : sy_top;
+                        const uint8_t *sp = ptr + (size_t)sy * abs_stride + (size_t)sx * 4;
+                        drow[x * 4 + 0] = sp[2];
+                        drow[x * 4 + 1] = sp[1];
+                        drow[x * 4 + 2] = sp[0];
+                        drow[x * 4 + 3] = 255;
+                    }
+                }
+            }
+            copied = 1;
+        }
+        /* Siempre desbloquear tras Lock exitoso */
+        IMFMediaBuffer_Unlock(buf);
+    }
+    IMFMediaBuffer_Release(buf);
+    return copied;
+}
+
+/* 0 si Media Foundation no puede con este video (y toca el fallback). */
+static int play_mf_reader(VideoSession *s, IMFSourceReader *reader) {
     const char *codec_name = "mf";
     int is_hevc = 0;
     UINT32 rotation = 0;
+    UINT32 native_w = 0, native_h = 0, interlace = 0;
+    IMFSourceReader_SetStreamSelection(reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    IMFSourceReader_SetStreamSelection(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
     IMFMediaType *native_mt = NULL;
     if (SUCCEEDED(IMFSourceReader_GetNativeMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native_mt))) {
         GUID sub;
@@ -1023,78 +2013,86 @@ static int run_mf_video_loop(VideoSession *s) {
             }
         }
         UINT32 r = 0;
-        if (SUCCEEDED(IMFMediaType_GetUINT32(native_mt, &MF_MT_VIDEO_ROTATION, &r))) {
-            rotation = r % 360;
+        if (SUCCEEDED(IMFMediaType_GetUINT32(native_mt, &MF_MT_VIDEO_ROTATION, &r))) rotation = r % 360;
+        UINT64 fps = 0, size = 0;
+        if (SUCCEEDED(IMFMediaType_GetUINT64(native_mt, &MF_MT_FRAME_SIZE, &size))) {
+            native_w = (UINT32)(size >> 32);
+            native_h = (UINT32)(size & 0xFFFFFFFFu);
+        }
+        IMFMediaType_GetUINT32(native_mt, &MF_MT_INTERLACE_MODE, &interlace);
+        if (SUCCEEDED(IMFMediaType_GetUINT64(native_mt, &MF_MT_FRAME_RATE, &fps))) {
+            s->fps_num = (uint32_t)(fps >> 32);
+            s->fps_den = (uint32_t)(fps & 0xFFFFFFFFu);
         }
         IMFMediaType_Release(native_mt);
     }
+    session_publish_info(s, NULL, 0, (uint64_t)(reader_duration_100ns(reader) / 10000LL));
 
-    IMFMediaType *out_mt = NULL;
-    MFCreateMediaType(&out_mt);
-    IMFMediaType_SetGUID(out_mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-    IMFMediaType_SetGUID(out_mt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
-    hr = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, out_mt);
-    IMFMediaType_Release(out_mt);
-    if (FAILED(hr)) {
-        IMFSourceReader_Release(reader);
-        MFShutdown();
-        if (SUCCEEDED(co_hr)) CoUninitialize();
-        return 0;
+    /* NV12 sale directo del decodificador (unas 10 veces mas rapido que pedir RGB32);
+     * RGB32 queda para lo entrelazado y los decodificadores sin NV12. */
+    FrameLayout f;
+    ZeroMemory(&f, sizeof(f));
+    int fields = interlace >= MFVideoInterlace_FieldInterleavedUpperFirst && interlace <= MFVideoInterlace_FieldSingleLower;
+    HRESULT hr = E_FAIL;
+    for (int pass = fields ? 1 : 0; pass < 2 && FAILED(hr); pass++) {
+        IMFMediaType *out_mt = NULL;
+        if (FAILED(MFCreateMediaType(&out_mt))) return 0;
+        IMFMediaType_SetGUID(out_mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        IMFMediaType_SetGUID(out_mt, &MF_MT_SUBTYPE, pass == 0 ? &MFVideoFormat_NV12 : &MFVideoFormat_RGB32);
+        hr = IMFSourceReader_SetCurrentMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, out_mt);
+        IMFMediaType_Release(out_mt);
+        f.nv12 = pass == 0;
     }
-
-    UINT32 vis_w = 0, vis_h = 0;
-    LONG default_stride = 0;
-    if (!read_mf_type_info(reader, &vis_w, &vis_h, &default_stride, &rotation)) {
-        IMFSourceReader_Release(reader);
-        MFShutdown();
-        if (SUCCEEDED(co_hr)) CoUninitialize();
-        return 0;
-    }
-    UINT32 buf_w = vis_w, buf_h = vis_h;
+    if (FAILED(hr)) return 0;
+    if (!read_mf_type_info(reader, &f.buf_w, &f.buf_h, &f.stride, &rotation)) return 0;
+    if (f.nv12 && f.stride > (LONG)f.buf_w * 3) f.stride = (LONG)f.buf_w;
+    /* El bufer puede venir alineado a 16; el tamano visible es el del tipo nativo. */
+    f.vis_w = native_w > 0 && native_w <= f.buf_w ? native_w : f.buf_w;
+    f.vis_h = native_h > 0 && native_h <= f.buf_h ? native_h : f.buf_h;
+    f.rotation = rotation;
     int swap_wh = (rotation == 90 || rotation == 270);
-    uint32_t disp_w = swap_wh ? vis_h : vis_w;
-    uint32_t disp_h = swap_wh ? vis_w : vis_h;
-
-    uint32_t out_w = disp_w;
-    uint32_t out_h = disp_h;
-    if (out_w > s->max_w || out_h > s->max_h) {
-        double sw = (double)s->max_w / (double)disp_w;
-        double sh = (double)s->max_h / (double)disp_h;
+    f.disp_w = swap_wh ? f.vis_h : f.vis_w;
+    f.disp_h = swap_wh ? f.vis_w : f.vis_h;
+    f.out_w = f.disp_w;
+    f.out_h = f.disp_h;
+    if (f.out_w > s->max_w || f.out_h > s->max_h) {
+        double sw = (double)s->max_w / (double)f.disp_w;
+        double sh = (double)s->max_h / (double)f.disp_h;
         double sc = sw < sh ? sw : sh;
-        out_w = (uint32_t)(disp_w * sc) & ~1u;
-        out_h = (uint32_t)(disp_h * sc) & ~1u;
-        if (out_w < 16) out_w = 16;
-        if (out_h < 16) out_h = 16;
+        f.out_w = (uint32_t)(f.disp_w * sc) & ~1u;
+        f.out_h = (uint32_t)(f.disp_h * sc) & ~1u;
+        if (f.out_w < 16) f.out_w = 16;
+        if (f.out_h < 16) f.out_h = 16;
     }
+    session_publish_info(s, codec_name, is_hevc, 0);
 
-    EnterCriticalSection(&g_vid_lock);
-    if (g_active_session == s && !s->stop) {
-        strncpy_s(g_vid_codec, sizeof(g_vid_codec), codec_name, _TRUNCATE);
-        g_vid_is_hevc = is_hevc;
-    }
-    LeaveCriticalSection(&g_vid_lock);
+    read_yuv_colors(reader, &f);
 
-    size_t out_bytes = (size_t)out_w * (size_t)out_h * 4;
-    uint8_t *rgba = (uint8_t *)malloc(out_bytes);
-    if (!rgba) {
-        IMFSourceReader_Release(reader);
-        MFShutdown();
-        if (SUCCEEDED(co_hr)) CoUninitialize();
+    uint8_t *rgba = (uint8_t *)malloc((size_t)f.out_w * (size_t)f.out_h * 4);
+    f.map = (uint32_t *)malloc(((size_t)f.out_w + f.out_h) * 2 * sizeof(uint32_t));
+    if (!rgba || !f.map) {
+        free(rgba);
+        free(f.map);
         return 0;
     }
 
-    LARGE_INTEGER qfreq, qstart;
-    QueryPerformanceFrequency(&qfreq);
-    QueryPerformanceCounter(&qstart);
-    LONGLONG first_ts = -1;
+    VideoClock clk;
+    vclock_init(&clk);
+    LONG gen = 0;
+    LONGLONG skip_to = -1;
     int decoded_any = 0;
+    int preview = 0; /* arrastrando la barra: ensena ya el fotograma clave y luego afina */
+    LONGLONG last_seek_at = 0;
+    int fresh = 1; /* primer fotograma tras abrir o saltar: se muestra ya, tambien en pausa */
 
     while (!s->stop) {
-        if (s->paused) {
-            WaitForSingleObject(s->resume_ev, 50);
-            QueryPerformanceCounter(&qstart);
-            first_ts = -1;
-            continue;
+        if (s->seek_gen != gen) {
+            gen = s->seek_gen;
+            skip_to = s->seek_ms * 10000LL;
+            reader_seek_100ns(reader, skip_to);
+            fresh = 1;
+            preview = now_100ns() - last_seek_at < 4000000LL;
+            last_seek_at = now_100ns();
         }
         DWORD flags = 0;
         LONGLONG ts = 0;
@@ -1104,137 +2102,88 @@ static int run_mf_video_loop(VideoSession *s) {
             UINT32 nw = 0, nh = 0;
             LONG ns = 0;
             if (read_mf_type_info(reader, &nw, &nh, &ns, &rotation)) {
-                buf_w = nw;
-                buf_h = nh;
-                default_stride = ns;
+                f.buf_w = nw;
+                f.buf_h = nh;
+                f.stride = f.nv12 && ns > (LONG)nw * 3 ? (LONG)nw : ns;
+                read_yuv_colors(reader, &f);
             }
         }
         if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-            EnterCriticalSection(&g_vid_lock);
-            if (g_active_session == s) g_vid_eof = 1;
-            LeaveCriticalSection(&g_vid_lock);
             if (sample) IMFSample_Release(sample);
-            break;
+            if (!decoded_any) break;
+            InterlockedExchange(&s->done_gen, gen);
+            session_wait_after_end(s, gen);
+            continue;
         }
         if (!sample) continue;
 
-        IMFMediaBuffer *buf = NULL;
-        if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(sample, &buf)) && buf) {
-            BYTE *ptr = NULL;
-            DWORD max_len = 0, cur_len = 0;
-            if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, &max_len, &cur_len))) {
-                int bottom_up = (default_stride < 0);
-                uint32_t crop_w = vis_w < buf_w ? vis_w : buf_w;
-                uint32_t crop_h = vis_h < buf_h ? vis_h : buf_h;
-                size_t abs_stride = default_stride != 0 ? (size_t)(bottom_up ? -default_stride : default_stride) : (size_t)buf_w * 4;
-                if (abs_stride < (size_t)crop_w * 4) abs_stride = (size_t)crop_w * 4;
-                size_t needed = (buf_h > 0 && crop_w > 0) ? (abs_stride * (size_t)(buf_h - 1u) + (size_t)crop_w * 4) : 0;
-
-                int copied = 0;
-                if (ptr && crop_w > 0 && crop_h > 0 && (size_t)cur_len >= needed) {
-                    if (rotation == 0 && out_w == crop_w && out_h == crop_h) {
-                        for (uint32_t y = 0; y < out_h; y++) {
-                            uint32_t sy = bottom_up ? (buf_h - 1u - y) : y;
-                            const uint8_t *srow = ptr + (size_t)sy * abs_stride;
-                            uint8_t *drow = rgba + (size_t)y * (size_t)out_w * 4;
-                            for (uint32_t x = 0; x < out_w; x++) {
-                                drow[x * 4 + 0] = srow[x * 4 + 2];
-                                drow[x * 4 + 1] = srow[x * 4 + 1];
-                                drow[x * 4 + 2] = srow[x * 4 + 0];
-                                drow[x * 4 + 3] = 255;
-                            }
-                        }
-                    } else {
-                        for (uint32_t y = 0; y < out_h; y++) {
-                            uint8_t *drow = rgba + (size_t)y * (size_t)out_w * 4;
-                            for (uint32_t x = 0; x < out_w; x++) {
-                                uint32_t dx = (uint32_t)(((uint64_t)x * disp_w) / out_w);
-                                uint32_t dy = (uint32_t)(((uint64_t)y * disp_h) / out_h);
-                                uint32_t sx = dx, sy_top = dy;
-                                if (rotation == 90) {
-                                    sx = dy;
-                                    sy_top = (crop_h - 1u) - dx;
-                                } else if (rotation == 180) {
-                                    sx = (crop_w - 1u) - dx;
-                                    sy_top = (crop_h - 1u) - dy;
-                                } else if (rotation == 270) {
-                                    sx = (crop_w - 1u) - dy;
-                                    sy_top = dx;
-                                }
-                                if (sx >= crop_w) sx = crop_w - 1u;
-                                if (sy_top >= crop_h) sy_top = crop_h - 1u;
-                                uint32_t sy = bottom_up ? (buf_h - 1u - sy_top) : sy_top;
-                                const uint8_t *sp = ptr + (size_t)sy * abs_stride + (size_t)sx * 4;
-                                drow[x * 4 + 0] = sp[2];
-                                drow[x * 4 + 1] = sp[1];
-                                drow[x * 4 + 2] = sp[0];
-                                drow[x * 4 + 3] = 255;
-                            }
-                        }
-                    }
-                    copied = 1;
-                }
-                /* Siempre desbloquear tras Lock exitoso */
-                IMFMediaBuffer_Unlock(buf);
-
-                if (copied) {
-                    if (first_ts < 0) {
-                        first_ts = ts;
-                        QueryPerformanceCounter(&qstart);
-                    } else if (ts > first_ts) {
-                        double target_ms = (double)(ts - first_ts) / 10000.0;
-                        LARGE_INTEGER qnow;
-                        QueryPerformanceCounter(&qnow);
-                        double elapsed_ms = (double)(qnow.QuadPart - qstart.QuadPart) * 1000.0 / (double)qfreq.QuadPart;
-                        if (target_ms > elapsed_ms + 2.0) {
-                            DWORD sleep_ms = (DWORD)(target_ms - elapsed_ms);
-                            if (sleep_ms > 200) sleep_ms = 200;
-                            Sleep(sleep_ms);
-                        }
-                    }
-                    int nb = check_non_blank_rgba(rgba, out_bytes);
-                    publish_rgba_frame(s, rgba, out_w, out_h, nb);
-                    decoded_any = 1;
+        LONGLONG frame_dur = 0;
+        if (FAILED(IMFSample_GetSampleDuration(sample, &frame_dur)) || frame_dur <= 0) frame_dur = 333333LL;
+        int skip = fresh && ts + frame_dur <= skip_to;
+        if (skip && preview) {
+            preview = 0;
+            if (convert_sample(sample, &f, rgba)) publish_rgba_frame(s, rgba, f.out_w, f.out_h, ts);
+        }
+        if (!skip && !fresh) skip = vclock_is_late(s, &clk, ts);
+        if (!skip && convert_sample(sample, &f, rgba)) {
+            if (fresh) {
+                vclock_anchor(&clk, ts);
+            }
+            if (fresh || vclock_wait(s, &clk, ts, gen)) {
+                publish_rgba_frame(s, rgba, f.out_w, f.out_h, ts);
+                decoded_any = 1;
+                if (fresh) {
+                    fresh = 0;
+                    InterlockedExchange(&s->done_gen, gen);
                 }
             }
-            IMFMediaBuffer_Release(buf);
         }
         IMFSample_Release(sample);
     }
-
+    vclock_free(&clk);
+    free(f.map);
     free(rgba);
-    IMFSourceReader_Release(reader);
-    MFShutdown();
-    if (SUCCEEDED(co_hr)) CoUninitialize();
     return decoded_any;
 }
 
-static void run_ffmpeg_fallback_loop(VideoSession *s) {
-    const wchar_t *ffmpeg = get_ffmpeg_exe();
-    if (!ffmpeg || s->stop) return;
+static int run_mf_video_loop(VideoSession *s) {
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int played = 0;
+    if (media_mf_startup()) {
+        IMFAttributes *attrs = NULL;
+        MFCreateAttributes(&attrs, 2);
+        if (attrs) {
+            IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+            IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        }
+        IMFSourceReader *reader = NULL;
+        HRESULT hr = MFCreateSourceReaderFromURL(s->path, attrs, &reader);
+        if (attrs) IMFAttributes_Release(attrs);
+        if (SUCCEEDED(hr) && reader) {
+            played = play_mf_reader(s, reader);
+            IMFSourceReader_Release(reader);
+        }
+        MFShutdown();
+    }
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+    return played;
+}
 
-    uint32_t out_w = (s->max_w >= 64 ? s->max_w : 960) & ~1u;
-    uint32_t out_h = (s->max_h >= 64 ? s->max_h : 540) & ~1u;
-    size_t fbytes = (size_t)out_w * (size_t)out_h * 4;
-    uint8_t *back = (uint8_t *)malloc(fbytes);
-    if (!back) return;
-
+/* Lanza ffmpeg desde `start_ms` con cadencia fija; el ritmo lo pone el reloj de la sesion. */
+static HANDLE spawn_ffmpeg(VideoSession *s, const wchar_t *ffmpeg, uint32_t w, uint32_t h, uint64_t start_ms, HANDLE *out_rd) {
     SECURITY_ATTRIBUTES sa;
     ZeroMemory(&sa, sizeof(sa));
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     HANDLE rd = NULL, wr = NULL;
-    if (!CreatePipe(&rd, &wr, &sa, (DWORD)(fbytes * 2))) {
-        free(back);
-        return;
-    }
+    if (!CreatePipe(&rd, &wr, &sa, (DWORD)((size_t)w * h * 8))) return NULL;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
 
     wchar_t cmd[4608];
     _snwprintf_s(
         cmd, 4608, _TRUNCATE,
-        L"\"%ls\" -hide_banner -loglevel error -nostdin -probesize 262144 -analyzeduration 200000 -re -i \"%ls\" -an -vf \"scale=%u:%u:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%u:%u:(ow-iw)/2:(oh-ih)/2:color=#0b0b0c\" -pix_fmt rgba -f rawvideo pipe:1",
-        ffmpeg, s->path, out_w, out_h, out_w, out_h
+        L"\"%ls\" -hide_banner -loglevel error -nostdin -probesize 262144 -analyzeduration 200000 -ss %u.%03u -i \"%ls\" -an -vf \"fps=%u/%u,scale=%u:%u:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%u:%u:(ow-iw)/2:(oh-ih)/2:color=#0b0b0c\" -pix_fmt rgba -f rawvideo pipe:1",
+        ffmpeg, (unsigned)(start_ms / 1000u), (unsigned)(start_ms % 1000u), s->path, s->fps_num, s->fps_den, w, h, w, h
     );
 
     STARTUPINFOW si;
@@ -1244,61 +2193,80 @@ static void run_ffmpeg_fallback_loop(VideoSession *s) {
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = wr;
-    si.hStdError = NULL;
     ZeroMemory(&pi, sizeof(pi));
-
     BOOL ok = CreateProcessW(ffmpeg, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     CloseHandle(wr);
     if (!ok) {
         CloseHandle(rd);
-        free(back);
-        return;
+        return NULL;
     }
     CloseHandle(pi.hThread);
     if (s->job) AssignProcessToJobObject(s->job, pi.hProcess);
-    if (s->stop) {
-        TerminateProcess(pi.hProcess, 0);
-        CloseHandle(pi.hProcess);
-        CloseHandle(rd);
-        free(back);
+    *out_rd = rd;
+    return pi.hProcess;
+}
+
+static void run_ffmpeg_fallback_loop(VideoSession *s) {
+    const wchar_t *ffmpeg = get_ffmpeg_exe();
+    if (!ffmpeg || s->stop) {
+        EnterCriticalSection(&g_media_lock);
+        if (g_active_session == s) g_vid_eof = 1;
+        LeaveCriticalSection(&g_media_lock);
         return;
     }
-
-    /* Lanzar ffprobe con su propia referencia a la sesion */
-    session_addref(s);
-    HANDLE pt = CreateThread(NULL, 0, video_probe_thread, s, 0, NULL);
-    if (pt) {
-        CloseHandle(pt);
-    } else {
-        session_release(s);
+    uint32_t out_w = s->max_w, out_h = s->max_h;
+    size_t fbytes = (size_t)out_w * (size_t)out_h * 4;
+    uint8_t *back = (uint8_t *)malloc(fbytes);
+    if (!back) return;
+    if (s->fps_num == 0 || s->fps_den == 0 || s->fps_num / s->fps_den > 60 || s->fps_num / s->fps_den < 5) {
+        s->fps_num = 30;
+        s->fps_den = 1;
     }
 
+    VideoClock clk;
+    vclock_init(&clk);
+    int probed = 0;
     while (!s->stop) {
-        if (s->paused) {
-            WaitForSingleObject(s->resume_ev, 50);
-            continue;
+        LONG gen = s->seek_gen;
+        uint64_t start_ms = gen ? (uint64_t)s->seek_ms : 0;
+        HANDLE rd = NULL;
+        HANDLE proc = spawn_ffmpeg(s, ffmpeg, out_w, out_h, start_ms, &rd);
+        if (!proc) break;
+        if (!probed) {
+            probed = 1;
+            session_addref(s);
+            if (!start_media_thread(video_probe_thread, s, THREAD_PRIORITY_NORMAL)) session_release(s);
         }
-        size_t got_total = 0;
-        while (got_total < fbytes && !s->stop) {
-            DWORD chunk = 0;
-            BOOL rok = ReadFile(rd, back + got_total, (DWORD)(fbytes - got_total), &chunk, NULL);
-            if (!rok || chunk == 0) {
-                EnterCriticalSection(&g_vid_lock);
-                if (g_active_session == s) g_vid_eof = 1;
-                LeaveCriticalSection(&g_vid_lock);
-                goto done;
+        int ended = 0;
+        for (LONGLONG n = 0; !s->stop && s->seek_gen == gen; n++) {
+            size_t got = 0;
+            while (got < fbytes && !s->stop) {
+                DWORD chunk = 0;
+                if (!ReadFile(rd, back + got, (DWORD)(fbytes - got), &chunk, NULL) || chunk == 0) break;
+                got += chunk;
             }
-            got_total += chunk;
+            if (got < fbytes) {
+                ended = 1;
+                break;
+            }
+            LONGLONG pts = (LONGLONG)start_ms * 10000LL + n * 10000000LL * s->fps_den / s->fps_num;
+            if (n == 0) {
+                vclock_anchor(&clk, pts);
+            } else if (vclock_is_late(s, &clk, pts) || !vclock_wait(s, &clk, pts, gen)) {
+                continue;
+            }
+            publish_rgba_frame(s, back, out_w, out_h, pts);
+            if (n == 0) InterlockedExchange(&s->done_gen, gen);
         }
-        if (s->stop) break;
-        int nb = check_non_blank_rgba(back, fbytes);
-        publish_rgba_frame(s, back, out_w, out_h, nb);
+        TerminateProcess(proc, 0);
+        CloseHandle(proc);
+        CloseHandle(rd);
+        if (ended) {
+            InterlockedExchange(&s->done_gen, gen);
+            session_wait_after_end(s, gen);
+        }
     }
-
-done:
-    TerminateProcess(pi.hProcess, 0);
-    CloseHandle(pi.hProcess);
-    CloseHandle(rd);
+    vclock_free(&clk);
     free(back);
 }
 
@@ -1308,25 +2276,13 @@ static DWORD WINAPI video_master_thread(LPVOID param) {
         run_ffmpeg_fallback_loop(s);
     }
     session_release(s);
+    InterlockedDecrement(&g_media_threads);
     return 0;
 }
 
-/* No bloqueante en el hilo de UI: invalida la sesion, mata el Job Object y suelta la ref. */
-int32_t navaja_win32_video_close(void) {
-    ensure_vid_lock();
-    VideoSession *old = NULL;
-    EnterCriticalSection(&g_vid_lock);
-    old = g_active_session;
-    g_active_session = NULL;
-    if (old) {
-        old->stop = 1;
-        old->paused = 0;
-        session_kill_audio_locked(old);
-    }
-    if (g_vid_front) {
-        free(g_vid_front);
-        g_vid_front = NULL;
-    }
+static void video_reset_globals_locked(void) {
+    free(g_vid_front);
+    g_vid_front = NULL;
     g_vid_frame_bytes = 0;
     g_vid_w = 0;
     g_vid_h = 0;
@@ -1336,11 +2292,25 @@ int32_t navaja_win32_video_close(void) {
     g_vid_non_blank = 0;
     g_vid_eof = 0;
     g_vid_duration_ms = 0;
+    g_vid_pos_ms = 0;
     g_vid_codec[0] = '\0';
-    LeaveCriticalSection(&g_vid_lock);
+}
+
+/* No bloqueante en el hilo de UI: invalida la sesion, mata el Job Object y suelta la ref. */
+int32_t navaja_win32_video_close(void) {
+    ensure_media_lock();
+    EnterCriticalSection(&g_media_lock);
+    VideoSession *old = g_active_session;
+    g_active_session = NULL;
+    if (old) {
+        InterlockedExchange(&old->stop, 1);
+        if (old->aud) audio_request_stop(old->aud);
+    }
+    video_reset_globals_locked();
+    LeaveCriticalSection(&g_media_lock);
 
     if (old) {
-        if (old->resume_ev) SetEvent(old->resume_ev);
+        SetEvent(old->wake_ev);
         if (old->job) TerminateJobObject(old->job, 0);
         session_release(old);
     }
@@ -1348,82 +2318,62 @@ int32_t navaja_win32_video_close(void) {
 }
 
 int32_t navaja_win32_video_open(const uint8_t *path_utf8, size_t len, uint32_t max_w, uint32_t max_h, int32_t muted) {
-    if (!path_utf8 || len == 0) return 0;
     navaja_win32_video_close();
-
     VideoSession *s = (VideoSession *)calloc(1, sizeof(VideoSession));
     if (!s) return 0;
     s->refs = 1; /* referencia de g_active_session */
-    s->resume_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    s->wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     s->job = create_kill_job();
     s->max_w = (max_w >= 64 ? max_w : 960) & ~1u;
     s->max_h = (max_h >= 64 ? max_h : 540) & ~1u;
-    s->muted = muted ? 1 : 0;
-
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, NULL, 0);
-    if (wlen <= 0 || wlen >= 2048) {
+    if (!s->wake_ev || !copy_utf8_path(path_utf8, len, s->path, 2048)) {
         session_release(s);
         return 0;
     }
-    MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, s->path, wlen);
-    s->path[wlen] = L'\0';
+    if (!muted) s->aud = audio_session_start(s->path, 100, 0, 0, 0);
 
-    if (!s->muted) {
-        const wchar_t *ffplay = get_ffplay_exe();
-        if (ffplay) {
-            wchar_t acmd[4608];
-            _snwprintf_s(acmd, 4608, _TRUNCATE, L"\"%ls\" -hide_banner -loglevel error -nodisp -autoexit -vn \"%ls\"", ffplay, s->path);
-            STARTUPINFOW asi;
-            PROCESS_INFORMATION api;
-            ZeroMemory(&asi, sizeof(asi));
-            asi.cb = sizeof(asi);
-            asi.dwFlags = STARTF_USESHOWWINDOW;
-            asi.wShowWindow = SW_HIDE;
-            ZeroMemory(&api, sizeof(api));
-            if (CreateProcessW(ffplay, acmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &asi, &api)) {
-                CloseHandle(api.hThread);
-                if (s->job) AssignProcessToJobObject(s->job, api.hProcess);
-                s->aud_proc = api.hProcess;
-            }
-        }
-    }
-
-    EnterCriticalSection(&g_vid_lock);
+    EnterCriticalSection(&g_media_lock);
     g_active_session = s;
-    g_vid_seq = 0;
-    g_vid_last_polled = 0;
-    g_vid_eof = 0;
-    g_vid_non_blank = 0;
-    g_vid_duration_ms = 0;
     strncpy_s(g_vid_codec, sizeof(g_vid_codec), "video", _TRUNCATE);
-    g_vid_is_hevc = 0;
-    LeaveCriticalSection(&g_vid_lock);
+    LeaveCriticalSection(&g_media_lock);
 
     session_addref(s);
-    HANDLE vt = CreateThread(NULL, 0, video_master_thread, s, 0, NULL);
-    if (vt) {
-        CloseHandle(vt);
-    } else {
+    if (!start_media_thread(video_master_thread, s, THREAD_PRIORITY_NORMAL)) {
         session_release(s);
+        navaja_win32_video_close();
         return 0;
     }
     return 1;
 }
 
+static uint64_t video_position_locked(void) {
+    VideoSession *s = g_active_session;
+    if (s && s->seek_gen != s->done_gen) return (uint64_t)s->seek_ms;
+    return g_vid_pos_ms;
+}
+
+/* meta: ancho, alto, secuencia, hevc, reproduciendo, no_negro, fin, duration_ms
+ * y, si caben, pos_ms, hay_audio y silenciado. */
 int32_t navaja_win32_video_poll(uint8_t *out_rgba, size_t cap, uint64_t *meta_out, size_t meta_len) {
-    ensure_vid_lock();
+    ensure_media_lock();
     int32_t res = 0;
-    EnterCriticalSection(&g_vid_lock);
-    int paused = (g_active_session && g_active_session->paused) ? 1 : 0;
+    EnterCriticalSection(&g_media_lock);
+    VideoSession *s = g_active_session;
     if (meta_out && meta_len >= 8) {
         meta_out[0] = g_vid_w;
         meta_out[1] = g_vid_h;
         meta_out[2] = g_vid_seq;
         meta_out[3] = (uint64_t)g_vid_is_hevc;
-        meta_out[4] = (uint64_t)(paused ? 0 : 1);
+        meta_out[4] = (uint64_t)((s && (s->paused || g_vid_eof)) ? 0 : 1);
         meta_out[5] = (uint64_t)g_vid_non_blank;
         meta_out[6] = (uint64_t)g_vid_eof;
         meta_out[7] = g_vid_duration_ms;
+    }
+    if (meta_out && meta_len >= 11) {
+        AudioSession *a = s ? s->aud : NULL;
+        meta_out[8] = video_position_locked();
+        meta_out[9] = (uint64_t)(a && a->state == AUDIO_READY);
+        meta_out[10] = (uint64_t)(!a || a->gain_pct == 0);
     }
     if (!g_vid_front || g_vid_frame_bytes == 0) {
         res = -1;
@@ -1436,39 +2386,109 @@ int32_t navaja_win32_video_poll(uint8_t *out_rgba, size_t cap, uint64_t *meta_ou
             res = -2;
         }
     }
-    LeaveCriticalSection(&g_vid_lock);
+    LeaveCriticalSection(&g_media_lock);
     return res;
 }
 
-int32_t navaja_win32_video_toggle_pause(void) {
-    ensure_vid_lock();
-    int playing = 0;
-    EnterCriticalSection(&g_vid_lock);
+uint64_t navaja_win32_video_pos_ms(void) {
+    ensure_media_lock();
+    EnterCriticalSection(&g_media_lock);
+    uint64_t pos = video_position_locked();
+    LeaveCriticalSection(&g_media_lock);
+    return pos;
+}
+
+int32_t navaja_win32_video_seek(uint64_t pos_ms) {
+    ensure_media_lock();
+    int32_t ok = 0;
+    EnterCriticalSection(&g_media_lock);
     if (g_active_session) {
-        if (g_active_session->paused) {
-            g_active_session->paused = 0;
-            if (g_active_session->resume_ev) SetEvent(g_active_session->resume_ev);
-            playing = 1;
-        } else {
-            g_active_session->paused = 1;
-            if (g_active_session->resume_ev) ResetEvent(g_active_session->resume_ev);
-            session_kill_audio_locked(g_active_session);
-            playing = 0;
-        }
+        session_seek_locked(g_active_session, pos_ms);
+        ok = 1;
     }
-    LeaveCriticalSection(&g_vid_lock);
+    LeaveCriticalSection(&g_media_lock);
+    return ok;
+}
+
+int32_t navaja_win32_video_toggle_pause(void) {
+    ensure_media_lock();
+    int32_t playing = 0;
+    EnterCriticalSection(&g_media_lock);
+    VideoSession *s = g_active_session;
+    if (s) {
+        playing = (s->paused || g_vid_eof) ? 1 : 0;
+        if (playing && g_vid_eof) session_seek_locked(s, 0);
+        session_set_paused_locked(s, !playing);
+    }
+    LeaveCriticalSection(&g_media_lock);
     return playing;
 }
 
+/* Un video abierto en silencio no tiene sesion de audio: se crea al quitar el silencio. */
+int32_t navaja_win32_video_set_muted(int32_t muted) {
+    ensure_media_lock();
+    EnterCriticalSection(&g_media_lock);
+    VideoSession *s = g_active_session;
+    if (s) {
+        if (s->aud) {
+            InterlockedExchange(&s->aud->gain_pct, muted ? 0 : 100);
+        } else if (!muted) {
+            s->aud = audio_session_start(s->path, 100, s->paused || g_vid_eof, video_position_locked(), 0);
+        }
+    }
+    LeaveCriticalSection(&g_media_lock);
+    return muted ? 1 : 0;
+}
+
 int32_t navaja_win32_video_codec(uint8_t *out, size_t cap) {
-    ensure_vid_lock();
+    ensure_media_lock();
     if (!out || cap == 0) return 0;
     int32_t n = 0;
-    EnterCriticalSection(&g_vid_lock);
+    EnterCriticalSection(&g_media_lock);
     size_t len = strlen(g_vid_codec);
     if (len > cap) len = cap;
     if (len > 0) memcpy(out, g_vid_codec, len);
     n = (int32_t)len;
-    LeaveCriticalSection(&g_vid_lock);
+    LeaveCriticalSection(&g_media_lock);
     return n;
+}
+
+/* Al salir (ventana ya cerrada): cierra todo y da un margen acotado a los hilos para soltar MF/WASAPI. */
+int32_t navaja_win32_media_shutdown(void) {
+    navaja_win32_video_close();
+    navaja_win32_audio_close();
+    for (int i = 0; i < 150 && g_media_threads > 0; i++) Sleep(10);
+    if (g_media_threads > 0) return 0;
+    if (InterlockedExchange(&g_mf_kept, 0)) MFShutdown();
+    return 1;
+}
+
+/* =========================================================================
+ * Papelera reversible (nunca borra de forma permanente sin avisar)
+ * ========================================================================= */
+
+int32_t navaja_win32_trash_file(const uint8_t *path_utf8, size_t len) {
+    wchar_t raw[2048];
+    wchar_t full[2050];
+    if (!copy_utf8_path(path_utf8, len, raw, 2048)) return 0;
+    DWORD n = GetFullPathNameW(raw, 2048, full, NULL);
+    if (n == 0 || n >= 2048) return 0;
+    full[n] = L'\0';
+    full[n + 1] = L'\0'; /* pFrom es una lista: exige doble terminador */
+    DWORD attrs = GetFileAttributesW(full);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+
+    /* Las unidades de red y extraibles pueden no tener Papelera: ahi FOF_ALLOWUNDO borraria de verdad. */
+    wchar_t root[MAX_PATH];
+    if (!GetVolumePathNameW(full, root, MAX_PATH) || GetDriveTypeW(root) != DRIVE_FIXED) return 0;
+
+    SHFILEOPSTRUCTW op;
+    ZeroMemory(&op, sizeof(op));
+    op.hwnd = g_hwnd;
+    op.wFunc = FO_DELETE;
+    op.pFrom = full;
+    /* WANTNUKEWARNING: si no cabe en la Papelera, Windows pregunta en vez de destruirlo. */
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING;
+    if (SHFileOperationW(&op) != 0 || op.fAnyOperationsAborted) return 0;
+    return GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES ? 1 : 0;
 }

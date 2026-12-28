@@ -5,7 +5,7 @@
 /// y bandeja en el mismo HWND.
 Package {
     name: "navaja.ui_spike"
-    version: "0.6.0"
+    version: "0.7.0"
     src: "."
     entry: "navaja.ui_spike.main"
     caps: [.Env, .Fs, .Scheduler, .Stdio]

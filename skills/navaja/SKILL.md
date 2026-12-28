@@ -13,13 +13,13 @@ Exit code `0` = success, `1` = runtime error, `2` = invalid usage.
 
 ```powershell
 # Parallel single-pass folder x-ray (counts/bytes by family, cloud_only_files, top heaviest)
-navaja-blood mapa "C:\Users\migue\Downloads" --top 15 --json
+navaja-blood mapa "$env:USERPROFILE\Downloads" --top 15 --json
 
 # 3-phase exact duplicate finder skipping OneDrive CLOUD_ONLY (size -> 4 KB prefix -> BLAKE3)
-navaja-blood duplicados "C:\Users\migue\Downloads" --min-kb 10 --json
+navaja-blood duplicados "$env:USERPROFILE\Downloads" --min-kb 10 --json
 
 # Fast buffered listing & parallel work-stealing recursive search
-navaja-blood ls "C:\Users\migue\Downloads"
+navaja-blood ls "$env:USERPROFILE\Downloads"
 navaja-blood buscar "C:\Proyectos" "*factura*.pdf"
 
 # Collision-safe file organization (preview with --simular first!)

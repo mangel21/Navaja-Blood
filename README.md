@@ -6,6 +6,17 @@ Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades expl
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería completo, las capacidades verificadas de Blood `v0.0.25`, las brechas reales en Windows y la hoja de ruta por fases.
 
+## Novedades en v0.7 (audio WASAPI nativo sin `ffplay`, salto real, visor de audio y Papelera)
+
+- **Audio nativo (`ui_spike/win32_bridge.c`):** `IMFSourceReader` (PCM) + WASAPI compartido. `ffplay.exe` desaparece por completo; `ffmpeg` queda solo como fallback de imagen para HEVC/MKV/WebM.
+- **Vídeo sincronizado con el audio:** `IAudioClock` es el reloj maestro (QPC si no hay audio). Pausa y reanudación conjuntas, salto exacto con `navaja_win32_video_seek` y posición en `meta_out[8]` / `navaja_win32_video_pos_ms`. Media Foundation entrega ahora NV12 (1,2 ms por fotograma 720p frente a 13,3 ms pidiendo RGB32).
+- **Visor de audio:** onda de 240 barras, pistas vecinas (`←`/`→`), ±5 s (`Mayús`+`←`/`→`), `Espacio`, `+`/`-`/`M`. Formatos: los que tenga Windows (verificados MP3, WAV, M4A, AAC, FLAC y WMA). En esta máquina OGG y Opus no tienen códec y el visor lo avisa.
+- **Visor de vídeo:** barra de progreso para pulsar o arrastrar, tiempos, `Espacio`, `←`/`→` ±5 s y `M`. `RePág`/`AvPág` cambian de archivo en los tres visores.
+- **Visor de fotos:** vecinas con `←`/`→` (salta las `CLOUD_ONLY` sin descargarlas), zoom hacia el cursor (`+`/`-`/`0` y rueda, arrastrar para moverse), giro en pantalla (`R`) y `Supr` a la Papelera.
+- **Papelera (`navaja_win32_trash_file`):** `SHFileOperationW` con `FOF_ALLOWUNDO`. Rechaza carpetas y unidades que no sean discos fijos, y si el archivo no cabe en la Papelera, Windows pregunta en vez de borrarlo. Mantener `Supr` pulsada solo borra una foto.
+- Al salir del visor u ocultar en la bandeja, la reproducción se pausa. El *rail* muestra «Visor» para volver.
+- **Arranque frente a v0.6 (7 pasadas alternas, máquina con otra carga):** H.264 726 ms frente a 778 ms; JPEG 759 ms frente a 777 ms (medianas).
+
 ## Novedades en v0.6 (reproductor Windows Media Foundation nativo sin `ffmpeg`, Job Objects y endurecimiento Win32/COM)
 
 - **Reproductor continuo de vídeo sobre Windows Media Foundation (`ui_spike/win32_bridge.c`):** decodifica H.264 en proceso con `IMFSourceReader` (cero subprocesos `ffmpeg.exe`, cero DLL externas de terceros), maneja `CURRENTMEDIATYPECHANGED` (sin deformación en anchos no múltiplos de 16 como 854×480), aplica `MF_MT_VIDEO_ROTATION` (90°/180°/270° en vídeos de móvil), desbloquea siempre `IMFMediaBuffer` y cae automáticamente al pipe RGBA de `ffmpeg` para HEVC/MKV/WebM.
@@ -66,10 +77,10 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 - **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto thin`.
 - `blood check`: **OK** en todo el workspace.
 - `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
-- `blood test`: **25/25 pruebas en verde** (20 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 5 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` y lista virtualizada de 2.000 filas sobre los 4 temas).
+- `blood test`: **30/30 pruebas en verde** (20 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 10 pruebas deterministas de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` lista virtualizada de 2.000 filas sobre los 4 temas, vecinos, giro, zoom y modos audio/vídeo del visor).
 - **Binarios compilados (`--release --opt 3 --lto thin`):**
   - `navaja-blood.exe`: **2,27 MiB** (2.380.288 bytes, CLI nativa con `FindFirstFileExW` en un pase, protección contra bucles de enlaces y OneDrive `CLOUD_ONLY`).
-  - `ui_spike/navaja-blood-ui.exe`: **3,46 MiB** (3.629.568 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation nativo, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
+  - `ui_spike/navaja-blood-ui.exe`: **3,54 MiB** (3.706.880 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation + WASAPI nativos, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
 - **Benchmarks gráficos v0.6 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
   - Proceso creado: **22,6 ms** (pico 27,5 ms).
   - Ventana principal · entrada disponible / todo montado: **570,0 ms** (pico 580,5) / **589,0 ms** (pico 622,9) · desde lanzador `ShellExecuteExW`: **599,2 ms** / **626,0 ms** (vs 2.640 ms Python).

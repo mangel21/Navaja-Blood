@@ -1,9 +1,10 @@
-/// Aplicacion de escritorio nativa de Navaja v0.4 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
+/// Aplicacion de escritorio nativa de Navaja v0.7 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
 /// - Sin consola adjunta (`-Wl,/SUBSYSTEM:WINDOWS` en `package.blood`).
 /// - Primer `Present` real inmediato antes de escanear la carpeta inicial (`entrada disponible`).
 /// - Barra superior fija de 34 pt logicos reservada desde el primer fotograma (0 salto a 150 % DPI).
 /// - Arrastre nativo `WM_DROPFILES` activo desde el primer fotograma (conservando `ñ` y tildes).
 /// - Visor GPU D3D12 con orientacion EXIF y proteccion OneDrive `CLOUD_ONLY`.
+/// - Fotos (vecinas, zoom, giro, Papelera), video y audio nativos con Media Foundation + WASAPI.
 /// - Mismo `HWND` al cambiar vistas, pantalla completa (F11) y bandeja del sistema, mas segundo visor.
 namespace navaja.ui_spike
 
@@ -34,6 +35,19 @@ extern service Win32Bridge {
     fn video_toggle_pause() -> i32 = "navaja_win32_video_toggle_pause"
     fn video_close() -> i32 = "navaja_win32_video_close"
     fn video_codec(mut out: [u8]) -> i32 = "navaja_win32_video_codec"
+    fn video_seek(pos_ms: u64) -> i32 = "navaja_win32_video_seek"
+    fn video_pos_ms() -> u64 = "navaja_win32_video_pos_ms"
+    fn video_set_muted(muted: i32) -> i32 = "navaja_win32_video_set_muted"
+    fn audio_open(path_utf8: [u8], volume_pct: u32) -> i32 = "navaja_win32_audio_open"
+    fn audio_poll(mut meta_out: [u64]) -> i32 = "navaja_win32_audio_poll"
+    fn audio_toggle_pause() -> i32 = "navaja_win32_audio_toggle_pause"
+    fn audio_seek(pos_ms: u64) -> i32 = "navaja_win32_audio_seek"
+    fn audio_set_volume(volume_pct: u32) -> i32 = "navaja_win32_audio_set_volume"
+    fn audio_peaks(mut out: [u8]) -> i32 = "navaja_win32_audio_peaks"
+    fn audio_close() -> i32 = "navaja_win32_audio_close"
+    fn media_shutdown() -> i32 = "navaja_win32_media_shutdown"
+    fn trash_file(path_utf8: [u8]) -> i32 = "navaja_win32_trash_file"
+    fn key_repeat() -> i32 = "navaja_win32_key_repeat"
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +165,11 @@ priv const VIEW_VIEWER: u64 = 3u64
 pub const TOPBAR_H: f32 = 34.0
 priv const FILE_ROW_H: f32 = 38.0
 priv const VLIST_WINDOW_ROWS: u64 = 36u64
+/// Barras de la forma de onda (`AUDIO_PEAKS` en `win32_bridge.c`; un lienzo admite 256 trazos).
+priv const WAVE_BARS: u64 = 240u64
+priv const SKIP_MS: u64 = 5000u64
+priv const ZOOM_STEP: f32 = 1.25
+priv const ZOOM_MAX: f32 = 32.0
 
 @derive(Eq)
 enum Msg {
@@ -164,7 +183,25 @@ enum Msg {
     OpenSecondViewer
     ShowToolsFromViewer
     OpenInViewer(str)
-    ToggleVideoPause
+    TogglePause
+    StepSibling(bool)
+    SkipBack
+    SkipForward
+    ScrubStart(f32)
+    ScrubMove(f32)
+    ScrubEnd
+    ToggleMute
+    VolumeUp
+    VolumeDown
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    SetZoom(f32, f32, f32)
+    PanStart(f32, f32)
+    PanTo(f32, f32, f32, f32)
+    PanEnd
+    RotatePhoto
+    TrashPhoto
     HandleDroppedPaths(Vec<str>)
     FocusDeepSearch
     // Pestanas y explorador
@@ -279,13 +316,35 @@ priv struct ViewerState {
     size_bytes: u64 = 0u64
     cloud_only: bool = false
     is_video: bool = false
-    video_playing: bool = false
+    playing: bool = false
     video_codec: str = ""
     video_is_hevc: bool = false
     video_frame_verified: bool = false
     video_first_marked: bool = false
     video_frames: u64 = 0u64
     image_id: ui.ImageId = ui.ImageId.none()
+    // Foto: pixeles ya orientados (para girar sin releer), zoom y punto fijo del zoom
+    pixels: Option<image.Image> = .None
+    rotation: u64 = 0u64
+    zoom: f32 = 1.0
+    anchor_x: f32 = 0.5
+    anchor_y: f32 = 0.5
+    panning: bool = false
+    pan_x: f32 = 0.0
+    pan_y: f32 = 0.0
+    // Video y audio
+    is_audio: bool = false
+    pos_ms: u64 = 0u64
+    dur_ms: u64 = 0u64
+    scrubbing: bool = false
+    sample_rate: u64 = 0u64
+    channels: u64 = 0u64
+    peaks: Vec<u8> = []
+    // Archivos de la misma familia en la carpeta
+    siblings: Vec<str> = []
+    siblings_key: str = ""
+    sibling_ix: Option<u64> = .None
+    siblings_ready: bool = false
     error: str = ""
 }
 
@@ -304,7 +363,14 @@ priv struct State {
     muted: bool = false
     want_toggle_fullscreen: bool = false
     want_toggle_tray: bool = false
-    want_toggle_video_pause: bool = false
+    want_toggle_pause: bool = false
+    want_step: Option<bool> = .None
+    want_seek: Option<u64> = .None
+    want_volume: bool = false
+    want_rotate: bool = false
+    want_trash: bool = false
+    files_stale: bool = false
+    volume: u64 = 80u64
     want_spawn_viewer: str = ""
     pending_viewer_path: str = ""
     // Visor GPU
@@ -453,6 +519,116 @@ priv fn format_file_op_error(e: navaja.FileOpError) -> str {
         .NotAFile { .. } => "Solo se pueden eliminar archivos regulares"
         .Io { kind, .. } => "Error de archivo (${kind})"
     }
+}
+
+priv fn viewer_openable(family: Option<navaja.Kind>) -> bool {
+    family == .Some(.Image) || family == .Some(.Video) || family == .Some(.Audio)
+}
+
+/// `m:ss`, o `h:mm:ss` a partir de una hora.
+priv fn fmt_clock(ms: u64) -> str {
+    let total = ms / 1000u64
+    let sec = total % 60u64
+    let min = (total / 60u64) % 60u64
+    let hours = total / 3600u64
+    let ss = if sec < 10u64 { "0${sec}" } else { "${sec}" }
+    if hours == 0u64 { return "${min}:${ss}" }
+    let mm = if min < 10u64 { "0${min}" } else { "${min}" }
+    "${hours}:${mm}:${ss}"
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn clamp_zoom(z: f32) -> f32 {
+    if z < 1.0 { 1.0 } else if z > ZOOM_MAX { ZOOM_MAX } else { z }
+}
+
+/// Ancla del zoom en un eje, limitada para que la foto ampliada nunca deje hueco a un lado.
+priv fn clamp_anchor(anchor: f32, zoom: f32, base: f32, stage: f32) -> f32 {
+    if zoom * base <= stage || zoom <= 1.0 { return 0.5 }
+    let margin = (stage - base) / 2.0 / ((zoom - 1.0) * base)
+    if margin >= 0.5 { return 0.5 }
+    if anchor < margin { margin } else if anchor > 1.0 - margin { 1.0 - margin } else { anchor }
+}
+
+/// Nueva ancla para pasar de `z0` a `z1` sin mover el punto de la foto que esta en `cursor`
+/// (fraccion de la caja sin ampliar).
+priv fn zoom_anchor(anchor: f32, z0: f32, z1: f32, cursor: f32) -> f32 {
+    if z1 <= 1.0 { return 0.5 }
+    let point = anchor + (cursor - anchor) / z0
+    (point * z1 - cursor) / (z1 - 1.0)
+}
+
+priv fn seek_target(frac: f32, dur_ms: u64) -> u64 {
+    (clamp01(frac) * dur_ms.to_f32()).to_u64()
+}
+
+priv fn find_sibling(siblings: [str], path: str) -> Option<u64> {
+    let want = navaja.ascii_lower(leaf_name(path))
+    for i in 0..siblings.len() {
+        if navaja.ascii_lower(leaf_name(siblings[i])) == want { return .Some(i) }
+    }
+    .None
+}
+
+/// Vecino mas cercano que no este bloqueado (solo en la nube o ya borrado); sin dar la vuelta.
+priv fn pick_neighbor(siblings: [str], current: Option<u64>, forward: bool, blocked: |str| -> bool) -> Option<u64> {
+    let n = siblings.len()
+    if forward {
+        let first = match current {
+            .Some(ix) => ix + 1u64
+            .None => 0u64
+        }
+        for i in first..n {
+            if !blocked(siblings[i]) { return .Some(i) }
+        }
+        return .None
+    }
+    let .Some(ix) = current else { return .None }
+    while ix > 0u64 {
+        ix -= 1u64
+        if !blocked(siblings[ix]) { return .Some(ix) }
+    }
+    .None
+}
+
+/// Une carpeta y nombre con el separador que ya usa la carpeta.
+priv fn join_like(dir: str, name: str) -> str {
+    let bytes: [u8] = dir
+    let n = bytes.len()
+    if n > 0u64 && (bytes[n - 1u64] == '\\' || bytes[n - 1u64] == '/') { return "${dir}${name}" }
+    for i in 0..n {
+        if bytes[i] == '\\' { return "${dir}\\${name}" }
+    }
+    "${dir}/${name}"
+}
+
+/// Reune los archivos de la misma familia en la carpeta del visor (una vez por carpeta y familia).
+priv fn refresh_siblings(mut s: State) needs { std.sys.Fs } {
+    let family = navaja.kind_of(s.viewer.path)
+    let dir = navaja.parent_dir_of(s.viewer.path)
+    let slug = match family {
+        .Some(k) => k.slug()
+        .None => ""
+    }
+    let key = "${dir}|${slug}"
+    if key != s.viewer.siblings_key {
+        let out: Vec<str> = []
+        if viewer_openable(family) {
+            let listed: Vec<navaja.ListedEntry> = try { navaja.list_dir(dir, false)? } catch {
+                std.sys.IoError { .. } => []
+            }
+            for e in listed {
+                if e.family == family { out.push(join_like(dir, e.name)) }
+            }
+        }
+        s.viewer.siblings = move out
+        s.viewer.siblings_key = move key
+    }
+    s.viewer.sibling_ix = find_sibling(s.viewer.siblings, s.viewer.path)
+    s.viewer.siblings_ready = true
 }
 
 priv fn set_toast(mut s: State, msg: str, is_err: bool) {
@@ -806,6 +982,7 @@ priv fn fast_initial_state(open_path: Option<str>, preload_tray: bool) -> State 
 priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs { std.sys.Fs, ui.WindowHost, Win32Bridge } {
     let p_bytes: [u8] = path
     let _ = Win32Bridge.video_close()
+    let _ = Win32Bridge.audio_close()
     if !s.viewer.image_id.is_none() {
         sh.release_image(s.viewer.image_id)
         s.viewer.image_id = ui.ImageId.none()
@@ -815,7 +992,7 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
     s.viewer.error = ""
     s.viewer.cloud_only = false
     s.viewer.is_video = false
-    s.viewer.video_playing = false
+    s.viewer.playing = false
     s.viewer.video_codec = ""
     s.viewer.video_is_hevc = false
     s.viewer.video_frame_verified = false
@@ -823,6 +1000,22 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
     s.viewer.video_frames = 0u64
     s.viewer.width = 0u32
     s.viewer.height = 0u32
+    s.viewer.pixels = .None
+    s.viewer.rotation = 0u64
+    s.viewer.zoom = 1.0
+    s.viewer.anchor_x = 0.5
+    s.viewer.anchor_y = 0.5
+    s.viewer.panning = false
+    s.viewer.is_audio = false
+    s.viewer.pos_ms = 0u64
+    s.viewer.dur_ms = 0u64
+    s.viewer.scrubbing = false
+    s.viewer.sample_rate = 0u64
+    s.viewer.channels = 0u64
+    s.viewer.peaks.clear()
+    s.viewer.sibling_ix = .None
+    s.viewer.siblings_ready = false
+    s.want_seek = .None
 
     if Win32Bridge.is_cloud_only(p_bytes) != 0 {
         s.viewer.cloud_only = true
@@ -847,11 +1040,11 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
         let muted_flag: i32 = if s.muted { 1 } else { 0 }
         let ok = Win32Bridge.video_open(p_bytes, 960u32, 540u32, muted_flag)
         if ok == 0 {
-            s.viewer.error = "No se pudo iniciar la decodificación de vídeo (requiere ffmpeg en PATH)."
+            s.viewer.error = "No se pudo iniciar la decodificación de vídeo ."
             return
         }
         s.viewer.is_video = true
-        s.viewer.video_playing = true
+        s.viewer.playing = true
         let cbuf: [u8; 32] = [0u8; 32]
         let cn = Win32Bridge.video_codec(mut cbuf)
         if cn > 0 {
@@ -863,6 +1056,16 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
             s.viewer.video_codec = "video"
         }
         s.viewer.video_is_hevc = s.viewer.video_codec == "hevc" || s.viewer.video_codec == "h265"
+        return
+    }
+
+    if navaja.kind_of(path) == .Some(.Audio) {
+        s.viewer.is_audio = true
+        if Win32Bridge.audio_open(p_bytes, effective_volume(s)) == 0 {
+            s.viewer.error = "No se pudo iniciar la reproducción de audio."
+            return
+        }
+        s.viewer.playing = true
         return
     }
 
@@ -883,6 +1086,70 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
     s.viewer.height = img.h
     s.viewer.orientation = orient
     s.viewer.image_id = sh.upload_image(img.pixels, img.w.to_u64(), img.h.to_u64())
+    s.viewer.pixels = .Some(move img)
+}
+
+priv fn effective_volume(s: State) -> u32 {
+    if s.muted { 0u32 } else { s.volume.to_u32() }
+}
+
+/// Pasa al vecino indicado saltando los archivos solo en la nube (sin descargarlos) y los borrados.
+priv fn step_sibling_live(mut s: State, mut sh: ui.Window, forward: bool) needs { std.sys.Fs, ui.WindowHost, Win32Bridge } {
+    refresh_siblings(mut s)
+    let next = pick_neighbor(s.viewer.siblings, s.viewer.sibling_ix, forward, { p: str => sibling_blocked(p) })
+    let .Some(ix) = next else {
+        set_toast(mut s, if forward { "Es el último de la carpeta" } else { "Es el primero de la carpeta" }, false)
+        return
+    }
+    let target = s.viewer.siblings[ix].clone()
+    load_viewer_media_live(mut s, mut sh, target)
+    s.viewer.sibling_ix = .Some(ix)
+}
+
+priv fn sibling_blocked(path: str) -> bool needs { std.sys.Fs, Win32Bridge } {
+    let pb: [u8] = path
+    if Win32Bridge.is_cloud_only(pb) != 0 { return true }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    !exists
+}
+
+/// Envia la foto a la Papelera y ensena la siguiente (o la anterior si era la ultima).
+priv fn trash_photo_live(mut s: State, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost, Win32Bridge } {
+    refresh_siblings(mut s)
+    let doomed = s.viewer.path.clone()
+    let after = pick_neighbor(s.viewer.siblings, s.viewer.sibling_ix, true, { p: str => sibling_blocked(p) })
+    let next_ix = if after is .Some(_) { after } else {
+        pick_neighbor(s.viewer.siblings, s.viewer.sibling_ix, false, { p: str => sibling_blocked(p) })
+    }
+    let db: [u8] = doomed
+    if Win32Bridge.trash_file(db) == 0 {
+        set_toast(mut s, "No se pudo enviar a la Papelera", true)
+        return
+    }
+    s.viewer.siblings_key = ""
+    s.files_stale = true
+    if next_ix is .Some(ix) {
+        let target = s.viewer.siblings[ix].clone()
+        load_viewer_media_live(mut s, mut sh, target)
+    } else {
+        if !s.viewer.image_id.is_none() { sh.release_image(s.viewer.image_id) }
+        s.viewer = ViewerState { error: "No quedan más fotos en esta carpeta." }
+    }
+    set_toast(mut s, "En la Papelera: ${leaf_name(doomed)}", false)
+}
+
+/// Gira 90 grados a la derecha solo en pantalla: el archivo no se toca.
+priv fn rotate_photo_live(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    let taken = move s.viewer.pixels
+    s.viewer.pixels = .None
+    let .Some(img) = move taken else { return }
+    let turned = navaja.apply_exif_orientation(move img, 6u8)
+    if !s.viewer.image_id.is_none() { sh.release_image(s.viewer.image_id) }
+    s.viewer.width = turned.w
+    s.viewer.height = turned.h
+    s.viewer.image_id = sh.upload_image(turned.pixels, turned.w.to_u64(), turned.h.to_u64())
+    s.viewer.pixels = .Some(move turned)
+    s.viewer.rotation = (s.viewer.rotation + 90u64) % 360u64
 }
 
 // ---------------------------------------------------------------------------
@@ -894,6 +1161,8 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
     s.toast_error = false
     ensure_tab(mut s)
     let t = s.active_tab
+    let was_viewer = s.view == VIEW_VIEWER
+    let has_media = s.viewer.is_video || s.viewer.is_audio
 
     match move msg {
         .ToggleRail => s.rail_collapsed = !s.rail_collapsed
@@ -934,10 +1203,81 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.viewer.path = path.clone()
             s.viewer.name = leaf_name(path)
         }
-        .ToggleVideoPause => {
-            if s.view == VIEW_VIEWER && s.viewer.is_video {
-                s.want_toggle_video_pause = true
+        .TogglePause => {
+            if s.view == VIEW_VIEWER && has_media { s.want_toggle_pause = true }
+        }
+        .StepSibling(forward) => {
+            if s.view == VIEW_VIEWER && !s.viewer.path.is_empty() { s.want_step = .Some(forward) }
+        }
+        .SkipBack => {
+            if has_media {
+                s.viewer.pos_ms = if s.viewer.pos_ms > SKIP_MS { s.viewer.pos_ms - SKIP_MS } else { 0u64 }
+                s.want_seek = .Some(s.viewer.pos_ms)
             }
+        }
+        .SkipForward => {
+            if has_media {
+                let target = s.viewer.pos_ms + SKIP_MS
+                s.viewer.pos_ms = if target < s.viewer.dur_ms { target } else { s.viewer.dur_ms }
+                s.want_seek = .Some(s.viewer.pos_ms)
+            }
+        }
+        .ScrubStart(frac) => {
+            if has_media && s.viewer.dur_ms > 0u64 {
+                s.viewer.scrubbing = true
+                s.viewer.pos_ms = seek_target(frac, s.viewer.dur_ms)
+                s.want_seek = .Some(s.viewer.pos_ms)
+            }
+        }
+        .ScrubMove(frac) => {
+            if s.viewer.scrubbing {
+                s.viewer.pos_ms = seek_target(frac, s.viewer.dur_ms)
+                s.want_seek = .Some(s.viewer.pos_ms)
+            }
+        }
+        .ScrubEnd => s.viewer.scrubbing = false
+        .ToggleMute => {
+            s.muted = !s.muted
+            s.want_volume = true
+        }
+        .VolumeUp => {
+            s.volume = if s.volume >= 95u64 { 100u64 } else { s.volume + 5u64 }
+            s.muted = false
+            s.want_volume = true
+        }
+        .VolumeDown => {
+            s.volume = if s.volume <= 5u64 { 0u64 } else { s.volume - 5u64 }
+            s.want_volume = true
+        }
+        .ZoomIn => s.viewer.zoom = clamp_zoom(s.viewer.zoom * ZOOM_STEP)
+        .ZoomOut => s.viewer.zoom = clamp_zoom(s.viewer.zoom / ZOOM_STEP)
+        .ZoomReset => {
+            s.viewer.zoom = 1.0
+            s.viewer.anchor_x = 0.5
+            s.viewer.anchor_y = 0.5
+        }
+        .SetZoom(z, ax, ay) => {
+            s.viewer.zoom = clamp_zoom(z)
+            s.viewer.anchor_x = clamp01(ax)
+            s.viewer.anchor_y = clamp01(ay)
+        }
+        .PanStart(x, y) => {
+            s.viewer.panning = true
+            s.viewer.pan_x = x
+            s.viewer.pan_y = y
+        }
+        .PanTo(ax, ay, x, y) => {
+            s.viewer.anchor_x = clamp01(ax)
+            s.viewer.anchor_y = clamp01(ay)
+            s.viewer.pan_x = x
+            s.viewer.pan_y = y
+        }
+        .PanEnd => s.viewer.panning = false
+        .RotatePhoto => {
+            if s.view == VIEW_VIEWER && s.viewer.pixels is .Some(_) { s.want_rotate = true }
+        }
+        .TrashPhoto => {
+            if s.view == VIEW_VIEWER && s.viewer.pixels is .Some(_) { s.want_trash = true }
         }
         .HandleDroppedPaths(paths) => {
             if !paths.is_empty() {
@@ -1103,7 +1443,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 if same && s.tabs[t].entries[ix].kind is .Dir {
                     let next_dir = s.tabs[t].entries[ix].path.clone()
                     load_dir_in_tab(mut s, t, next_dir)
-                } else if same && (s.tabs[t].entries[ix].family == .Some(.Image) || s.tabs[t].entries[ix].family == .Some(.Video)) {
+                } else if same && viewer_openable(s.tabs[t].entries[ix].family) {
                     let img_path = s.tabs[t].entries[ix].path.clone()
                     s.view = VIEW_VIEWER
                     s.pending_viewer_path = img_path.clone()
@@ -1137,7 +1477,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     if s.tabs[t].entries[ix].kind is .Dir {
                         let next_dir = s.tabs[t].entries[ix].path.clone()
                         load_dir_in_tab(mut s, t, next_dir)
-                    } else if s.tabs[t].entries[ix].family == .Some(.Image) || s.tabs[t].entries[ix].family == .Some(.Video) {
+                    } else if viewer_openable(s.tabs[t].entries[ix].family) {
                         let img_path = s.tabs[t].entries[ix].path.clone()
                         s.view = VIEW_VIEWER
                         s.pending_viewer_path = img_path.clone()
@@ -1688,6 +2028,8 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             }
         }
     }
+    // Fuera del visor no hay controles: que no quede nada sonando
+    if was_viewer && s.view != VIEW_VIEWER && has_media && s.viewer.playing { s.want_toggle_pause = true }
     move cmds
 }
 
@@ -1868,18 +2210,16 @@ priv fn draw_topbar(s: State, st: Styles, mut v: ui.View<Msg>) {
         v.text("tb_title", title_text, st.nav_active_txt)
         if s.view == VIEW_VIEWER && s.viewer.is_video {
             let tag = if s.viewer.video_is_hevc { "HEVC (D3D12)" } else { "${s.viewer.video_codec} (D3D12)" }
-            let state_lbl = if s.viewer.video_playing { "Reproduciendo" } else { "Pausa" }
+            let state_lbl = if s.viewer.playing { "Reproduciendo" } else { "Pausa" }
             v.text("tb_meta", "${s.viewer.width}×${s.viewer.height} · ${tag} · ${state_lbl}", st.meta)
+        } else if s.view == VIEW_VIEWER && s.viewer.is_audio && s.viewer.error.is_empty() {
+            v.text("tb_meta", "WASAPI · ${if s.viewer.playing { "Reproduciendo" } else { "Pausa" }}", st.meta)
         } else if s.view == VIEW_VIEWER && s.viewer.width > 0u32 {
             v.text("tb_meta", "${s.viewer.width}×${s.viewer.height} · EXIF ${s.viewer.orientation}", st.meta)
         } else if s.view == VIEW_VIEWER && s.viewer.cloud_only {
             v.text("tb_cloud", "OneDrive CLOUD_ONLY", st.err)
         }
         v.space()
-        if s.view == VIEW_VIEWER && s.viewer.is_video {
-            let p_lbl = if s.viewer.video_playing { "Pausar" } else { "Reanudar" }
-            v.button_box("tb_vpause", p_lbl, .Hug, .Fixed(24.0), st.btn_sec, .ToggleVideoPause)
-        }
         if s.viewer_only {
             v.button_box("tb_tools", "Herramientas", .Hug, .Fixed(24.0), st.btn_sec, .ShowToolsFromViewer)
         }
@@ -1922,6 +2262,15 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
             v.text("lbl", if s.rail_collapsed { "PD" } else { "PDF (${s.pdf_queue.len()})" }, pdf_txt)
         }
 
+        if !s.viewer.path.is_empty() {
+            let vw_box = if s.view == VIEW_VIEWER { st.nav_active_box } else { st.nav_idle_box }
+            let vw_txt = if s.view == VIEW_VIEWER { st.nav_active_txt } else { st.nav_idle_txt }
+            v.row("nav_viewer", ui.Box { h: .Fixed(32.0), align: .Center, style: vw_box }) { mut v =>
+                v.on_click(.SelectView(VIEW_VIEWER))
+                v.text("lbl", if s.rail_collapsed { "VI" } else { "Visor" }, vw_txt)
+            }
+        }
+
         if !s.rail_collapsed && !s.home_dir.is_empty() {
             v.rect("places_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
             v.text("places_hdr", "Lugares", st.meta)
@@ -1960,34 +2309,301 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("engine_tag", "Navaja v0.6 · D3D12", st.meta)
+            v.text("engine_tag", "Navaja v0.7 · D3D12", st.meta)
         }
     }
 }
 
-priv fn draw_viewer_center(s: State, st: Styles, mut v: ui.View<Msg>) {
-    v.col("viewer_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+/// Hueco util del visor: ventana menos rail, barra fija de 34 pt y margenes de `center`.
+priv fn viewer_area(s: State, vw: f32, vh: f32) -> ui.Size {
+    let rail: f32 = if s.viewer_only { 0.0 } else if s.rail_collapsed { 63.0 } else { 209.0 }
+    let w = vw - rail - 40.0
+    let h = vh - TOPBAR_H - 1.0 - 28.0
+    ui.Size { w: if w < 160.0 { 160.0 } else { w }, h: if h < 160.0 { 160.0 } else { h } }
+}
+
+priv fn draw_viewer_center(s: State, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    let area = viewer_area(s, v.width(), v.height())
+    v.col("viewer_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
         if s.viewer.cloud_only {
+            v.space()
             v.text("cloud_hdr", "ONEDRIVE · SOLO EN LA NUBE (CLOUD_ONLY)", st.err)
             v.text("cloud_msg", s.viewer.error, st.sub)
+            v.space()
+            draw_step_controls(s, st, mut v)
         } else if !s.viewer.error.is_empty() {
+            v.space()
             v.text("v_err", s.viewer.error, st.err)
+            v.space()
+            if !s.viewer.path.is_empty() { draw_step_controls(s, st, mut v) }
+        } else if s.viewer.is_audio {
+            draw_audio_player(s, p, st, area, mut v)
+        } else if s.viewer.is_video {
+            draw_video_player(s, p, st, area, mut v)
         } else if !s.viewer.image_id.is_none() && s.viewer.width > 0u32 && s.viewer.height > 0u32 {
-            // Ajustar manteniendo proporcion dentro del area util bajo la barra fija de 34 pt
-            let max_w: f32 = 960.0
-            let max_h: f32 = 600.0
-            let iw = s.viewer.width.to_f32()
-            let ih = s.viewer.height.to_f32()
-            let scale_w = max_w / iw
-            let scale_h = max_h / ih
-            let sc = if scale_w < scale_h { scale_w } else { scale_h }
-            let eff = if sc > 1.0 { 1.0 } else { sc }
-            v.image("photo", ui.Size { w: iw * eff, h: ih * eff }, s.viewer.image_id)
+            draw_photo(s, st, area, mut v)
         } else {
+            v.space()
             v.text("loading", "Cargando vista previa…", st.sub)
+            v.space()
         }
+        // El aviso ocupa la linea de la ruta para no mover el resto
+        if s.toast.is_empty() {
+            v.text("v_path", s.viewer.path, st.meta)
+        } else {
+            v.text("v_toast", s.toast, if s.toast_error { st.err } else { st.ok })
+        }
+    }
+}
+
+priv fn sibling_label(s: State) -> str {
+    match s.viewer.sibling_ix {
+        .Some(ix) => "${ix + 1u64} de ${s.viewer.siblings.len()}"
+        .None => ""
+    }
+}
+
+priv fn draw_step_controls(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.row("step_row", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("prev", "‹ Anterior", .Hug, .Fixed(28.0), st.btn_sec, .StepSibling(false))
+        v.text("count", sibling_label(s), st.meta)
+        v.button_box("next", "Siguiente ›", .Hug, .Fixed(28.0), st.btn_sec, .StepSibling(true))
+    }
+}
+
+priv fn draw_photo(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let stage_w = area.w
+    let stage_h = area.h - 28.0 - 24.0 - 16.0
+    let iw = s.viewer.width.to_f32()
+    let ih = s.viewer.height.to_f32()
+    let scale_w = stage_w / iw
+    let scale_h = stage_h / ih
+    let fit = if scale_w < scale_h { scale_w } else { scale_h }
+    let eff = if fit > 1.0 { 1.0 } else { fit }
+    let bw = iw * eff
+    let bh = ih * eff
+    let left = (stage_w - bw) / 2.0
+    let top = (stage_h - bh) / 2.0
+    let z = s.viewer.zoom
+    let ax = clamp_anchor(s.viewer.anchor_x, z, bw, stage_w)
+    let ay = clamp_anchor(s.viewer.anchor_y, z, bh, stage_h)
+    let panning = s.viewer.panning
+    let from_x = s.viewer.pan_x
+    let from_y = s.viewer.pan_y
+
+    let clip = v.style(ui.Style { clip_children: true })
+    let photo_st = v.style(ui.Style { scale: z, anchor_x: ax, anchor_y: ay })
+    v.stack("photo_stage", ui.Box {
+        w: .Fixed(stage_w),
+        h: .Fixed(stage_h),
+        pad: ui.Insets { left, top },
+        style: clip,
+    }) { mut v =>
+        v.image_styled("photo", ui.Size { w: bw, h: bh }, s.viewer.image_id, photo_st)
+        v.describe_image(s.viewer.name)
+    }
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            .Wheel { dy, .. } => {
+                let mag = if dy < 0.0 { 0.0 - dy } else { dy }
+                let step = 1.0 + 0.25 * clamp01(mag / 40.0)
+                let z1 = clamp_zoom(if dy < 0.0 { z * step } else { z / step })
+                let nx = zoom_anchor(ax, z, z1, (e.x - left) / bw)
+                let ny = zoom_anchor(ay, z, z1, (e.y - top) / bh)
+                .Send(.SetZoom(z1, clamp_anchor(nx, z1, bw, stage_w), clamp_anchor(ny, z1, bh, stage_h)))
+            }
+            .Down { button, clicks } => {
+                if button != .Left {
+                    .Pass
+                } else if clicks == 2u32 {
+                    .Send(.ZoomReset)
+                } else if z > 1.0 {
+                    .Send(.PanStart(e.x, e.y))
+                } else {
+                    .Pass
+                }
+            }
+            .Move => {
+                if panning && z > 1.0 {
+                    let nx = clamp_anchor(ax - (e.x - from_x) / (bw * (z - 1.0)), z, bw, stage_w)
+                    let ny = clamp_anchor(ay - (e.y - from_y) / (bh * (z - 1.0)), z, bh, stage_h)
+                    .Send(.PanTo(nx, ny, e.x, e.y))
+                } else {
+                    .Pass
+                }
+            }
+            .Up { .. } | .Cancel => if panning { .Send(.PanEnd) } else { .Pass }
+            _ => .Pass
+        }
+    })
+
+    let pct = (eff * z * 100.0 + 0.5).to_u64()
+    v.row("photo_bar", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("prev", "‹ Anterior", .Hug, .Fixed(28.0), st.btn_sec, .StepSibling(false))
+        v.text("count", sibling_label(s), st.meta)
+        v.button_box("next", "Siguiente ›", .Hug, .Fixed(28.0), st.btn_sec, .StepSibling(true))
+        v.button_box("zout", "−", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .ZoomOut)
+        v.button_box("zfit", "${pct} %", .Fixed(64.0), .Fixed(28.0), st.btn_sec, .ZoomReset)
+        v.button_box("zin", "+", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .ZoomIn)
+        v.button_box("rot", "Girar", .Hug, .Fixed(28.0), st.btn_sec, .RotatePhoto)
+        v.button_box("trash", "Papelera", .Hug, .Fixed(28.0), st.btn_sec, .TrashPhoto)
+    }
+}
+
+priv fn progress_frac(s: State) -> f32 {
+    if s.viewer.dur_ms == 0u64 { 0.0 } else { clamp01(s.viewer.pos_ms.to_f32() / s.viewer.dur_ms.to_f32()) }
+}
+
+/// Pulsar salta; arrastrar recorre. Se engancha al ultimo nodo declarado, de ancho `w`.
+priv fn attach_scrub(s: State, w: f32, mut v: ui.View<Msg>) {
+    let scrubbing = s.viewer.scrubbing
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            .Down { button, .. } => if button == .Left { .Send(.ScrubStart(e.x / w)) } else { .Pass }
+            .Move => if scrubbing { .Send(.ScrubMove(e.x / w)) } else { .Pass }
+            .Up { .. } | .Cancel => if scrubbing { .Send(.ScrubEnd) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_video_player(s: State, p: Palette, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let stage_h = area.h - 16.0 - 28.0 - 24.0 - 24.0
+    if s.viewer.image_id.is_none() || s.viewer.width == 0u32 || s.viewer.height == 0u32 {
+        v.col("video_wait", ui.Box { w: .Fixed(area.w), h: .Fixed(stage_h), align: .Center }) { mut v =>
+            v.space()
+            v.text("loading", "Cargando vista previa…", st.sub)
+            v.space()
+        }
+    } else {
+        let iw = s.viewer.width.to_f32()
+        let ih = s.viewer.height.to_f32()
+        let scale_w = area.w / iw
+        let scale_h = stage_h / ih
+        let sc = if scale_w < scale_h { scale_w } else { scale_h }
+        v.stack("video_stage", ui.Box {
+            w: .Fixed(area.w),
+            h: .Fixed(stage_h),
+            pad: ui.Insets { left: (area.w - iw * sc) / 2.0, top: (stage_h - ih * sc) / 2.0 },
+        }) { mut v =>
+            v.image("photo", ui.Size { w: iw * sc, h: ih * sc }, s.viewer.image_id)
+        }
+    }
+
+    let bar_w = area.w
+    let done = bar_w * progress_frac(s)
+    v.canvas("seek_bar", ui.Size { w: bar_w, h: 16.0 }, { mut c, _t =>
+        c.line(ui.canvas.Pt.new(0.0, 8.0), ui.canvas.Pt.new(bar_w, 8.0), ui.canvas.StrokeStyle { width: 3.0, ink: p.line_2 })
+        if done > 0.5 {
+            c.line(ui.canvas.Pt.new(0.0, 8.0), ui.canvas.Pt.new(done, 8.0), ui.canvas.StrokeStyle { width: 3.0, ink: p.paper })
+        }
+        c.line(ui.canvas.Pt.new(done, 3.0), ui.canvas.Pt.new(done, 13.0), ui.canvas.StrokeStyle { width: 3.0, ink: p.paper })
+    })
+    attach_scrub(s, bar_w, mut v)
+
+    v.row("video_bar", ui.Box { w: .Fixed(area.w), h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("play", if s.viewer.playing { "Pausar" } else { "Reproducir" }, .Fixed(96.0), .Fixed(28.0), st.btn_pri, .TogglePause)
+        v.button_box("back", "−5 s", .Hug, .Fixed(28.0), st.btn_sec, .SkipBack)
+        v.button_box("fwd", "+5 s", .Hug, .Fixed(28.0), st.btn_sec, .SkipForward)
+        v.text("time", "${fmt_clock(s.viewer.pos_ms)} / ${fmt_clock(s.viewer.dur_ms)}", st.meta)
         v.space()
-        v.text("v_path", s.viewer.path, st.meta)
+        v.text("count", sibling_label(s), st.meta)
+        v.button_box("prev", "‹", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .StepSibling(false))
+        v.button_box("next", "›", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .StepSibling(true))
+        v.button_box("mute", if s.muted { "Activar sonido" } else { "Silenciar" }, .Hug, .Fixed(28.0), st.btn_sec, .ToggleMute)
+    }
+}
+
+priv fn audio_tech_line(s: State) -> str {
+    let size = navaja.human_size(s.viewer.size_bytes)
+    if s.viewer.sample_rate == 0u64 { return size }
+    let khz = s.viewer.sample_rate / 1000u64
+    let tenths = (s.viewer.sample_rate % 1000u64) / 100u64
+    let rate = if tenths == 0u64 { "${khz} kHz" } else { "${khz},${tenths} kHz" }
+    let ch = if s.viewer.channels == 1u64 { "mono" } else if s.viewer.channels == 2u64 { "estéreo" } else { "${s.viewer.channels} canales" }
+    "${rate} · ${ch} · ${size}"
+}
+
+priv fn draw_audio_player(s: State, p: Palette, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let wave_w: f32 = if area.w < 960.0 { area.w } else { 960.0 }
+    let wave_h: f32 = 120.0
+    v.space()
+    v.row("fmt_tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: st.tag_filled }) { mut v =>
+        v.text("code", ascii_upper(navaja.ext_of(s.viewer.path)), st.tag_txt_ink)
+    }
+    v.text("a_name", s.viewer.name, st.title)
+    v.text("a_dir", leaf_name(navaja.parent_dir_of(s.viewer.path)), st.sub)
+    v.text("a_tech", audio_tech_line(s), st.meta)
+
+    let playhead = wave_w * progress_frac(s)
+    let step = wave_w / WAVE_BARS.to_f32()
+    let peaks = s.viewer.peaks
+    v.canvas("wave", ui.Size { w: wave_w, h: wave_h }, { mut c, _t =>
+        let mid = wave_h / 2.0
+        for i in 0..WAVE_BARS {
+            let x = (i.to_f32() + 0.5) * step
+            let known = i < peaks.len()
+            let level: f32 = if known { peaks[i].to_u64().to_f32() / 255.0 } else { 0.0 }
+            let half = 1.0 + level * (mid - 4.0)
+            let ink = if !known { p.line_2 } else if x <= playhead { p.fg } else { p.fg_3.with_alpha(0.55) }
+            c.line(ui.canvas.Pt.new(x, mid - half), ui.canvas.Pt.new(x, mid + half), ui.canvas.StrokeStyle { width: step * 0.5, ink })
+        }
+        c.line(ui.canvas.Pt.new(playhead, 0.0), ui.canvas.Pt.new(playhead, wave_h), ui.canvas.StrokeStyle { width: 2.0, ink: p.paper })
+    })
+    attach_scrub(s, wave_w, mut v)
+
+    v.row("a_time", ui.Box { w: .Fixed(wave_w), h: .Fixed(18.0), align: .Center }) { mut v =>
+        v.text("pos", fmt_clock(s.viewer.pos_ms), st.meta)
+        v.space()
+        v.text("count", sibling_label(s), st.meta)
+        v.space()
+        v.text("dur", fmt_clock(s.viewer.dur_ms), st.meta)
+    }
+    v.row("a_transport", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("prev", "‹ Anterior", .Hug, .Fixed(28.0), st.btn_sec, .StepSibling(false))
+        v.button_box("back", "−5 s", .Hug, .Fixed(28.0), st.btn_sec, .SkipBack)
+        v.button_box("play", if s.viewer.playing { "Pausar" } else { "Reproducir" }, .Fixed(112.0), .Fixed(34.0), st.btn_pri, .TogglePause)
+        v.button_box("fwd", "+5 s", .Hug, .Fixed(28.0), st.btn_sec, .SkipForward)
+        v.button_box("next", "Siguiente ›", .Hug, .Fixed(28.0), st.btn_sec, .StepSibling(true))
+    }
+    v.row("a_volume", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("vdn", "−", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .VolumeDown)
+        v.text("vol", if s.muted { "En silencio" } else { "Volumen ${s.volume} %" }, st.meta)
+        v.button_box("vup", "+", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .VolumeUp)
+        v.button_box("mute", if s.muted { "Activar sonido" } else { "Silenciar" }, .Hug, .Fixed(28.0), st.btn_sec, .ToggleMute)
+    }
+    v.space()
+}
+
+priv fn bind_viewer_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(ui.KeyIn.PageUp, none, .StepSibling(false))
+    v.key(ui.KeyIn.PageDown, none, .StepSibling(true))
+    if s.viewer.is_video || s.viewer.is_audio {
+        v.key(ui.KeyIn.Space, none, .TogglePause)
+        v.key(ui.KeyIn.Char { ch: ' ' }, none, .TogglePause)
+        v.key(ui.KeyIn.Char { ch: 'm' }, none, .ToggleMute)
+        v.key(ui.KeyIn.Char { ch: 'M' }, shift, .ToggleMute)
+        // En video las flechas saltan 5 s; en audio cambian de pista y saltan con Mayus
+        let skip = if s.viewer.is_video { none } else { shift }
+        v.key(ui.KeyIn.Left, skip, .SkipBack)
+        v.key(ui.KeyIn.Right, skip, .SkipForward)
+    }
+    if !s.viewer.is_video {
+        v.key(ui.KeyIn.Left, none, .StepSibling(false))
+        v.key(ui.KeyIn.Right, none, .StepSibling(true))
+        // `+` va sin Mayus en el teclado espanol y con Mayus en otros
+        for mods in [none, shift] {
+            v.key(ui.KeyIn.Char { ch: '+' }, mods, if s.viewer.is_audio { .VolumeUp } else { .ZoomIn })
+        }
+        v.key(ui.KeyIn.Char { ch: '-' }, none, if s.viewer.is_audio { .VolumeDown } else { .ZoomOut })
+        if !s.viewer.is_audio {
+            v.key(ui.KeyIn.Char { ch: '0' }, none, .ZoomReset)
+            v.key(ui.KeyIn.Char { ch: 'r' }, none, .RotatePhoto)
+            v.key(ui.KeyIn.Char { ch: 'R' }, shift, .RotatePhoto)
+            v.key(ui.KeyIn.Delete, none, .TrashPhoto)
+        }
     }
 }
 
@@ -2200,7 +2816,7 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
                     if e.kind is .Dir {
                         v.button_box("enter_dir", "Abrir carpeta", .Fill, .Fixed(34.0), st.btn_pri, .EnterSelectedDir)
                     } else {
-                        if e.family == .Some(.Image) {
+                        if viewer_openable(e.family) {
                             v.button_box("open_view", "Abrir en Visor", .Fill, .Fixed(32.0), st.btn_pri, .OpenInViewer(e.path.clone()))
                         }
                         v.button_box("to_conv", "Enviar a Convertir", .Fill, .Fixed(32.0), st.btn_sec, .QueueSelectedEntry)
@@ -2341,7 +2957,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
 
             v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 9.0, style: st.center }) { mut v =>
                 if s.view == VIEW_VIEWER {
-                    draw_viewer_center(s, st, mut v)
+                    draw_viewer_center(s, p, st, mut v)
                 } else if s.view == VIEW_FILES {
                     draw_files_center(s, st, mut v)
                 } else if s.view == VIEW_CONVERT {
@@ -2349,7 +2965,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 } else {
                     draw_pdf_center(s, st, mut v)
                 }
-                if !s.toast.is_empty() {
+                if !s.toast.is_empty() && s.view != VIEW_VIEWER {
                     v.text("toast", s.toast, if s.toast_error { st.err } else { st.ok })
                 }
             }
@@ -2366,7 +2982,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { ctrl: true, shift: true }, .FocusDeepSearch)
         v.key(ui.KeyIn.Char { ch: 'F' }, ui.Mods { ctrl: true, shift: true }, .FocusDeepSearch)
         v.key(ui.KeyIn.F { n: 11u8 }, ui.Mods {}, .ToggleFullscreen)
-        v.key(ui.KeyIn.Char { ch: ' ' }, ui.Mods {}, .ToggleVideoPause)
+        if s.view == VIEW_VIEWER { bind_viewer_keys(s, mut v) }
         v.key(ui.KeyIn.Enter, ui.Mods {}, .EnterSelectedDir)
     }
 }
@@ -2398,19 +3014,28 @@ priv fn poll_ipc_open_path() -> Option<str> needs { Win32Bridge } {
 
 priv fn poll_video_frame_live(mut s: State, mut sh: ui.Window, mut rgba_buf: Vec<u8>) -> bool needs { ui.WindowHost, Win32Bridge } {
     if !s.viewer.is_video { return false }
-    let meta: [u64; 8] = [0u64; 8]
+    let meta: [u64; 11] = [0u64; 11]
     let rc = Win32Bridge.video_poll(mut rgba_buf, mut meta)
+    let playing = meta[4] != 0u64
+    let changed = playing != s.viewer.playing || meta[7] != s.viewer.dur_ms
+    s.viewer.playing = playing
+    s.viewer.dur_ms = meta[7]
+    if !s.viewer.scrubbing && s.want_seek is .None { s.viewer.pos_ms = meta[8] }
+    if rc == -1 && meta[6] != 0u64 && s.viewer.error.is_empty() {
+        s.viewer.error = "Windows no puede decodificar este vídeo y no hay un ffmpeg en PATH que lo haga."
+        return true
+    }
     if rc == -2 {
         let needed = meta[0] * meta[1] * 4u64
         if needed > 0u64 && needed <= 16_777_216u64 {
             rgba_buf = Vec.filled<u8>(needed, 0u8)
             let rc2 = Win32Bridge.video_poll(mut rgba_buf, mut meta)
-            if rc2 != 1 { return false }
+            if rc2 != 1 { return changed }
         } else {
-            return false
+            return changed
         }
     } else if rc != 1 {
-        return false
+        return changed
     }
     let vw = meta[0]
     let vh = meta[1]
@@ -2423,7 +3048,6 @@ priv fn poll_video_frame_live(mut s: State, mut sh: ui.Window, mut rgba_buf: Vec
     s.viewer.width = vw.to_u32()
     s.viewer.height = vh.to_u32()
     s.viewer.video_is_hevc = meta[3] != 0u64
-    s.viewer.video_playing = meta[4] != 0u64
     s.viewer.video_frame_verified = meta[5] != 0u64
     s.viewer.video_frames = meta[2]
     let cbuf: [u8; 32] = [0u8; 32]
@@ -2436,6 +3060,87 @@ priv fn poll_video_frame_live(mut s: State, mut sh: ui.Window, mut rgba_buf: Vec
     }
     s.viewer.image_id = sh.upload_image(rgba_buf[0..needed], vw, vh)
     true
+}
+
+/// Actualiza posicion, estado y forma de onda; `true` si hay algo nuevo que pintar.
+priv fn poll_audio_live(mut s: State) -> bool needs { Win32Bridge } {
+    if !s.viewer.is_audio || !s.viewer.error.is_empty() { return false }
+    let meta: [u64; 8] = [0u64; 8]
+    let rc = Win32Bridge.audio_poll(mut meta)
+    if rc < 0 {
+        s.viewer.playing = false
+        s.viewer.error = if meta[4] == 0u64 {
+            "Windows no tiene códec para este audio."
+        } else {
+            "No hay ninguna salida de sonido disponible."
+        }
+        return true
+    }
+    let playing = meta[2] != 0u64
+    let changed = playing != s.viewer.playing || meta[1] != s.viewer.dur_ms || meta[4] != s.viewer.sample_rate
+    s.viewer.playing = playing
+    s.viewer.dur_ms = meta[1]
+    s.viewer.sample_rate = meta[4]
+    s.viewer.channels = meta[5]
+    if !s.viewer.scrubbing && s.want_seek is .None {
+        let pos = if meta[0] > meta[1] { meta[1] } else { meta[0] }
+        if pos / 33u64 != s.viewer.pos_ms / 33u64 { changed = true }
+        s.viewer.pos_ms = pos
+    }
+    if meta[7] != s.viewer.peaks.len() {
+        let buf: [u8; 240] = [0u8; 240]
+        let n = Win32Bridge.audio_peaks(mut buf)
+        s.viewer.peaks.clear()
+        if n > 0 {
+            for i in 0..n.to_u64() { s.viewer.peaks.push(buf[i]) }
+        }
+        changed = true
+    }
+    changed
+}
+
+/// Atiende lo que `on_action` dejo pedido y necesita Win32 o la GPU; `true` si hay que repintar.
+priv fn run_viewer_wants(mut s: State, mut sh: ui.Window) -> bool needs { std.sys.Fs, ui.WindowHost, Win32Bridge } {
+    let did = false
+    if s.want_toggle_pause {
+        s.want_toggle_pause = false
+        let now_playing = if s.viewer.is_audio { Win32Bridge.audio_toggle_pause() } else { Win32Bridge.video_toggle_pause() }
+        s.viewer.playing = now_playing != 0
+        did = true
+    }
+    if s.want_seek is .Some(ms) {
+        s.want_seek = .None
+        let _ = if s.viewer.is_audio { Win32Bridge.audio_seek(ms) } else { Win32Bridge.video_seek(ms) }
+        did = true
+    }
+    if s.want_volume {
+        s.want_volume = false
+        if s.viewer.is_audio {
+            let _ = Win32Bridge.audio_set_volume(effective_volume(s))
+        } else if s.viewer.is_video {
+            let _ = Win32Bridge.video_set_muted(if s.muted { 1 } else { 0 })
+        }
+        did = true
+    }
+    if s.want_rotate {
+        s.want_rotate = false
+        rotate_photo_live(mut s, mut sh)
+        did = true
+    }
+    if s.want_trash {
+        s.want_trash = false
+        // Con Supr mantenida solo cuenta la primera pulsacion: no vaciar la carpeta sin querer
+        if Win32Bridge.key_repeat() == 0 {
+            trash_photo_live(mut s, mut sh)
+            did = true
+        }
+    }
+    if s.want_step is .Some(forward) {
+        s.want_step = .None
+        step_sibling_live(mut s, mut sh, forward)
+        did = true
+    }
+    did
 }
 
 pub fn main() -> u8 {
@@ -2475,7 +3180,7 @@ pub fn main() -> u8 {
                 if Win32Bridge.video_open(pb, 960u32, 540u32, muted_flag) != 0 {
                     prestarted_video = true
                     s.viewer.is_video = true
-                    s.viewer.video_playing = true
+                    s.viewer.playing = true
                     s.viewer.video_codec = "video"
                     s.pending_viewer_path = ""
                 }
@@ -2585,7 +3290,22 @@ pub fn main() -> u8 {
                 }
             }
 
-            let wait_ms: u64 = if s.viewer.is_video { 4u64 } else { 16u64 }
+            if poll_audio_live(mut s) { w.invalidate() }
+
+            // Contar los vecinos despues del primer Present, para no retrasar la foto
+            if s.view == VIEW_VIEWER && frame_idx >= 1u64 && !s.viewer.path.is_empty() && !s.viewer.siblings_ready {
+                refresh_siblings(mut s)
+                w.invalidate()
+            }
+            if s.files_stale && s.view == VIEW_FILES {
+                s.files_stale = false
+                let tab_ix = s.active_tab
+                let dir = s.tabs[tab_ix].dir.clone()
+                load_dir_in_tab(mut s, tab_ix, dir)
+                w.invalidate()
+            }
+
+            let wait_ms: u64 = if s.viewer.is_video && s.viewer.playing { 4u64 } else { 16u64 }
             let alive = sh.poll_inputs_with(wait_ms, mut ev, mut w, mut s, ui.OutlineText {}, draw, { mut st, move msg, move cmds =>
                 on_action(mut st, move msg, move cmds)
             })
@@ -2603,11 +3323,7 @@ pub fn main() -> u8 {
                 s.tray_mode = Win32Bridge.set_tray_mode(next) != 0
                 w.invalidate()
             }
-            if s.want_toggle_video_pause {
-                s.want_toggle_video_pause = false
-                s.viewer.video_playing = Win32Bridge.video_toggle_pause() != 0
-                w.invalidate()
-            }
+            if run_viewer_wants(mut s, mut sh) { w.invalidate() }
             if !s.want_spawn_viewer.is_empty() {
                 let target = s.want_spawn_viewer.clone()
                 s.want_spawn_viewer = ""
@@ -2625,9 +3341,9 @@ pub fn main() -> u8 {
             let _ = sh.present(mut w, kind, true)
             frame_idx += 1u64
         }
-        let _ = Win32Bridge.video_close()
         Win32Bridge.stop_ipc_server()
         sh.close()
+        let _ = Win32Bridge.media_shutdown()
         0u8
     }
 }
@@ -2860,5 +3576,122 @@ test "lista virtualizada, barra fija 34 pt y 4 temas renderizan en O(1) en FakeS
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         let _ = on_action(mut s, .SelectView(VIEW_PDF), ui.Cmds.new<Msg>())
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "vecinos del visor: misma familia, salta los bloqueados y no da la vuelta" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/viaje/dentro.jpg.d")?
+        for name in ["a.jpg", "b.PNG", "c.jpg", "d.webp", "nota.txt", "tema.mp3", "clip.mp4"] {
+            std.sys.write_text("/viaje/${name}", "x")?
+        }
+        let s = State { view: VIEW_VIEWER, viewer: ViewerState { path: "/viaje/b.PNG" } }
+        refresh_siblings(mut s)
+        assert s.viewer.siblings.len() == 4u64
+        assert s.viewer.sibling_ix == .Some(1u64)
+        assert sibling_label(s) == "2 de 4"
+
+        assert join_like("C:\\fotos", "a.jpg") == "C:\\fotos\\a.jpg" && join_like("C:\\", "a.jpg") == "C:\\a.jpg"
+
+        let sib = s.viewer.siblings
+        assert pick_neighbor(sib, .Some(1u64), true, { _p: str => false }) == .Some(2u64)
+        assert pick_neighbor(sib, .Some(1u64), false, { _p: str => false }) == .Some(0u64)
+        // `c.jpg` solo esta en la nube: se salta sin abrirlo
+        assert pick_neighbor(sib, .Some(1u64), true, { p: str => leaf_name(p) == "c.jpg" }) == .Some(3u64)
+        assert pick_neighbor(sib, .Some(3u64), true, { _p: str => false }) == .None
+        assert pick_neighbor(sib, .Some(0u64), false, { _p: str => false }) == .None
+        assert pick_neighbor(sib, .Some(0u64), true, { _p: str => true }) == .None
+
+        // Al pasar a un audio de la misma carpeta, la lista cambia de familia
+        s.viewer.path = "/viaje/tema.mp3"
+        refresh_siblings(mut s)
+        assert s.viewer.siblings.len() == 1u64 && s.viewer.sibling_ix == .Some(0u64)
+    }
+}
+
+test "giro de 90 grados: intercambia lados y cuatro giros devuelven la foto original" {
+    let px: Vec<u8> = [1u8, 0u8, 0u8, 255u8, 2u8, 0u8, 0u8, 255u8, 3u8, 0u8, 0u8, 255u8]
+    let once = navaja.apply_exif_orientation(image.Image { w: 1u32, h: 3u32, pixels: move px }, 6u8)
+    assert once.w == 3u32 && once.h == 1u32
+    // A la derecha: lo que estaba arriba queda a la derecha
+    assert once.pixels[0] == 3u8 && once.pixels[4] == 2u8 && once.pixels[8] == 1u8
+    let img = move once
+    for _ in 0..3u64 { img = navaja.apply_exif_orientation(move img, 6u8) }
+    assert img.w == 1u32 && img.h == 3u32
+    assert img.pixels[0] == 1u8 && img.pixels[4] == 2u8 && img.pixels[8] == 3u8
+}
+
+test "zoom: el punto bajo el cursor no se mueve y la foto no deja hueco" {
+    let cursor: f32 = 0.25
+    let a1 = zoom_anchor(0.5, 1.0, 2.0, cursor)
+    let shown = a1 + (cursor - a1) * 2.0
+    assert shown > 0.2499 && shown < 0.2501
+    assert zoom_anchor(0.3, 4.0, 1.0, cursor) == 0.5
+    // Ampliada pero aun mas estrecha que el hueco: centrada
+    assert clamp_anchor(0.0, 2.0, 100.0, 400.0) == 0.5
+    // Mas ancha que el hueco: el borde izquierdo queda justo en 0
+    let a = clamp_anchor(0.0, 4.0, 200.0, 400.0)
+    let left = 100.0 + a * (1.0 - 4.0) * 200.0
+    assert left > -0.01 && left < 0.01
+    assert clamp_zoom(0.1) == 1.0 && clamp_zoom(99.0) == ZOOM_MAX
+}
+
+test "modo video y audio: saltos, arrastre, volumen y pausa al salir del visor" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+        assert fmt_clock(65_400u64) == "1:05" && fmt_clock(3_605_000u64) == "1:00:05"
+        let s = State {
+            view: VIEW_VIEWER,
+            tabs: [FolderTab {}],
+            viewer: ViewerState { path: "/v/clip.mp4", is_video: true, playing: true, pos_ms: 3000u64, dur_ms: 20000u64 },
+        }
+        let _ = on_action(mut s, .SkipBack, ui.Cmds.new<Msg>())
+        assert s.want_seek == .Some(0u64)
+        // Dos saltos seguidos se suman aunque el motor aun no haya respondido
+        let _ = on_action(mut s, .SkipForward, ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .SkipForward, ui.Cmds.new<Msg>())
+        assert s.want_seek == .Some(10000u64)
+        let _ = on_action(mut s, .ScrubMove(0.9), ui.Cmds.new<Msg>())
+        assert s.want_seek == .Some(10000u64)
+        let _ = on_action(mut s, .ScrubStart(0.5), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .ScrubMove(2.0), ui.Cmds.new<Msg>())
+        assert s.want_seek == .Some(20000u64)
+        let _ = on_action(mut s, .ScrubEnd, ui.Cmds.new<Msg>())
+        assert !s.viewer.scrubbing
+        let _ = on_action(mut s, .TrashPhoto, ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .RotatePhoto, ui.Cmds.new<Msg>())
+        assert !s.want_trash && !s.want_rotate
+
+        s.viewer.is_video = false
+        s.viewer.is_audio = true
+        let _ = on_action(mut s, .ToggleMute, ui.Cmds.new<Msg>())
+        assert effective_volume(s) == 0u32
+        let _ = on_action(mut s, .VolumeUp, ui.Cmds.new<Msg>())
+        assert effective_volume(s) == 85u32 && s.want_volume
+        for _ in 0..30u64 { let _ = on_action(mut s, .VolumeDown, ui.Cmds.new<Msg>()) }
+        assert s.volume == 0u64
+
+        assert !s.want_toggle_pause
+        let _ = on_action(mut s, .SelectView(VIEW_CONVERT), ui.Cmds.new<Msg>())
+        assert s.want_toggle_pause
+    }
+}
+
+test "los tres visores caben en la ventana minima y en la normal en FakeShell" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+        let states: Vec<ViewerState> = [
+            ViewerState { path: "/v/foto.jpg", name: "foto.jpg", width: 1200u32, height: 800u32, image_id: ui.ImageId { raw: 1u32 }, zoom: 3.0 },
+            ViewerState { path: "/v/clip.mp4", name: "clip.mp4", is_video: true, width: 960u32, height: 540u32, image_id: ui.ImageId { raw: 1u32 }, pos_ms: 5000u64, dur_ms: 20000u64 },
+            ViewerState { path: "/v/tema.mp3", name: "tema.mp3", is_audio: true, sample_rate: 44100u64, channels: 2u64, pos_ms: 5000u64, dur_ms: 20000u64, peaks: Vec.filled<u8>(WAVE_BARS, 128u8) },
+        ]
+        for vs in move states {
+            let s = State { view: VIEW_VIEWER, viewer_only: true, tabs: [FolderTab {}], viewer: move vs }
+            for height in [480.0f32, 720.0] {
+                let w = ui.Scene.open<Msg>(1024, 860.0, height)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+                assert w.slab.v.decl.len() < 80u64
+                for rec in w.slab.v.decl.canvases { assert rec.dropped == 0u64 }
+            }
+        }
     }
 }
