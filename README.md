@@ -6,6 +6,17 @@ Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades expl
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería completo, las capacidades verificadas de Blood `v0.0.25`, las brechas reales en Windows y la hoja de ruta por fases.
 
+## Novedades en v0.6 (reproductor Windows Media Foundation nativo sin `ffmpeg`, Job Objects y endurecimiento Win32/COM)
+
+- **Reproductor continuo de vídeo sobre Windows Media Foundation (`ui_spike/win32_bridge.c`):** decodifica H.264 en proceso con `IMFSourceReader` (cero subprocesos `ffmpeg.exe`, cero DLL externas de terceros), maneja `CURRENTMEDIATYPECHANGED` (sin deformación en anchos no múltiplos de 16 como 854×480), aplica `MF_MT_VIDEO_ROTATION` (90°/180°/270° en vídeos de móvil), desbloquea siempre `IMFMediaBuffer` y cae automáticamente al pipe RGBA de `ffmpeg` para HEVC/MKV/WebM.
+  - **H.264 720p en frío (reproducción viva D3D12):** **654,9 ms** (mín. **631,0** / pico **678,7 ms** — **-300 ms** respecto a v0.5 y **4,2×** más rápido que Python `2.750 ms`, solo +2 ms tras `entrada disponible`).
+  - **HEVC `.mov` en frío (fallback automático):** **895,5 ms** (mín. **879,6** / pico **926,6 ms**).
+- **Sesiones de vídeo con contador de referencias y Job Objects (`KILL_ON_JOB_CLOSE`):** cada apertura crea un `VideoSession` propio con cierre no bloqueante en el hilo de interfaz (sin congelaciones de cierre ni hilos zombis ni `ffmpeg`/`ffplay` huérfanos), corta el audio al pausar o minimizar a bandeja, y resuelve `ffmpeg.exe`/`ffprobe.exe`/`ffplay.exe` estrictamente desde `PATH` (`SearchPathW` sin buscar en el directorio actual).
+- **IPC autenticado + protección OneDrive/enlaces endurecida:**
+  - `try_handover` comprueba un mutex con nombre (`Local\NavajaBloodResident-<puerto>`) en <0,05 ms, exige saludo + token por usuario + `OK\n` con `SO_RCVTIMEO=300 ms`, y restaura la ventana desde el hilo de UI vía `PostMessageW` sin quitar el maximizado (`IsIconic ? SW_RESTORE : SW_SHOW`).
+  - `navaja_win32_is_cloud_only` usa prefijo `\\?\` / `\\?\UNC\` y falla cerrado ante errores de atributos.
+  - `src/win32_fs.c` + `src/agent.blood`: exige `ERROR_NO_MORE_FILES` al cerrar `FindNextFileW` y distingue enlaces/uniones reales (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`) para no seguir bucles ni duplicar recuentos en `mapa`/`duplicados` (**37,2 ms** en 10.000 archivos).
+
 ## Novedades en v0.5 (`FindFirstFileExW` en 40 ms, vídeo GPU D3D12 H.264/HEVC e Inicio rápido)
 
 - **`mapa` 10.000 archivos en 40,3 ms (`src/win32_fs.c` + `Win32FastFs` en `src/agent.blood`):** puente Win32 mínimo (`kernel32` `FindFirstFileExW` con `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH` en un único pase, cero `stat()`, manteniendo `--portable` y todas las pruebas deterministas en `MemFs`). Baja de **204,6 ms** (v0.4) a **40,3 ms** (mín. 35,7 / pico 45,3 ms — **5,1× más rápido**, **7,1× frente a Python** e incluso más rápido que Rust `46,8 ms`) e incorpora detección real de OneDrive `CLOUD_ONLY` en `mapa` (`cloud_only_files`) y `duplicados` (`skipped_cloud_only`).
@@ -57,16 +68,16 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 - `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
 - `blood test`: **25/25 pruebas en verde** (20 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 5 pruebas deterministas end-to-end de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` y lista virtualizada de 2.000 filas sobre los 4 temas).
 - **Binarios compilados (`--release --opt 3 --lto thin`):**
-  - `navaja-blood.exe`: **2,27 MiB** (2.380.288 bytes, CLI nativa con `FindFirstFileExW` en un pase y OneDrive `CLOUD_ONLY`).
-  - `ui_spike/navaja-blood-ui.exe`: **3,45 MiB** (3.615.232 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite, visor GPU de fotos EXIF y vídeo H.264/HEVC, Inicio rápido `--precargar`, cero WebView2).
-- **Benchmarks gráficos v0.5 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
-  - Proceso creado: **25,6 ms** (pico 28,0 ms).
-  - Ventana principal · entrada disponible / todo montado: **625,3 ms** (pico 658,0) / **672,4 ms** (pico 694,6) · desde lanzador `ShellExecuteExW`: **661,4 ms** / **693,5 ms** (vs 2.640 ms Python).
-  - JPEG 1200×800 en frío (EXIF + GPU D3D12): **653,0 ms** (pico 710,4; todo montado **665,0 ms** vs 2.440 ms Python).
-  - JPEG 1200×800 con Inicio rápido (`--precargar`, mismo `HWND`): **91,8 ms** (mín. 80,5 / pico 116,3 ms; entrega 42,3 ms).
-  - Vídeo H.264 720p en frío (GPU D3D12): **954,5 ms** (mín. 934,0 / pico **962,2 ms** vs 2.750 ms Python y 2.138,6 ms Rust).
-  - Vídeo HEVC `.mov` en frío (GPU D3D12): **901,4 ms** (mín. 837,7 / pico **915,4 ms** vs 2.500–2.900 ms Python y 2.206,1 ms Rust).
-  - Agente `mapa` 10.000 archivos (20×500): **40,3 ms** (mín. 35,7 / pico **45,3 ms**) vs 46,8 ms Rust y 284,7 ms Python.
+  - `navaja-blood.exe`: **2,27 MiB** (2.380.288 bytes, CLI nativa con `FindFirstFileExW` en un pase, protección contra bucles de enlaces y OneDrive `CLOUD_ONLY`).
+  - `ui_spike/navaja-blood-ui.exe`: **3,46 MiB** (3.629.568 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation nativo, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
+- **Benchmarks gráficos v0.6 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
+  - Proceso creado: **22,6 ms** (pico 27,5 ms).
+  - Ventana principal · entrada disponible / todo montado: **570,0 ms** (pico 580,5) / **589,0 ms** (pico 622,9) · desde lanzador `ShellExecuteExW`: **599,2 ms** / **626,0 ms** (vs 2.640 ms Python).
+  - JPEG 1200×800 en frío (EXIF + GPU D3D12): **571,0 ms** (pico 599,7; todo montado **580,5 ms** vs 2.440 ms Python).
+  - JPEG 1200×800 con Inicio rápido (`--precargar`, mismo `HWND`): **93,0 ms** (mín. 88,7 / pico 108,5 ms; entrega 40,8 ms).
+  - Vídeo H.264 720p en frío (reproducción viva D3D12 + Media Foundation, cero `ffmpeg`): **654,9 ms** (mín. 631,0 / pico **678,7 ms** vs 2.750 ms Python y 954,5 ms v0.5).
+  - Vídeo HEVC `.mov` en frío (GPU D3D12 + fallback `ffmpeg`): **895,5 ms** (mín. 879,6 / pico **926,6 ms** vs 2.500–2.900 ms Python).
+  - Agente `mapa` 10.000 archivos (20×500): **37,2 ms** (mín. 33,4 / pico **58,4 ms**) vs 37,7 ms Rust y 284,7 ms Python.
 - **Benchmarks CLI y motores v0.3 (mediana, 16 hilos):**
   - Arranque frío CLI (`formatos`): **17,0 ms** (vs 21,8 ms Rust / 174,7 ms Python).
   - Listar 10.000 archivos (`ls`): **42,5 ms** (vs 40,3 ms Rust / 184,1 ms Python).

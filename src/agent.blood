@@ -13,6 +13,7 @@ pub shareable extern service Win32FastFs {
 priv const FAST_FLAG_DIR: u8 = 1u8
 priv const FAST_FLAG_HIDDEN: u8 = 2u8
 priv const FAST_FLAG_CLOUD: u8 = 4u8
+priv const FAST_FLAG_LINK: u8 = 8u8
 
 pub struct FastDirEntry {
     pub name: str
@@ -20,6 +21,7 @@ pub struct FastDirEntry {
     pub is_dir: bool
     pub hidden: bool
     pub cloud_only: bool
+    pub is_link: bool
 }
 
 priv fn read_u16_le(b: [u8], off: u64) -> u64 {
@@ -54,6 +56,7 @@ pub fn decode_fast_dir_entries(buf: [u8], used: u64) -> Vec<FastDirEntry> {
             is_dir: (flags & FAST_FLAG_DIR) != 0u8,
             hidden: (flags & FAST_FLAG_HIDDEN) != 0u8,
             cloud_only: (flags & FAST_FLAG_CLOUD) != 0u8,
+            is_link: (flags & FAST_FLAG_LINK) != 0u8,
         })
         pos = name_end
     }
@@ -512,7 +515,7 @@ priv fn scan_subtree_fast(start: str, keep: u64) -> SubScan needs { Win32FastFs 
         for e in entries {
             if e.is_dir {
                 dirs += 1u64
-                if !is_skipped_dir(e.name) {
+                if !e.is_link && !is_skipped_dir(e.name) {
                     stack.push(std.path.join(cur, e.name))
                 }
             } else {
@@ -550,7 +553,7 @@ pub fn map_folder_fast(root: str, top_n: u64) -> FolderMap needs { Win32FastFs, 
     for e in first {
         if e.is_dir {
             dirs += 1u64
-            if !is_skipped_dir(e.name) {
+            if !e.is_link && !is_skipped_dir(e.name) {
                 subdirs.push(std.path.join(root, e.name))
             }
         } else {
@@ -630,7 +633,7 @@ priv fn collect_sized_subtree_fast(start: str, min_bytes: u64) -> (Vec<SizedPath
         let entries = fast_list_dir_into(cur, mut scratch)
         for e in entries {
             if e.is_dir {
-                if !is_skipped_dir(e.name) {
+                if !e.is_link && !is_skipped_dir(e.name) {
                     stack.push(std.path.join(cur, e.name))
                 }
             } else {
@@ -656,7 +659,7 @@ pub fn find_duplicates_fast(root: str, min_bytes: u64, limit: u64) -> DuplicateR
 
     for e in first {
         if e.is_dir {
-            if !is_skipped_dir(e.name) {
+            if !e.is_link && !is_skipped_dir(e.name) {
                 subdirs.push(std.path.join(root, e.name))
             }
         } else {

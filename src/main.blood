@@ -5,7 +5,7 @@ namespace navaja
 
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "Navaja-Blood v0.5.0 (Blood v0.0.25 · FindFirstFileExW · paralelo · EXIF · PDF puro)\n\n"
+        "Navaja-Blood v0.6.0 (Blood v0.0.25 · FindFirstFileExW · paralelo · EXIF · PDF puro)\n\n"
     )?
     std.sys.Stdio.write_out(
         "Uso:\n  navaja formatos [familia]\n  navaja paginas <especificacion> <total>\n  navaja ls [ruta] [--ocultos]\n  navaja buscar <ruta> <consulta> [--ocultos]\n  navaja mapa <carpeta> [--top 15] [--json]\n  navaja duplicados <carpeta> [--min-kb 1] [--limite 200] [--json]\n  navaja mover <rutas...> -d <destino> [--simular] [--reemplazar] [--json]\n  navaja convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif> [-o carpeta] [--calidad 85] [--max-lado 0] [--reemplazar]\n  navaja pdf info <archivo.pdf>\n  navaja pdf unir <archivos...> -o <salida.pdf> [--reemplazar]\n  navaja pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]\n  navaja visor <ruta...>\n  navaja reservar <ruta> [--reemplazar]\n  navaja cambio <antes_bytes> <despues_bytes>\n"

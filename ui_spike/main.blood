@@ -1960,7 +1960,7 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("engine_tag", "Navaja v0.5 · D3D12", st.meta)
+            v.text("engine_tag", "Navaja v0.6 · D3D12", st.meta)
         }
     }
 }

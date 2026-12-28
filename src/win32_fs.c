@@ -96,7 +96,11 @@ int64_t navaja_fs_list_dir(
         if (attrs & FILE_ATTRIBUTE_DIRECTORY) flags |= FLAG_DIR;
         if ((attrs & FILE_ATTRIBUTE_HIDDEN) || u8[0] == '.') flags |= FLAG_HIDDEN;
         if (attrs & NAVAJA_CLOUD_ONLY) flags |= FLAG_CLOUD;
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) flags |= FLAG_LINK;
+        /* Solo marcar enlaces simbolicos/uniones reales (no placeholders OneDrive) */
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            (ffd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || ffd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
+            flags |= FLAG_LINK;
+        }
 
         uint64_t sz = (attrs & FILE_ATTRIBUTE_DIRECTORY)
             ? 0ULL
@@ -118,7 +122,11 @@ int64_t navaja_fs_list_dir(
         used += rec_len;
     } while (FindNextFileW(h, &ffd));
 
+    DWORD last_err = GetLastError();
     FindClose(h);
+    if (last_err != ERROR_NO_MORE_FILES) {
+        return -1;
+    }
     if (overflow) {
         return -(int64_t)(used + 64);
     }
