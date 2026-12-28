@@ -7,7 +7,7 @@ pub const SKIP_DIRS: [str; 5] = [
     "node_modules",
     ".git",
     "__pycache__",
-    "$recycle.bin",
+    "$$recycle.bin",
     "system volume information",
 ]
 
@@ -120,7 +120,7 @@ pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.
     for e in raw {
         let hidden = entry_is_hidden(e)
         if !include_hidden && hidden { continue }
-        let family = if e.kind is .File { kind_of(e.name) } else { .None }
+        let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
         let full = std.path.join(dir, e.name)
         out.push(ListedEntry {
             name: e.name.clone(),
@@ -150,7 +150,7 @@ pub fn search_dir(root: str, query: str, include_hidden: bool, limit: u64) -> Ve
             stack.push(full.clone())
         }
         if matches_query(query, e.name) && results.len() < limit {
-            let family = if e.kind is .File { kind_of(e.name) } else { .None }
+            let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
             results.push(ListedEntry {
                 name: e.name.clone(),
                 path: move full,
@@ -177,7 +177,7 @@ pub fn search_dir(root: str, query: str, include_hidden: bool, limit: u64) -> Ve
                 stack.push(full.clone())
             }
             if matches_query(query, e.name) && results.len() < limit {
-                let family = if e.kind is .File { kind_of(e.name) } else { .None }
+                let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
                 results.push(ListedEntry {
                     name: e.name.clone(),
                     path: move full,
@@ -214,7 +214,7 @@ test "is_skipped_dir detecta carpetas excluidas sin distinguir mayusculas" {
     assert is_skipped_dir("node_modules")
     assert is_skipped_dir(".GIT")
     assert is_skipped_dir("__pycache__")
-    assert is_skipped_dir("$RECYCLE.BIN")
+    assert is_skipped_dir("$$RECYCLE.BIN")
     assert is_skipped_dir("System Volume Information")
     assert !is_skipped_dir("Documentos")
 }

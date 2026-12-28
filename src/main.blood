@@ -7,7 +7,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
         "Navaja-Blood v0.1.0 (prototipo Blood v0.0.25)\n\n"
     )?
     std.sys.Stdio.write_out(
-        "Uso:\n  navaja formatos [familia]\n  navaja paginas <especificacion> <total>\n  navaja ls [ruta] [--ocultos]\n  navaja buscar <ruta> <consulta> [--ocultos]\n"
+        "Uso:\n  navaja formatos [familia]\n  navaja paginas <especificacion> <total>\n  navaja ls [ruta] [--ocultos]\n  navaja buscar <ruta> <consulta> [--ocultos]\n  navaja visor <ruta...>\n  navaja reservar <ruta> [--reemplazar]\n  navaja cambio <antes_bytes> <despues_bytes>\n"
     )?
 }
 
@@ -129,6 +129,51 @@ priv fn cmd_buscar(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     0
 }
 
+priv fn cmd_visor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Uso: navaja visor <ruta...>")
+        return 2
+    }
+    let paths: Vec<str> = []
+    for i in 1..args.len() {
+        paths.push(args[i].clone())
+    }
+    let .Some(k) = viewer_kind_existing(paths)? else {
+        std.sys.Stdio.write_out("ninguno\n")?
+        return 1
+    }
+    std.sys.Stdio.write_out("${k.slug()}\n")?
+    0
+}
+
+priv fn cmd_reservar(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Uso: navaja reservar <ruta> [--reemplazar]")
+        return 2
+    }
+    let overwrite = args.len() >= 3 && args[2] == "--reemplazar"
+    let chosen = unique_path(args[1], overwrite)?
+    std.sys.Stdio.write_out("${chosen}\n")?
+    0
+}
+
+priv fn cmd_cambio(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("Uso: navaja cambio <antes_bytes> <despues_bytes>")
+        return 2
+    }
+    let before: u64 = try { std.num.parse_u64(args[1])? } catch {
+        std.Malformed { .. } => { return 2 }
+        std.Overflow { .. } => { return 2 }
+    }
+    let after: u64 = try { std.num.parse_u64(args[2])? } catch {
+        std.Malformed { .. } => { return 2 }
+        std.Overflow { .. } => { return 2 }
+    }
+    std.sys.Stdio.write_out("${size_change(before, after)}\n")?
+    0
+}
+
 priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -140,6 +185,9 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails {
         "paginas" => cmd_paginas(args)?
         "ls" => cmd_ls(args)?
         "buscar" => cmd_buscar(args)?
+        "visor" => cmd_visor(args)?
+        "reservar" => cmd_reservar(args)?
+        "cambio" => cmd_cambio(args)?
         "-h" | "--help" | "ayuda" => {
             print_help()?
             0
