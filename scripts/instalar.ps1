@@ -82,8 +82,12 @@ if (-not $cliSrc -or -not $guiSrc) {
         Write-Host "Compilando Navaja-Blood en modo release..." -ForegroundColor Cyan
         Push-Location $RepoRoot
         try {
+            blood pkg fetch
+            if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch fallo" }
             blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
+            if ($LASTEXITCODE -ne 0) { throw "blood build navaja.main fallo" }
             blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
+            if ($LASTEXITCODE -ne 0) { throw "blood build navaja.ui_spike.main fallo" }
         } finally {
             Pop-Location
         }

@@ -186,6 +186,9 @@ pwsh -File scripts/setup-blood-windows.ps1 -Version 0.0.25 -InstallLlvm
 Desde la raíz del repositorio (`Navaja-Blood`):
 
 ```powershell
+# Descargar los paquetes oficiales del lockfile (solo la primera vez tras clonar)
+blood pkg fetch
+
 # Comprobar tipos, ownership, capacidades y estilo en todo el workspace
 blood check
 blood lint

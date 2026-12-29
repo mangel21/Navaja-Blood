@@ -35,20 +35,27 @@ jobs:
         run: |
           pwsh -File scripts/setup-blood-windows.ps1 -Version 0.0.25 -InstallLlvm -NoPathUpdate
 
-      - name: Check, lint and test workspace
+      - name: Fetch Blood packages and check, lint and test workspace
         shell: pwsh
         run: |
           $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binaries
         shell: pwsh
         run: |
           $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
           blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify PE SUBSYSTEM:WINDOWS (no console window)
         shell: pwsh
