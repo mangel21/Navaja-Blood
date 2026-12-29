@@ -1,0 +1,393 @@
+/// Servidor MCP nativo por stdio (`navaja-blood mcp`) sobre `pkg/mcp` y `pkg/mcp.stdio`.
+/// Expone las herramientas principales de Navaja para agentes de IA con soporte de las
+/// especificaciones MCP 2025-06-18, 2025-11-25 y 2026-07-28, proteccion OneDrive CLOUD_ONLY
+/// y simulacion segura (`dry_run: true` por defecto en `navaja_mover`).
+namespace navaja
+
+priv const MCP_VERSION: str = "1.2.0"
+priv const MCP_INSTRUCTIONS: str = "Navaja-Blood: exploracion rapida de carpetas (sin descargar archivos OneDrive CLOUD_ONLY), busqueda paralela, deteccion exacta de duplicados BLAKE3 en streaming, inspeccion de imagenes y PDF, y conversion local de imagenes, tablas y documentos. Usa dry_run=true antes de mover archivos."
+
+@derive(std.Json)
+priv struct McpMapArgs {
+    pub dir: str = "."
+    pub top: u64 = 15u64
+}
+
+@derive(std.Json)
+priv struct McpSearchArgs {
+    pub dir: str = "."
+    pub query: str = "*"
+    pub ext: str = ""
+    pub min_kb: u64 = 0u64
+    pub max_kb: u64 = 0u64
+    pub limit: u64 = 100u64
+    pub local_only: bool = false
+    pub include_hidden: bool = false
+}
+
+@derive(std.Json)
+priv struct McpDupesArgs {
+    pub dir: str = "."
+    pub min_kb: u64 = 1u64
+    pub limit: u64 = 100u64
+}
+
+@derive(std.Json)
+priv struct McpPathArgs {
+    pub path: str
+}
+
+@derive(std.Json)
+priv struct McpPathsArgs {
+    pub paths: Vec<str>
+}
+
+@derive(std.Json)
+priv struct McpConvertArgs {
+    pub paths: Vec<str>
+    pub target: str
+    pub out_dir: str = ""
+    pub quality: u32 = 85u32
+    pub max_side: u32 = 0u32
+    pub rotate: u32 = 0u32
+    pub overwrite: bool = false
+}
+
+@derive(std.Json)
+priv struct McpMoveArgs {
+    pub paths: Vec<str>
+    pub dest: str
+    pub dry_run: bool = true
+    pub overwrite: bool = false
+}
+
+priv struct McpToolSpec {
+    name: str
+    title: str
+    desc: str
+    schema_json: str
+    read_only: bool
+}
+
+priv fn mcp_tool(spec: McpToolSpec) -> mcp.Tool fails { mcp.Error } {
+    let t = mcp.Tool.new(spec.name.clone(), spec.desc.clone(), mcp.Schema.parse(spec.schema_json)?)
+    mcp.Tool {
+        title: .Some(spec.title.clone()),
+        annotations: .Some(mcp.Tool.Annotations {
+            read_only_hint: .Some(spec.read_only),
+            destructive_hint: .Some(!spec.read_only),
+            open_world_hint: .Some(false),
+        }),
+        ..t
+    }
+}
+
+/// Construye el catalogo de herramientas MCP de Navaja-Blood.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        mcp_tool(McpToolSpec {
+            name: "navaja_mapa",
+            title: "Radiografia de carpeta",
+            desc: "Analiza una carpeta en paralelo (archivos, bytes por familia, cloud_only_files y mayores archivos) sin descargar archivos OneDrive solo en la nube.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Carpeta a analizar (por defecto '.')"},"top":{"type":"integer","description":"Numero maximo de archivos mas pesados (por defecto 15)"}},"additionalProperties":false}"#,
+            read_only: true,
+        })?,
+        mcp_tool(McpToolSpec {
+            name: "navaja_buscar",
+            title: "Buscar archivos",
+            desc: "Busca archivos recursivamente en paralelo con comodines (* y ?), filtro por extensiones, tamano y estado local.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string"},"query":{"type":"string","description":"Patron glob o fragmento de nombre"},"ext":{"type":"string","description":"Lista de extensiones separadas por comas, p. ej. pdf,csv"},"min_kb":{"type":"integer"},"max_kb":{"type":"integer"},"limit":{"type":"integer"},"local_only":{"type":"boolean"},"include_hidden":{"type":"boolean"}},"additionalProperties":false}"#,
+            read_only: true,
+        })?,
+        mcp_tool(McpToolSpec {
+            name: "navaja_duplicados",
+            title: "Detectar duplicados BLAKE3",
+            desc: "Detecta duplicados exactos en 3 fases (tamano -> prefijo 4 KB -> BLAKE3 en streaming de 256 KiB) saltando archivos OneDrive solo en la nube.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string"},"min_kb":{"type":"integer"},"limit":{"type":"integer"}},"additionalProperties":false}"#,
+            read_only: true,
+        })?,
+        mcp_tool(McpToolSpec {
+            name: "navaja_info",
+            title: "Inspeccionar archivos",
+            desc: "Devuelve familia, tamano, estado cloud_only, dimensiones orientadas EXIF (sin decodificar pixeles) y paginas PDF.",
+            schema_json: r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"],"additionalProperties":false}"#,
+            read_only: true,
+        })?,
+        mcp_tool(McpToolSpec {
+            name: "navaja_hash",
+            title: "Hash BLAKE3 en streaming",
+            desc: "Calcula el resumen BLAKE3 de un archivo en bloques de 256 KiB con memoria acotada.",
+            schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+            read_only: true,
+        })?,
+        mcp_tool(McpToolSpec {
+            name: "navaja_pdf_info",
+            title: "Informacion de PDF",
+            desc: "Inspecciona un archivo PDF en Blood puro (paginas, version, tamano).",
+            schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+            read_only: true,
+        })?,
+        mcp_tool(McpToolSpec {
+            name: "navaja_convertir",
+            title: "Convertir imagenes, tablas o documentos",
+            desc: "Convierte lotes en paralelo a jpg, png, webp, bmp, qoi, gif, tiff, tga, pdf, csv, json, tsv, md, html o txt.",
+            schema_json: r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}},"target":{"type":"string","description":"Formato destino: jpg, png, webp, bmp, qoi, gif, tiff, tga, pdf, csv, json, tsv, md, html o txt"},"out_dir":{"type":"string","description":"Carpeta de salida opcional"},"quality":{"type":"integer","description":"Calidad JPEG 1..100 (por defecto 85)"},"max_side":{"type":"integer","description":"Lado maximo en pixeles (0 = sin redimensionar)"},"rotate":{"type":"integer","description":"Rotacion en grados: 0, 90, 180 o 270"},"overwrite":{"type":"boolean","description":"Sobrescribir si ya existe el destino"}},"required":["paths","target"],"additionalProperties":false}"#,
+            read_only: false,
+        })?,
+        mcp_tool(McpToolSpec {
+            name: "navaja_mover",
+            title: "Mover archivos con seguridad",
+            desc: "Mueve archivos evitando colisiones; usa dry_run=true por defecto para simular antes de tocar el disco.",
+            schema_json: r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}},"dest":{"type":"string"},"dry_run":{"type":"boolean"},"overwrite":{"type":"boolean"}},"required":["paths","dest"],"additionalProperties":false}"#,
+            read_only: false,
+        })?,
+    ])?
+}
+
+@derive(std.Json)
+priv struct McpInfoEntry {
+    pub path: str
+    pub family: str
+    pub size: u64
+    pub cloud_only: bool
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub pages: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct McpPdfRow {
+    pub path: str
+    pub pages: u64
+    pub bytes: u64
+    pub version: str
+    pub valid: bool
+}
+
+/// Despacha una llamada a herramienta MCP sobre servicios puros (`MemFs` o `SystemFs`).
+pub fn dispatch_mcp_tool_portable(
+    name: str,
+    args_json: str,
+) -> mcp.Tool.Result needs { FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let raw = if args_json.trim().is_empty() { "{}" } else { args_json }
+    match name {
+        "navaja_mapa" => {
+            let a = std.json.decode<McpMapArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let t0 = std.sys.Clock.now()
+            let r = try { map_folder_par(a.dir, a.top)? } catch {
+                std.sys.IoError { kind, path } => return mcp.Tool.Result.error("E/S en ${path}: ${kind}")
+            }
+            r.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+            mcp.Tool.Result.text(std.json.encode(r))
+        }
+        "navaja_duplicados" => {
+            let a = std.json.decode<McpDupesArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let t0 = std.sys.Clock.now()
+            let lim = if a.limit == 0u64 { 100u64 } else { a.limit }
+            let r = try { find_duplicates_par(a.dir, a.min_kb * 1024u64, lim)? } catch {
+                std.sys.IoError { kind, path } => return mcp.Tool.Result.error("E/S en ${path}: ${kind}")
+            }
+            r.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+            mcp.Tool.Result.text(std.json.encode(r))
+        }
+        _ => dispatch_mcp_common(name, raw)
+    }
+}
+
+/// Despacha una llamada a herramienta MCP en Windows (escaneo Win32 en un pase para mapa/duplicados).
+priv fn dispatch_mcp_tool_live(
+    name: str,
+    args_json: str,
+) -> mcp.Tool.Result needs { FileOps, Win32FastFs, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let raw = if args_json.trim().is_empty() { "{}" } else { args_json }
+    match name {
+        "navaja_mapa" => {
+            let a = std.json.decode<McpMapArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let t0 = std.sys.Clock.now()
+            let r = map_folder_fast(a.dir, a.top)
+            r.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+            mcp.Tool.Result.text(std.json.encode(r))
+        }
+        "navaja_duplicados" => {
+            let a = std.json.decode<McpDupesArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let t0 = std.sys.Clock.now()
+            let lim = if a.limit == 0u64 { 100u64 } else { a.limit }
+            let r = find_duplicates_fast(a.dir, a.min_kb * 1024u64, lim)
+            r.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+            mcp.Tool.Result.text(std.json.encode(r))
+        }
+        _ => dispatch_mcp_common(name, raw)
+    }
+}
+
+priv fn dispatch_mcp_common(
+    name: str,
+    raw: str,
+) -> mcp.Tool.Result needs { FileOps, std.sys.Fs, std.tasks.Tasks } {
+    match name {
+        "navaja_buscar" => {
+            let a = std.json.decode<McpSearchArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let exts: Vec<str> = []
+            if !a.ext.is_empty() {
+                for part in a.ext.split(",") {
+                    let clean = ascii_lower(part.trim())
+                    if !clean.is_empty() { exts.push(clean) }
+                }
+            }
+            let filters = SearchFilters {
+                include_hidden: a.include_hidden,
+                local_only: a.local_only,
+                min_bytes: a.min_kb * 1024u64,
+                max_bytes: a.max_kb * 1024u64,
+                extensions: move exts,
+            }
+            let lim = if a.limit == 0u64 { 100u64 } else { a.limit }
+            let entries = try { search_filtered(a.dir, a.query, filters, lim)? } catch {
+                std.sys.IoError { kind, path } => return mcp.Tool.Result.error("E/S en ${path}: ${kind}")
+            }
+            let rows: Vec<McpInfoEntry> = []
+            for e in entries {
+                let family = match e.family { .Some(k) => k.slug(), .None => "other" }
+                rows.push(McpInfoEntry { path: e.path.clone(), family, size: e.size, cloud_only: e.cloud_only })
+            }
+            mcp.Tool.Result.text(std.json.encode(rows))
+        }
+        "navaja_info" => {
+            let a = std.json.decode<McpPathsArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let rows: Vec<McpInfoEntry> = []
+            for p in a.paths {
+                let st = try { std.sys.Fs.stat(p)? } catch {
+                    std.sys.IoError { kind, path } => return mcp.Tool.Result.error("E/S en ${path}: ${kind}")
+                }
+                let family = if st.kind is .Dir { "dir" } else { match kind_of(p) { .Some(k) => k.slug(), .None => "other" } }
+                let row = McpInfoEntry { path: p.clone(), family, size: st.len, cloud_only: FileOps.is_cloud_only(p) }
+                if !row.cloud_only && row.family == "image" {
+                    let dims: Option<(u32, u32)> = try { .Some(probe_oriented_dims(p)?) } catch {
+                        std.sys.IoError { .. } => .None
+                        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+                    }
+                    if dims is .Some((w, h)) {
+                        row.width = .Some(w)
+                        row.height = .Some(h)
+                    }
+                } else if !row.cloud_only && row.family == "pdf" {
+                    let info: Option<PdfInfo> = try { .Some(pdf_info(p)?) } catch {
+                        PdfEngineError.EmptyInput | PdfEngineError.Io { .. } | PdfEngineError.Pdf { .. } | PdfEngineError.InvalidPages { .. } | PdfEngineError.CloudOnly { .. } => .None
+                    }
+                    if info is .Some(pi) { row.pages = .Some(pi.pages) }
+                }
+                rows.push(move row)
+            }
+            mcp.Tool.Result.text(std.json.encode(rows))
+        }
+        "navaja_hash" => {
+            let a = std.json.decode<McpPathArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            if FileOps.is_cloud_only(a.path) { return mcp.Tool.Result.error(cloud_only_message(a.path)) }
+            let digest = try { hash_file_blake3(a.path)? } catch {
+                std.sys.IoError { kind, path } => return mcp.Tool.Result.error("E/S en ${path}: ${kind}")
+            }
+            mcp.Tool.Result.text(std.json.encode(HashRow { path: a.path.clone(), blake3: digest }))
+        }
+        "navaja_pdf_info" => {
+            let a = std.json.decode<McpPathArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let info = try { pdf_info(a.path)? } catch {
+                e => return mcp.Tool.Result.error(format_pdf_engine_error(e))
+            }
+            let row = McpPdfRow {
+                path: info.path,
+                pages: info.pages,
+                bytes: info.bytes,
+                version: "${info.version_major}.${info.version_minor}",
+                valid: info.valid,
+            }
+            mcp.Tool.Result.text(std.json.encode(row))
+        }
+        "navaja_convertir" => {
+            let a = std.json.decode<McpConvertArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let opts = ConvertOptions {
+                target: a.target,
+                quality: a.quality,
+                max_side: a.max_side,
+                out_dir: a.out_dir,
+                overwrite: a.overwrite,
+                rotate: a.rotate,
+            }
+            let res = try { convert_batch_par(a.paths, opts)? } catch {
+                std.sys.IoError { kind, path } => return mcp.Tool.Result.error("E/S en ${path}: ${kind}")
+            }
+            mcp.Tool.Result.text(std.json.encode(res))
+        }
+        "navaja_mover" => {
+            let a = std.json.decode<McpMoveArgs>(raw) catch {
+                e => return mcp.Tool.Result.error("Argumentos invalidos: ${e.format()}")
+            }
+            let steps = try { move_entries_with_ops(a.paths, a.dest, MoveOptions { overwrite: a.overwrite, dry_run: a.dry_run })? } catch {
+                std.sys.IoError { kind, path } => return mcp.Tool.Result.error("E/S en ${path}: ${kind}")
+            }
+            mcp.Tool.Result.text(std.json.encode(steps))
+        }
+        _ => mcp.Tool.Result.error("Herramienta desconocida: ${name}")
+    }
+}
+
+/// Ejecuta el servidor MCP por entrada/salida estandar (`navaja-blood mcp`).
+pub fn serve_mcp(portable: bool) -> u8 needs { FileOps, Win32FastFs, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let catalog = build_mcp_catalog()?
+        let cfg = mcp.Session.Config {
+            instructions: .Some(MCP_INSTRUCTIONS.clone()),
+            ..mcp.Session.Config.new("navaja-blood", MCP_VERSION.clone())
+        }
+        let session = mcp.Session.new(move cfg, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(ev) {
+            match move ev {
+                .CallTool(call) => {
+                    let out = if portable {
+                        dispatch_mcp_tool_portable(call.name, call.arguments_raw)
+                    } else {
+                        dispatch_mcp_tool_live(call.name, call.arguments_raw)
+                    }
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => {}
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("navaja-blood mcp: ${message}"); 1u8 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("navaja-blood mcp: ${message}"); 1u8 }
+    }
+}
+
+test "servidor MCP valida catalogo y despacha mapa, hash e info sobre MemFs" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, FileOps.Portable, std.tasks.Tasks.Deterministic } {
+        let _ = build_mcp_catalog()?
+        std.sys.Fs.make_dir_all("/mcp")?
+        std.sys.write_text("/mcp/a.txt", "hola navaja")?
+        let m = dispatch_mcp_tool_portable("navaja_mapa", r#"{"dir":"/mcp","top":5}"#)
+        assert m.status == .Ok
+        let h = dispatch_mcp_tool_portable("navaja_hash", r#"{"path":"/mcp/a.txt"}"#)
+        assert h.status == .Ok
+        let bad = dispatch_mcp_tool_portable("inexistente", "{}")
+        assert bad.status != .Ok
+    }
+}

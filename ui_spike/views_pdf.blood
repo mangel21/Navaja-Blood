@@ -1,0 +1,69 @@
+/// PDF: cola de documentos y ajustes para unir o extraer paginas.
+namespace navaja.ui_spike
+
+priv fn draw_pdf_center(s: State, st: Styles, mut v: ui.View<Msg>) {
+    draw_view_head("PDF", if s.pdf_queue.is_empty() && !s.pdf_error { "" } else { s.pdf_summary.clone() }, s.pdf_error, st, mut v)
+    v.row("pdf_bar", ui.Box { h: .Fixed(30.0), align: .Center, gap: 2.0 }) { mut v =>
+        v.button_box("add_pdfs", "Añadir…", .Hug, .Fixed(30.0), st.btn_soft, .PickPdfs)
+        v.button_box("paste_pdfs", "Pegar", .Hug, .Fixed(30.0), st.btn_ghost, .PasteClipboardPdfs)
+        v.button_box("clear_pdfs", "Vaciar la lista", .Hug, .Fixed(30.0), st.btn_ghost, .ClearPdfQueue)
+    }
+    hairline("pdf_sep", st, mut v)
+
+    if s.pdf_queue.is_empty() {
+        draw_empty("Arrastra documentos PDF aquí", "Únelos en el orden que quieras o extrae páginas sueltas.", st, mut v)
+        return
+    }
+    let name_w = center_room(s, v.width()) - 120.0
+    v.scroll("pdf_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("pdf_list", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..s.pdf_queue.len() {
+                let it = s.pdf_queue[i]
+                v.row_ix(i, ui.Box { h: .Fixed(QUEUE_ROW_H), align: .Center, gap: 2.0, style: if s.selected_pdf == .Some(i) { st.row_sel } else { st.row_idle } }) { mut v =>
+                    v.on_click(.SelectPdfItem(i))
+                    v.col("info", ui.Box { w: .Fill, gap: 2.0, style: st.clip }) { mut v =>
+                        v.text("name", fit_name(it.name, name_w, ui.Font.sized(13.5, ui.FACE_REGULAR), mut v), st.body)
+                        if it.valid {
+                            v.text("meta", "${it.pages} ${if it.pages == 1u64 { "página" } else { "páginas" }} · ${navaja.human_size(it.bytes)}", st.meta)
+                        } else {
+                            v.text("meta", it.error, st.err)
+                        }
+                    }
+                    icon_button("up", "arrow.up", "Subir en el orden", 26.0, st, mut v, .MovePdfUp(i))
+                    icon_button("dn", "arrow.down", "Bajar en el orden", 26.0, st, mut v, .MovePdfDown(i))
+                    icon_button("rm", "xmark", "Quitar de la lista", 26.0, st, mut v, .RemovePdfItem(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pdf_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.col("pdf_opts", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        draw_setting("pages", "Páginas que extraer", st, mut v) { mut v =>
+            v.field("page_spec", "1-3, 5, 8-", s.pdf_page_spec, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: field_look(st, s.pdf_page_spec) }, { move text: str => Msg.SetPdfPageSpec(move text) })
+            v.row("hint", ui.Box { pad: ui.Insets { left: 8.0 } }) { mut v => v.text("t", "Rangos, impares, pares o todas", st.meta) }
+        }
+        draw_setting("dest", "Destino", st, mut v) { mut v =>
+            draw_dest_row(s.pdf_out_dir, .PickPdfOutDir, .ResetPdfOutDir, st, mut v)
+            draw_switch_row("pdf_ow", "Reemplazar si ya existe", s.pdf_overwrite, st, mut v, .TogglePdfOverwrite)
+        }
+        if !s.pdf_last_dst.is_empty() {
+            draw_setting("last", "Último resultado", st, mut v) { mut v =>
+                v.row("name", ui.Box { pad: ui.Insets { left: 8.0 } }) { mut v => v.text("t", fit_name(leaf_name(s.pdf_last_dst), 236.0, ui.Font.sized(12.5, ui.FACE_REGULAR), mut v), st.sub) }
+            }
+        }
+    }
+    v.space()
+    if !s.pdf_last_dst.is_empty() {
+        v.row("pdf_res", ui.Box { gap: 4.0 }) { mut v =>
+            v.button_box("pdf_copy", "Copiar", .Fill, .Fixed(30.0), st.btn_ghost, .CopyPdfResult)
+            v.button_box("pdf_reveal", "Mostrar", .Fill, .Fixed(30.0), st.btn_ghost, .RevealPdfResult)
+        }
+        v.spacer("res_gap", .Fill, .Fixed(6.0))
+    }
+    let n = s.pdf_queue.len()
+    v.button_box("pdf_extract", "Extraer páginas", .Fill, .Fixed(34.0), st.btn_soft, .RunPdfExtract)
+    v.spacer("run_gap", .Fill, .Fixed(4.0))
+    v.button_box("pdf_merge", if n == 0u64 { "Unir" } else { "Unir ${n}" }, .Fill, .Fixed(34.0), if n == 0u64 { st.btn_soft } else { st.btn_pri }, .RunPdfMerge)
+}

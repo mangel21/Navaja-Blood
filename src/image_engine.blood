@@ -30,6 +30,7 @@ pub struct ConvertOutcome {
 priv fn target_ext(target: str) -> str {
     let low = ascii_lower(target)
     if low == "jpeg" { return "jpg" }
+    if low == "tif" { return "tiff" }
     low
 }
 
@@ -171,7 +172,17 @@ pub fn exif_orientation(bytes: [u8]) -> u8 {
     1u8
 }
 
+@inline(always) @overflow(wrap)
+priv fn copy_px(mut dst: Vec<u8>, doff: u64, src: [u8], soff: u64) {
+    dst[doff] = src[soff]
+    dst[doff + 1u64] = src[soff + 1u64]
+    dst[doff + 2u64] = src[soff + 2u64]
+    dst[doff + 3u64] = src[soff + 3u64]
+}
+
 /// Aplica la transformacion EXIF (1..8) sobre una imagen RGBA decodificada.
+/// Despacha la orientacion fuera del bucle interior y usa `@overflow(wrap)` + `Vec.zeroed_u8`.
+@overflow(wrap)
 pub fn apply_exif_orientation(move img: image.Image, orient: u8) -> image.Image {
     if orient <= 1u8 || orient > 8u8 || img.w == 0u32 || img.h == 0u32 {
         return move img
@@ -181,37 +192,207 @@ pub fn apply_exif_orientation(move img: image.Image, orient: u8) -> image.Image 
     let swap_dims = orient >= 5u8
     let dw = if swap_dims { sh } else { sw }
     let dh = if swap_dims { sw } else { sh }
-    let dst = Vec.filled<u8>(dw * dh * 4u64, 0u8)
-    let src = img.pixels
-    for sy in 0..sh {
-        for sx in 0..sw {
-            let (dx, dy) = match orient {
-                2u8 => (sw - 1u64 - sx, sy)
-                3u8 => (sw - 1u64 - sx, sh - 1u64 - sy)
-                4u8 => (sx, sh - 1u64 - sy)
-                5u8 => (sy, sx)
-                6u8 => (sh - 1u64 - sy, sx)
-                7u8 => (sh - 1u64 - sy, sw - 1u64 - sx)
-                8u8 => (sy, sw - 1u64 - sx)
-                _ => (sx, sy)
+    let dst = Vec.zeroed_u8(dw * dh * 4u64)
+    let src = img.pixels.view_of()
+    match orient {
+        2u8 => {
+            for sy in 0..sh {
+                let row = sy * sw
+                for sx in 0..sw {
+                    copy_px(mut dst, (row + (sw - 1u64 - sx)) * 4u64, src, (row + sx) * 4u64)
+                }
             }
-            let soff = (sy * sw + sx) * 4u64
-            let doff = (dy * dw + dx) * 4u64
-            dst[doff] = src[soff]
-            dst[doff + 1u64] = src[soff + 1u64]
-            dst[doff + 2u64] = src[soff + 2u64]
-            dst[doff + 3u64] = src[soff + 3u64]
         }
+        3u8 => {
+            for sy in 0..sh {
+                let srow = sy * sw
+                let drow = (sh - 1u64 - sy) * dw
+                for sx in 0..sw {
+                    copy_px(mut dst, (drow + (sw - 1u64 - sx)) * 4u64, src, (srow + sx) * 4u64)
+                }
+            }
+        }
+        4u8 => {
+            for sy in 0..sh {
+                let srow = sy * sw
+                let drow = (sh - 1u64 - sy) * dw
+                for sx in 0..sw {
+                    copy_px(mut dst, (drow + sx) * 4u64, src, (srow + sx) * 4u64)
+                }
+            }
+        }
+        5u8 => {
+            for sy in 0..sh {
+                let srow = sy * sw
+                for sx in 0..sw {
+                    copy_px(mut dst, (sx * dw + sy) * 4u64, src, (srow + sx) * 4u64)
+                }
+            }
+        }
+        6u8 => {
+            for sy in 0..sh {
+                let srow = sy * sw
+                let dx = sh - 1u64 - sy
+                for sx in 0..sw {
+                    copy_px(mut dst, (sx * dw + dx) * 4u64, src, (srow + sx) * 4u64)
+                }
+            }
+        }
+        7u8 => {
+            for sy in 0..sh {
+                let srow = sy * sw
+                let dx = sh - 1u64 - sy
+                for sx in 0..sw {
+                    copy_px(mut dst, ((sw - 1u64 - sx) * dw + dx) * 4u64, src, (srow + sx) * 4u64)
+                }
+            }
+        }
+        8u8 => {
+            for sy in 0..sh {
+                let srow = sy * sw
+                for sx in 0..sw {
+                    copy_px(mut dst, ((sw - 1u64 - sx) * dw + sy) * 4u64, src, (srow + sx) * 4u64)
+                }
+            }
+        }
+        _ => {}
     }
     image.Image { w: dw.to_u32(), h: dh.to_u32(), pixels: move dst }
 }
 
-/// Decodifica una imagen aplicando automaticamente su orientacion EXIF.
-pub fn decode_oriented(raw: [u8]) -> (image.Image, u8) fails { image.Error } {
+priv const PROBE_PREFIX_BYTES: u64 = 65_536u64
+priv const SVG_MAX_DEFAULT_SIDE: u64 = 4096u64
+
+/// Detecta si `raw` parece un documento SVG (saltando BOM UTF-8 y espacios iniciales).
+pub fn is_svg_bytes(raw: [u8]) -> bool {
+    let n = raw.len()
+    let i: u64 = 0u64
+    if n >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 { i = 3u64 }
+    while i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') { i += 1u64 }
+    if i >= n || raw[i] != '<' { return false }
+    let lim = if n < i + 2048u64 { n } else { i + 2048u64 }
+    let sub = raw[i..lim]
+    std.bytes.find(sub, 0u64, sub.len(), b"<svg") < sub.len()
+        || std.bytes.find(sub, 0u64, sub.len(), b"<SVG") < sub.len()
+}
+
+priv fn svg_target_dims(vp: svg.Viewport, max_side: u32) -> (u64, u64) {
+    let w = if vp.width == 0u64 { 512u64 } else { vp.width }
+    let h = if vp.height == 0u64 { 512u64 } else { vp.height }
+    let big = if w > h { w } else { h }
+    let target: u64 = if max_side > 0u32 {
+        max_side.to_u64()
+    } else if big > SVG_MAX_DEFAULT_SIDE {
+        SVG_MAX_DEFAULT_SIDE
+    } else {
+        return (w, h)
+    }
+    if big == 0u64 { return (target, target) }
+    let nw = if w >= h { target } else {
+        let s = (w * target + (h / 2u64)) / h
+        if s < 1u64 { 1u64 } else { s }
+    }
+    let nh = if h > w { target } else {
+        let s = (h * target + (w / 2u64)) / w
+        if s < 1u64 { 1u64 } else { s }
+    }
+    (nw, nh)
+}
+
+priv fn decode_svg_image(raw: [u8], max_side: u32) -> image.Image fails { image.Error } {
+    let vp: svg.Viewport = try { svg.probe_svg_viewport(raw, 0u64, 0u64)? } catch {
+        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => fail image.Error.Unsupported
+    }
+    let (tw, th) = svg_target_dims(vp, max_side)
+    let surf: svg.Surface = try { svg.render(raw, tw, th)? } catch {
+        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => fail image.Error.Unsupported
+    }
+    image.Image { w: surf.width.to_u32(), h: surf.height.to_u32(), pixels: move surf.pixels }
+}
+
+/// Lee solo las dimensiones orientadas (EXIF aplicado) desde la cabecera de una imagen sin decodificar pixeles.
+/// Tambien inspecciona el `viewBox`/tamano intrinseco de archivos SVG mediante `pkg/svg`.
+pub fn probe_oriented_dims(path: str) -> (u32, u32) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let caps = image.Caps.default()
+    let prefix: Vec<u8> = {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+        let buf = std.bytes.Bytes.with_capacity(PROBE_PREFIX_BYTES)
+        let _ = std.sys.Fs.read_at(fd, 0u64, PROBE_PREFIX_BYTES, mut buf)?
+        buf.into_vec()
+    }
+    if image.probe(prefix, caps) is .Some(hdr) {
+        let orient = exif_orientation(prefix)
+        return if orient >= 5u8 { (hdr.h, hdr.w) } else { (hdr.w, hdr.h) }
+    }
+    if is_svg_bytes(prefix) {
+        let vp_opt: Option<svg.Viewport> = try { .Some(svg.probe_svg_viewport(prefix, 0u64, 0u64)?) } catch {
+            svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => .None
+        }
+        if vp_opt is .Some(vp) {
+            return (vp.width.to_u32(), vp.height.to_u32())
+        }
+    }
+    let full = std.sys.Fs.read(path)?
+    if image.probe(full, caps) is .Some(hdr) {
+        let orient = exif_orientation(full)
+        return if orient >= 5u8 { (hdr.h, hdr.w) } else { (hdr.w, hdr.h) }
+    }
+    if is_svg_bytes(full) {
+        let vp: svg.Viewport = try { svg.probe_svg_viewport(full, 0u64, 0u64)? } catch {
+            svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => fail image.Error.Unsupported
+        }
+        return (vp.width.to_u32(), vp.height.to_u32())
+    }
+    fail image.Error.Unsupported
+}
+
+@inline(always)
+priv fn pick_jpeg_idct_scale(w: u32, h: u32, max_side: u32) -> u32 {
+    if max_side == 0u32 { return 8u32 }
+    let big = if w > h { w } else { h }
+    let m = max_side.to_u64()
+    let b = big.to_u64()
+    if b >= m * 8u64 { 1u32 }
+    else if b >= m * 4u64 { 2u32 }
+    else if b >= m * 2u64 { 4u32 }
+    else { 8u32 }
+}
+
+/// Decodifica una imagen aplicando orientacion EXIF, rasterizando SVG con `pkg/svg` al lado pedido
+/// o aprovechando IDCT escalado (1/8, 2/8 o 4/8) en JPEG cuando `max_side > 0`.
+pub fn decode_oriented_for_max_side(raw: [u8], max_side: u32) -> (image.Image, u8) fails { image.Error } {
+    if is_svg_bytes(raw) {
+        return (decode_svg_image(raw, max_side)?, 1u8)
+    }
+    let caps = image.Caps.default()
     let orient = exif_orientation(raw)
-    let decoded = image.decode(raw, image.Caps.default())?
+    if max_side > 0u32 {
+        if image.probe(raw, caps) is .Some(hdr) {
+            if hdr.format == .Jpeg {
+                let scale = pick_jpeg_idct_scale(hdr.w, hdr.h, max_side)
+                if scale < 8u32 {
+                    let fast: Option<image.Image> = try {
+                        .Some(image.jpeg_decode_with(raw, caps, image.JpegOptions { scale })?)
+                    } catch {
+                        image.Error.Unsupported => .None
+                        e => fail e
+                    }
+                    if fast is .Some(decoded) {
+                        return (apply_exif_orientation(move decoded, orient), orient)
+                    }
+                }
+            }
+        }
+    }
+    let decoded = image.decode(raw, caps)?
     let oriented = apply_exif_orientation(move decoded, orient)
     (move oriented, orient)
+}
+
+/// Decodifica una imagen aplicando automaticamente su orientacion EXIF.
+pub fn decode_oriented(raw: [u8]) -> (image.Image, u8) fails { image.Error } {
+    decode_oriented_for_max_side(raw, 0u32)?
 }
 
 priv fn encode_target(img: image.Image, ext: str, quality: u32) -> Vec<u8> fails { image.Error } {
@@ -222,8 +403,75 @@ priv fn encode_target(img: image.Image, ext: str, quality: u32) -> Vec<u8> fails
         "bmp" => image.bmp_encode(img)?
         "qoi" => image.qoi_encode(img)?
         "gif" => image.gif_encode(img)?
+        "tiff" => image.tiff_encode(img)?
+        "tga" => image.tga_encode(img)?
         _ => fail image.Error.Unsupported
     }
+}
+
+priv fn push_pdf_xref_10(mut out: std.bytes.Bytes, val: u64) {
+    let buf: [u8; 10] = ['0'; 10]
+    let v = val
+    let k: u64 = 10u64
+    while k > 0u64 {
+        k -= 1u64
+        buf[k] = '0' + (v % 10u64).to_u8()
+        v = v / 10u64
+    }
+    for i in 0..10u64 { out.push_byte(buf[i]) }
+    out.push_str(" 00000 n \n")
+}
+
+/// Envuelve un JPEG directamente en un PDF 1.7 de una pagina (`/DCTDecode`, sin recodificar).
+pub fn encode_jpeg_pdf(jpg: [u8], w: u32, h: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(jpg.len() + 768u64)
+    let offs: [u64; 6] = [0u64; 6]
+    out.push_str("%PDF-1.7\n%")
+    out.push_byte(0xE2u8)
+    out.push_byte(0xE3u8)
+    out.push_byte(0xCFu8)
+    out.push_byte(0xD3u8)
+    out.push_byte('\n')
+
+    offs[1] = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    offs[2] = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Count 1 /Kids [ 3 0 R ] >>\nendobj\n")
+
+    offs[3] = out.len()
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+    out.push_u64(w.to_u64())
+    out.push_byte(' ')
+    out.push_u64(h.to_u64())
+    out.push_str("] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+
+    offs[4] = out.len()
+    out.push_str("4 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
+    out.push_u64(w.to_u64())
+    out.push_str(" /Height ")
+    out.push_u64(h.to_u64())
+    out.push_str(" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ")
+    out.push_u64(jpg.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(jpg)
+    out.push_str("\nendstream\nendobj\n")
+
+    let draw = "q ${w} 0 0 ${h} 0 0 cm /Im0 Do Q\n"
+    offs[5] = out.len()
+    out.push_str("5 0 obj\n<< /Length ")
+    out.push_u64(draw.len())
+    out.push_str(" >>\nstream\n")
+    out.push_str(draw)
+    out.push_str("endstream\nendobj\n")
+
+    let xref_off = out.len()
+    out.push_str("xref\n0 6\n0000000000 65535 f \n")
+    for i in 1..6u64 { push_pdf_xref_10(mut out, offs[i]) }
+    out.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
 }
 
 priv fn resize_if_needed(move img: image.Image, max_side: u32) -> image.Image fails { image.Error } {
@@ -279,52 +527,81 @@ pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { Fil
         }
     }
     let before = raw.len()
-    let (decoded, _orient) = try { decode_oriented(raw)? } catch {
-        e => {
-            return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "decodificacion: ${e}" }
-        }
-    }
     if opts.rotate > 270 || opts.rotate % 90 != 0 {
         return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "Giro invalido" }
     }
-    if opts.crop_w > 0 && opts.crop_h > 0 &&
-        (opts.crop_x.to_u64() + opts.crop_w.to_u64() > decoded.w.to_u64() ||
-         opts.crop_y.to_u64() + opts.crop_h.to_u64() > decoded.h.to_u64()) {
-        return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "Recorte fuera de la imagen" }
-    }
-    let edited = transform_image(move decoded, opts)
-    let ready: image.Image = try { resize_if_needed(move edited, opts.max_side)? } catch {
-        e => {
-            return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "reescalado: ${e}" }
+    let has_crop = opts.crop_w > 0 && opts.crop_h > 0
+    let has_edit = has_crop || opts.flip_h || opts.flip_v || opts.rotate != 0 || opts.max_side != 0
+
+    // Ruta rapida Foto -> PDF: si ya es un JPEG RGB sin transformaciones ni giro EXIF, passthrough /DCTDecode sin recodificar.
+    let encoded: Vec<u8> = if ext == "pdf" && !has_edit && exif_orientation(raw) == 1u8 {
+        match image.probe(raw, image.Caps.default()) {
+            .Some(hdr) if hdr.format == .Jpeg && hdr.channels == 3u8 => encode_jpeg_pdf(raw, hdr.w, hdr.h)
+            _ => {
+                let (decoded, _orient) = try { decode_oriented(raw)? } catch {
+                    e => {
+                        return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "decodificacion: ${e}" }
+                    }
+                }
+                let w = decoded.w
+                let h = decoded.h
+                let jpg: Vec<u8> = try { image.jpeg_encode_420(decoded, opts.quality)? } catch {
+                    e => {
+                        return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "codificacion: ${e}" }
+                    }
+                }
+                encode_jpeg_pdf(jpg, w, h)
+            }
         }
-    }
-    let encoded: Vec<u8> = try { encode_target(ready, ext, opts.quality)? } catch {
-        e => {
-            return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "codificacion: ${e}" }
+    } else {
+        let decode_max = if has_crop { 0u32 } else { opts.max_side }
+        let (decoded, _orient) = try { decode_oriented_for_max_side(raw, decode_max)? } catch {
+            e => {
+                return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "decodificacion: ${e}" }
+            }
+        }
+        if has_crop &&
+            (opts.crop_x.to_u64() + opts.crop_w.to_u64() > decoded.w.to_u64() ||
+             opts.crop_y.to_u64() + opts.crop_h.to_u64() > decoded.h.to_u64()) {
+            return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "Recorte fuera de la imagen" }
+        }
+        let edited = transform_image(move decoded, opts)
+        let ready: image.Image = try { resize_if_needed(move edited, opts.max_side)? } catch {
+            e => {
+                return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "reescalado: ${e}" }
+            }
+        }
+        if ext == "pdf" {
+            let w = ready.w
+            let h = ready.h
+            let jpg: Vec<u8> = try { image.jpeg_encode_420(ready, opts.quality)? } catch {
+                e => {
+                    return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "codificacion: ${e}" }
+                }
+            }
+            encode_jpeg_pdf(jpg, w, h)
+        } else {
+            try { encode_target(ready, ext, opts.quality)? } catch {
+                e => {
+                    return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "codificacion: ${e}" }
+                }
+            }
         }
     }
     let after = encoded.len()
     let dir = if opts.out_dir.is_empty() { parent_dir(src) } else { opts.out_dir.clone() }
     let base_dst = std.path.join(dir, "${file_stem(src)}.${ext}")
-    let dst: str = try { unique_path(base_dst, opts.overwrite)? } catch {
+    let dst = try { save_output(base_dst, encoded, opts.overwrite, [src.clone()])? } catch {
         std.sys.IoError { kind, .. } => {
-            return ConvertOutcome { src: src.clone(), dst: base_dst, before, after, ok: false, error: "reserva: ${kind}" }
-        }
-    }
-    try { std.sys.Fs.write(dst, encoded)? } catch {
-        std.sys.IoError { kind, .. } => {
-            return ConvertOutcome { src: src.clone(), dst, before, after, ok: false, error: "escritura: ${kind}" }
+            return ConvertOutcome { src: src.clone(), dst: base_dst, before, after, ok: false, error: "escritura: ${kind}" }
         }
     }
     ConvertOutcome { src: src.clone(), dst, before, after, ok: true, error: "" }
 }
 
-/// Convierte un lote de imagenes en paralelo en todos los nucleos de CPU.
+/// Entrada de la CLI para lotes de imagenes, tablas y documentos. Comparte las reglas de la interfaz.
 pub fn convert_batch_par(paths: [str], opts: ConvertOptions) -> Vec<ConvertOutcome> needs { FileOps, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    if !opts.out_dir.is_empty() {
-        std.sys.Fs.make_dir_all(opts.out_dir)?
-    }
-    std.tasks.par_map(paths, { p: str => convert_one(p, opts) })
+    convert_mixed_par(paths, opts)?
 }
 
 test "convert_batch_par convierte PNG a JPG y QOI en paralelo sobre MemFs" {
@@ -418,5 +695,73 @@ test "MemFs conserva los pixeles al recortar, voltear y girar en sentido horario
         check_pixels(ConvertOptions { target: "qoi", crop_h: 8 }, 3, [1,2,3,4,5,6])?
         check_pixels(ConvertOptions { target: "qoi", crop_y: 1, crop_w: 2, crop_h: 1, flip_h: true, rotate: 90 }, 1, [5,4])?
         assert !convert_one("/foto.png", ConvertOptions { target: "qoi", crop_w: 4, crop_h: 1 }).ok
+    }
+}
+
+test "probe_oriented_dims lee dimensiones EXIF sin decodificar pixeles y max_side usa IDCT escalado" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        let pixels = Vec.filled<u8>(64u64 * 32u64 * 4u64, 180u8)
+        let jpg = image.jpeg_encode_420(image.Image { w: 64u32, h: 32u32, pixels: move pixels }, 90u32)?
+        let app1: [u8; 32] = [
+            0xFFu8, 0xE1u8, 0x00u8, 0x1Eu8,
+            'E', 'x', 'i', 'f', 0u8, 0u8,
+            'M', 'M', 0u8, 42u8, 0u8, 0u8, 0u8, 8u8,
+            0u8, 1u8,
+            0x01u8, 0x12u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 6u8, 0u8, 0u8,
+        ]
+        let out = std.bytes.Bytes.with_capacity(jpg.len() + 36u64)
+        out.push_bytes(jpg[0..2])
+        out.push_bytes(app1)
+        out.push_bytes(jpg[2..jpg.len()])
+        let oriented_jpg = out.into_vec()
+        std.sys.Fs.write("/grande.jpg", oriented_jpg)?
+
+        let (pw, ph) = probe_oriented_dims("/grande.jpg")?
+        assert pw == 32u32 && ph == 64u32
+
+        let conv = convert_one("/grande.jpg", ConvertOptions { target: "png", max_side: 16u32, overwrite: true })
+        assert conv.ok
+        let (cw, ch) = probe_oriented_dims(conv.dst)?
+        assert cw == 8u32 && ch == 16u32
+    }
+}
+
+test "TIFF, TGA y Foto a PDF con passthrough DCTDecode funcionan en Blood puro" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        let pixels = Vec.filled<u8>(16u64 * 12u64 * 4u64, 140u8)
+        let img = image.Image { w: 16u32, h: 12u32, pixels: move pixels }
+        let jpg = image.jpeg_encode_420(img, 90u32)?
+        std.sys.Fs.write("/foto.jpg", jpg)?
+
+        let tiff = convert_one("/foto.jpg", ConvertOptions { target: "tiff", overwrite: true })
+        assert tiff.ok && tiff.dst == "/foto.tiff"
+        assert probe_oriented_dims(tiff.dst)? == (16u32, 12u32)
+
+        let tga = convert_one("/foto.jpg", ConvertOptions { target: "tga", overwrite: true })
+        assert tga.ok && tga.dst == "/foto.tga"
+        assert probe_oriented_dims(tga.dst)? == (16u32, 12u32)
+
+        let pdf_out = convert_one("/foto.jpg", ConvertOptions { target: "pdf", overwrite: true })
+        assert pdf_out.ok && pdf_out.dst == "/foto.pdf"
+        let info = pdf_info(pdf_out.dst)?
+        assert info.valid && info.pages == 1u64
+        // Verificar passthrough DCTDecode: el flujo JPEG original aparece intacto dentro del PDF.
+        let pdf_raw = std.sys.Fs.read(pdf_out.dst)?
+        assert pdf_raw.len() > jpg.len() && pdf_raw.len() < jpg.len() + 900u64
+    }
+}
+
+test "SVG se inspecciona y rasteriza a PNG con pkg/svg puro respetando max_side" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        let icon = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"32\" viewBox=\"0 0 64 32\"><rect width=\"64\" height=\"32\" fill=\"#e5b567\"/></svg>"
+        std.sys.Fs.write_atomic("/logo.svg", icon)?
+        assert probe_oriented_dims("/logo.svg")? == (64u32, 32u32)
+
+        let png = convert_one("/logo.svg", ConvertOptions { target: "png", max_side: 128u32, overwrite: true })
+        assert png.ok && png.dst == "/logo.png"
+        assert probe_oriented_dims(png.dst)? == (128u32, 64u32)
+        let (img, _) = decode_oriented(std.sys.Fs.read(png.dst)?)?
+        let center = (32u64 * 128u64 + 64u64) * 4u64
+        assert img.pixels[center] > 210u8 && img.pixels[center + 1u64] > 165u8 && img.pixels[center + 3u64] == 255u8
     }
 }

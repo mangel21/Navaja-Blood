@@ -19,6 +19,10 @@ dist/
 # Capturas y renders generados localmente
 ui_spike/*.png
 
+# Python (scripts de prueba)
+__pycache__/
+*.pyc
+
 # Entorno y sistema operativo
 .vscode/
 .DS_Store

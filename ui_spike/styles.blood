@@ -1,0 +1,281 @@
+/// Estilos por tema y piezas comunes de las vistas.
+/// Dos reglas: nada lleva caja si no la necesita, y el acento es de la accion principal y de lo activo.
+namespace navaja.ui_spike
+
+priv struct Styles {
+    root: ui.StyleId
+    topbar: ui.StyleId
+    rail: ui.StyleId
+    panel: ui.StyleId
+    center: ui.StyleId
+    line: ui.StyleId
+    clip: ui.StyleId
+    float_panel: ui.StyleId
+    well: ui.StyleId
+    // Texto
+    brand: ui.StyleId
+    title: ui.StyleId
+    group: ui.StyleId
+    strong: ui.StyleId
+    body: ui.StyleId
+    sub: ui.StyleId
+    meta: ui.StyleId
+    label: ui.StyleId
+    sort_on: ui.StyleId
+    help_key: ui.StyleId
+    num: ui.StyleId
+    num_right: ui.StyleId
+    ok: ui.StyleId
+    err: ui.StyleId
+    // Navegacion y filas
+    nav_idle_box: ui.StyleId
+    nav_active_box: ui.StyleId
+    nav_idle_txt: ui.StyleId
+    nav_active_txt: ui.StyleId
+    row_idle: ui.StyleId
+    row_sel: ui.StyleId
+    // Controles
+    btn_ghost: ui.StyleId
+    btn_on: ui.StyleId
+    btn_soft: ui.StyleId
+    btn_pri: ui.StyleId
+    btn_err: ui.StyleId
+    field: ui.StyleId
+    field_hint: ui.StyleId
+    chk_idle: ui.StyleId
+    chk_show: ui.StyleId
+    chk_on: ui.StyleId
+    chip_idle: ui.StyleId
+    chip_active: ui.StyleId
+    chip_txt_idle: ui.StyleId
+    chip_txt_active: ui.StyleId
+    // Tintas de los iconos
+    ink: ui.Color
+    ink_soft: ui.Color
+    ink_accent: ui.Color
+    load: LoadInks
+    load_rail: LoadInks
+    /// Color de cada familia, en el orden de `ALL_KINDS`.
+    family: [ui.Color; 7]
+}
+
+/// Boton sin caja: solo se tine al pasar por encima. El fondo va transparente a proposito: sin `bg`,
+/// el motor pinta los botones con su propio tono oscuro.
+priv fn ghost_style(p: Palette, ink: ui.Color) -> ui.Style {
+    ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center),
+        color: .Some(ink),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.raise),
+        pressed_bg: .Some(p.raise_2),
+        radius: 6.0,
+        pad: ui.Insets.xy(9.0, 4.0),
+    }
+}
+
+priv fn text_style(size: f32, face: u8, ink: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(ink) }
+}
+
+/// Campo de texto; `ink` es la tinta del valor o la del ejemplo cuando esta vacio.
+priv fn field_style(p: Palette, ink: ui.Color) -> ui.Style {
+    ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        color: .Some(ink),
+        caret_ink: .Some(p.accent),
+        bg: .Some(p.raise),
+        hover_bg: .Some(p.raise),
+        pressed_bg: .Some(p.raise),
+        border_w: 1.0,
+        border: .Some(p.raise),
+        hover_border: .Some(p.line_2),
+        pressed_border: .Some(p.line_2),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    }
+}
+
+priv fn check_style(ink: ui.Color, bg: ui.Color, border: ui.Color, hover_border: ui.Color) -> ui.Style {
+    ui.Style {
+        font: ui.Font.aligned(10.5, ui.FACE_BOLD, .Center),
+        color: .Some(ink),
+        bg: .Some(bg),
+        hover_bg: .Some(bg),
+        border_w: 1.0,
+        border: .Some(border),
+        hover_border: .Some(hover_border),
+        inherit_hover: true,
+        radius: 5.0,
+        pad: ui.Insets.zero(),
+    }
+}
+
+priv fn build_styles(theme: u64, p: Palette, mut v: ui.View<Msg>) -> Styles {
+    let family: [ui.Color; 7] = [p.fg_2; 7]
+    for i in 0..7u64 {
+        family[i] = ui.Color.from_rgb(if is_light(theme) { FAMILY_LIGHT[i] } else { FAMILY_DARK[i] }, 1.0)
+    }
+    let ghost = ghost_style(p, p.fg_2)
+    let nav = ui.Style { hover_bg: .Some(p.raise), pressed_bg: .Some(p.raise_2), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let row = ui.Style { hover_bg: .Some(p.raise), pressed_bg: .Some(p.raise_2), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let chip = ui.Style { hover_bg: .Some(p.raise), pressed_bg: .Some(p.raise_2), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
+    let clear = ui.Color.clear()
+    Styles {
+        root: v.style(ui.Style { bg: .Some(p.bg) }),
+        topbar: v.style(ui.Style { bg: .Some(p.rail), pad: ui.Insets { left: 22.0, top: 4.0, right: 10.0, bottom: 4.0 } }),
+        rail: v.style(ui.Style { bg: .Some(p.rail), pad: ui.Insets.xy(12.0, 14.0) }),
+        panel: v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(14.0, 18.0) }),
+        // Sin fondo propio: es el de la ventana, y la malla del arrastre va entre los dos
+        center: v.style(ui.Style { pad: ui.Insets.xy(CENTER_PAD_X, 14.0) }),
+        line: v.style(ui.Style { bg: .Some(p.line) }),
+        clip: v.style(ui.Style { clip_children: true }),
+        float_panel: v.style(ui.Style {
+            overlay: true,
+            blocks_input: true,
+            bg: .Some(p.float),
+            border_w: 1.0,
+            border: .Some(p.line_2),
+            radius: 12.0,
+            pad: ui.Insets.all(20.0),
+            shadow_blur: 40.0,
+            shadow_dy: 14.0,
+            shadow_alpha: if is_light(theme) { 0.16 } else { 0.45 },
+        }),
+        well: v.style(ui.Style { bg: .Some(p.raise), radius: 8.0, clip_children: true, pad: ui.Insets.xy(12.0, 10.0) }),
+
+        brand: v.style(ui.Style { font: ui.Font.sized(17.0, FACE_DISPLAY), color: .Some(p.fg), bg: .Some(clear), ..nav }),
+        title: v.style(text_style(20.0, FACE_DISPLAY, p.fg)),
+        group: v.style(text_style(15.0, FACE_DISPLAY, p.fg)),
+        strong: v.style(text_style(13.0, ui.FACE_SEMIBOLD, p.fg)),
+        body: v.style(text_style(13.5, ui.FACE_REGULAR, p.fg)),
+        sub: v.style(text_style(12.5, ui.FACE_REGULAR, p.fg_2)),
+        meta: v.style(text_style(12.0, ui.FACE_REGULAR, p.fg_3)),
+        label: v.style(text_style(12.0, ui.FACE_MEDIUM, p.fg_3)),
+        sort_on: v.style(text_style(12.0, ui.FACE_SEMIBOLD, p.fg)),
+        help_key: v.style(text_style(12.0, ui.FACE_REGULAR, p.fg)),
+        num: v.style(text_style(11.5, ui.FACE_TABULAR_MONO, p.fg_3)),
+        num_right: v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, .Right), color: .Some(p.fg_3) }),
+        ok: v.style(text_style(12.5, ui.FACE_REGULAR, p.ok)),
+        err: v.style(text_style(12.5, ui.FACE_REGULAR, p.err)),
+
+        nav_idle_box: v.style(nav),
+        nav_active_box: v.style(ui.Style { bg: .Some(p.raise), ..nav }),
+        nav_idle_txt: v.style(text_style(13.5, ui.FACE_REGULAR, p.fg_2)),
+        nav_active_txt: v.style(text_style(13.5, ui.FACE_MEDIUM, p.fg)),
+        row_idle: v.style(row),
+        row_sel: v.style(ui.Style { bg: .Some(p.raise_2), hover_bg: .Some(p.raise_2), ..row }),
+
+        btn_ghost: v.style(ghost),
+        btn_on: v.style(ui.Style { color: .Some(p.accent), ..ghost }),
+        btn_soft: v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center),
+            color: .Some(p.fg),
+            bg: .Some(p.raise),
+            hover_bg: .Some(p.raise_2),
+            ..ghost
+        }),
+        btn_pri: v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center),
+            color: .Some(p.accent),
+            bg: .Some(ui.Color.mix_srgb(p.bg, p.accent, 0.15)),
+            hover_bg: .Some(ui.Color.mix_srgb(p.bg, p.accent, 0.22)),
+            pressed_bg: .Some(ui.Color.mix_srgb(p.bg, p.accent, 0.28)),
+            radius: 7.0,
+            pad: ui.Insets.xy(14.0, 5.0),
+        }),
+        btn_err: v.style(ghost_style(p, p.err)),
+        field: v.style(field_style(p, p.fg)),
+        field_hint: v.style(field_style(p, p.fg_3)),
+        chk_idle: v.style(check_style(p.fg_3, clear, clear, p.line_2)),
+        chk_show: v.style(check_style(p.fg_3, clear, p.line_2, p.fg_3)),
+        chk_on: v.style(check_style(p.accent_ink, p.accent, p.accent, p.accent)),
+        chip_idle: v.style(chip),
+        chip_active: v.style(ui.Style { bg: .Some(p.raise_2), hover_bg: .Some(p.raise_2), ..chip }),
+        chip_txt_idle: v.style(text_style(12.5, ui.FACE_REGULAR, p.fg_2)),
+        chip_txt_active: v.style(text_style(12.5, ui.FACE_SEMIBOLD, p.fg)),
+
+        ink: p.fg_2,
+        ink_soft: p.fg_3,
+        ink_accent: p.accent,
+        load: LoadInks { bg: p.bg, accent: p.accent },
+        load_rail: LoadInks { bg: p.rail, accent: p.accent },
+        family,
+    }
+}
+
+priv fn field_look(st: Styles, value: str) -> ui.StyleId {
+    if value.is_empty() { st.field_hint } else { st.field }
+}
+
+/// Icono de Windows (Segoe Fluent) centrado en su hueco.
+priv fn glyph(key: str, symbol: str, box_pt: f32, size: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.system_symbol(key, symbol, box_pt, size, 0u8, ui.IconTint.Color { color: ink })
+    v.decorative()
+}
+
+/// Boton de solo icono, con nombre para el lector de pantalla.
+priv fn icon_button(key: str, symbol: str, name: str, side: f32, st: Styles, mut v: ui.View<Msg>, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st.chip_idle, pad: ui.Insets.zero() }) { mut v =>
+        glyph("g", symbol, 16.0, 12.0, st.ink, mut v)
+    }
+    v.on_click(move msg)
+    v.describe_label(name)
+}
+
+/// Opcion de un grupo: la elegida solo se tine y gana peso.
+priv fn chip(ix: u64, label: str, on: bool, st: Styles, mut v: ui.View<Msg>, move msg: Msg) {
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .Center, style: if on { st.chip_active } else { st.chip_idle }, pad: ui.Insets.zero() }) { mut v =>
+        v.text("t", label, if on { st.chip_txt_active } else { st.chip_txt_idle })
+    }
+    v.on_click(move msg)
+    v.describe_radio(on)
+}
+
+/// Accion del inspector: una linea limpia con su atajo a la derecha.
+priv fn action_row(key: str, label: str, hint: str, st: Styles, mut v: ui.View<Msg>, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, style: st.chip_idle }) { mut v =>
+        v.text("t", label, st.chip_txt_idle)
+        v.space()
+        if !hint.is_empty() { v.text("k", hint, st.meta) }
+    }
+    v.on_click(move msg)
+}
+
+priv fn hairline(key: str, st: Styles, mut v: ui.View<Msg>) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
+}
+
+/// Aviso centrado para una lista sin nada.
+priv fn draw_empty(title: str, hint: str, st: Styles, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        v.text("t", title, st.group)
+        if !hint.is_empty() { v.text("h", hint, st.meta) }
+    }
+}
+
+/// Acorta por el medio lo que no cabe en `room`, dejando ver el final y la extension.
+priv fn fit_name(name: str, room: f32, font: ui.Font, mut v: ui.View<Msg>) -> str {
+    // Ninguna letra de la interfaz pasa de 1,1 veces el cuerpo
+    if name.len().to_f32() * font.effective_pt() * 1.1 <= room { return name.clone() }
+    let w = v.measure_text(name, font)
+    if w <= room || room <= 0.0 { return name.clone() }
+    let n = name.len()
+    let keep = (n.to_f32() * room / w * 0.94).to_u64()
+    let tail: u64 = if keep > 24u64 { 10u64 } else { keep / 3u64 }
+    let head = name.floor_char_boundary(if keep > tail + 1u64 { keep - tail - 1u64 } else { 1u64 })
+    let from = name.floor_char_boundary(n - tail)
+    "${name[0u64..head]}…${name[from..n]}"
+}
+
+/// Quita carpetas por la izquierda hasta que la ruta cabe en `room`.
+priv fn fit_path(path: str, room: f32, font: ui.Font, mut v: ui.View<Msg>) -> str {
+    if v.measure_text(path, font) <= room { return path.clone() }
+    let bytes: [u8] = path
+    let n = bytes.len()
+    for i in 1u64..n {
+        if bytes[i] != '\\' && bytes[i] != '/' { continue }
+        let tail = "…${path[i..n]}"
+        if v.measure_text(tail, font) <= room { return tail }
+    }
+    fit_name(leaf_name(path), room, font, mut v)
+}

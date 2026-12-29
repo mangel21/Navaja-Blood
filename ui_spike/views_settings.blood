@@ -1,0 +1,199 @@
+/// Ajustes: lo que se elige una vez y no hace falta tener siempre a la vista.
+namespace navaja.ui_spike
+
+priv const SETTINGS_W: f32 = 600.0
+priv const THEME_CARD_H: f32 = 88.0
+/// Con menos alto, Ajustes se aprieta para que todo siga a la vista en la ventana minima.
+priv const SETTINGS_TIGHT_H: f32 = 610.0
+priv const TIGHT_CARD_H: f32 = 60.0
+
+priv fn bar_style(ink: ui.Color) -> ui.Style {
+    ui.Style { bg: .Some(ink), corners: ui.CornerShape.Capsule }
+}
+
+/// Marco de una tarjeta: el acento dice cual esta elegida.
+priv fn card_style(bg: ui.Color, on: bool, edge: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg),
+        radius: 8.0,
+        border_w: if on { 2.0 } else { 1.0 },
+        border: .Some(if on { edge.accent } else { edge.line_2 }),
+        hover_border: .Some(if on { edge.accent } else { edge.fg_3 }),
+        inherit_hover: true,
+        pad: ui.Insets.all(2.0),
+    }
+}
+
+/// Nombre de la tarjeta, con la marca si es la elegida.
+priv fn draw_card_name(name: str, on: bool, st: Styles, mut v: ui.View<Msg>) {
+    v.row("name", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
+        v.text("t", name, if on { st.chip_txt_active } else { st.chip_txt_idle })
+        v.space()
+        if on { glyph("on", "checkmark", 14.0, 11.0, st.ink_accent, mut v) }
+    }
+}
+
+/// La ventana en miniatura, con los colores de su propio tema.
+priv fn draw_theme_mini(theme: u64, on: bool, card_h: f32, edge: Palette, mut v: ui.View<Msg>) {
+    let p = palette_for(theme)
+    let frame = v.style(card_style(p.bg, on, edge))
+    let side = v.style(ui.Style { bg: .Some(p.rail), radii: .Some(ui.CornerRadii.new(6.0, 0.0, 0.0, 6.0)), pad: ui.Insets.xy(7.0, 11.0) })
+    let page = v.style(ui.Style { pad: ui.Insets.xy(11.0, if card_h < THEME_CARD_H { 8.0 } else { 11.0 }) })
+    let line = v.style(ui.Style { bg: .Some(p.line) })
+    let ink = v.style(bar_style(p.fg))
+    let soft = v.style(bar_style(p.line_2))
+    let accent = v.style(bar_style(p.accent))
+    v.row("mini", ui.Box { h: .Fixed(card_h), style: frame }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(30.0), h: .Fill, gap: 7.0, style: side }) { mut v =>
+            v.rect("a", ui.Box { w: .Fixed(14.0), h: .Fixed(3.0), style: accent })
+            v.rect("b", ui.Box { w: .Fixed(16.0), h: .Fixed(3.0), style: soft })
+            v.rect("c", ui.Box { w: .Fixed(11.0), h: .Fixed(3.0), style: soft })
+        }
+        v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+        v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: page }) { mut v =>
+            v.rect("a", ui.Box { w: .Fixed(30.0), h: .Fixed(4.0), style: ink })
+            v.rect("b", ui.Box { w: .Fill, h: .Fixed(3.0), style: soft })
+            v.rect("c", ui.Box { w: .Fill, h: .Fixed(3.0), style: soft })
+            v.rect("d", ui.Box { w: .Fixed(24.0), h: .Fixed(3.0), style: soft })
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_theme_cards(s: State, card_h: f32, st: Styles, mut v: ui.View<Msg>) {
+    let edge = palette_for(s.theme)
+    v.row("themes", ui.Box { gap: 14.0 }) { mut v =>
+        for i in 0..THEME_NAMES.len() {
+            let on = s.theme == i
+            v.col(THEME_NAMES[i], ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+                draw_theme_mini(i, on, card_h, edge, mut v)
+                draw_card_name(THEME_NAMES[i], on, st, mut v)
+            }
+            v.on_click(.SelectTheme(i))
+            v.describe_label("Tema ${THEME_NAMES[i]}")
+            v.describe_radio(on)
+        }
+    }
+}
+
+/// El reproductor en miniatura, quieto y sin letras.
+priv fn draw_disc_mini(mode: u64, on: bool, theme: u64, card_h: f32, mut v: ui.View<Msg>) {
+    let p = palette_for(theme)
+    let d: f32 = if card_h < THEME_CARD_H { 44.0 } else { 60.0 }
+    v.row("mini", ui.Box { h: .Fixed(card_h), align: .Center, justify: .Center, style: v.style(card_style(p.bg, on, p)) }) { mut v =>
+        v.stack("d", ui.Box { w: .Fixed(if mode == DISC_VINYL { d * DISC_SPAN } else { d }), h: .Fixed(d) }) { mut v =>
+            if mode == DISC_VINYL {
+                draw_vinyl(theme, p, d, 0u64, 0.3, 1.0, "", false, mut v)
+            } else if mode == DISC_CD {
+                draw_cd(theme, p, d, 0u64, "", "", mut v)
+            } else {
+                v.canvas("wave", ui.Size { w: d, h: d }, { mut c, _t =>
+                    let bars: [f32; 12] = [5.0, 11.0, 18.0, 9.0, 14.0, 22.0, 16.0, 8.0, 19.0, 12.0, 7.0, 4.0]
+                    let k = d / 60.0
+                    for i in 0..bars.len() {
+                        let x = (2.5 + i.to_f32() * 5.0) * k
+                        let ink = if i < 5u64 { p.fg } else { p.fg_3.with_alpha(0.55) }
+                        c.line(pt(x, d / 2.0 - bars[i] * k), pt(x, d / 2.0 + bars[i] * k), ui.canvas.StrokeStyle { width: 2.0, ink })
+                    }
+                })
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_disc_cards(s: State, card_h: f32, st: Styles, mut v: ui.View<Msg>) {
+    v.row("discs", ui.Box { gap: 14.0 }) { mut v =>
+        for i in 0..DISC_NAMES.len() {
+            let on = s.disc_mode == i
+            v.col(DISC_NAMES[i], ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+                draw_disc_mini(i, on, s.theme, card_h, mut v)
+                draw_card_name(DISC_NAMES[i], on, st, mut v)
+            }
+            v.on_click(.SelectDisc(i))
+            v.describe_label("Reproductor ${DISC_NAMES[i]}")
+            v.describe_radio(on)
+        }
+    }
+}
+
+/// Interruptor: apagado es solo un contorno; encendido, el acento.
+priv fn draw_toggle(on: bool, p: Palette, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style {
+        bg: .Some(if on { p.accent } else { p.raise }),
+        border_w: 1.0,
+        border: .Some(if on { p.accent } else { p.line_2 }),
+        hover_border: .Some(if on { p.accent } else { p.fg_3 }),
+        inherit_hover: true,
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(4.0, 0.0),
+    })
+    let knob = v.style(ui.Style { bg: .Some(if on { p.accent_ink } else { p.fg_3 }), corners: ui.CornerShape.Circle })
+    v.row("track", ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob })
+    }
+    v.decorative()
+}
+
+/// Version o, al pulsarla, lo que tardo en abrir; en una columna estrecha, sin la coletilla.
+priv fn about_line(s: State, room: f32) -> str {
+    if !s.colophon { return "Navaja v1.2 · Blood v0.0.26 · Direct3D 12" }
+    let took = "Esta vez abrió en ${s.startup_ms} ms"
+    if room < 480.0 { took } else { "${took} · sin navegador dentro" }
+}
+
+priv fn draw_settings_center(s: State, st: Styles, mut v: ui.View<Msg>) {
+    let p = palette_for(s.theme)
+    let tight = v.height() < SETTINGS_TIGHT_H
+    let card_h = if tight { TIGHT_CARD_H } else { THEME_CARD_H }
+    let label_gap: f32 = if tight { 8.0 } else { 12.0 }
+    let group_gap: f32 = if tight { 14.0 } else { 36.0 }
+    let room = v.width() - rail_width(s) - 1.0 - CENTER_PAD_X * 2.0
+    v.row("set_row", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.col("set_col", ui.Box { w: .Fixed(if room < SETTINGS_W { room } else { SETTINGS_W }), h: .Fill }) { mut v =>
+            v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("groups", ui.Box { w: .Fill, pad: ui.Insets { top: 14.0, bottom: 14.0 } }) { mut v =>
+                    v.text("title", "Ajustes", st.title)
+                    v.describe_heading()
+                    v.spacer("title_gap", .Fill, .Fixed(if tight { 10.0 } else { 28.0 }))
+
+                    v.text("look", "Apariencia", st.label)
+                    v.spacer("look_gap", .Fill, .Fixed(label_gap))
+                    draw_theme_cards(s, card_h, st, mut v)
+                    v.spacer("player_gap", .Fill, .Fixed(group_gap))
+
+                    v.text("player", "Reproductor", st.label)
+                    v.spacer("disc_gap", .Fill, .Fixed(label_gap))
+                    draw_disc_cards(s, card_h, st, mut v)
+                    v.spacer("window_gap", .Fill, .Fixed(group_gap))
+
+                    v.text("window", "Ventana", st.label)
+                    v.spacer("tray_gap", .Fill, .Fixed(label_gap))
+                    v.row("tray", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+                        v.col("txt", ui.Box { w: .Fill, gap: 4.0, style: st.clip }) { mut v =>
+                            v.text("t", "Mantener en la bandeja al cerrar", st.body)
+                            v.text("d", "Navaja se queda junto al reloj y vuelve al instante.", st.meta)
+                        }
+                        draw_toggle(s.tray_mode, p, mut v)
+                    }
+                    v.on_click(.ToggleTrayMode)
+                    v.describe_label("Mantener en la bandeja al cerrar")
+                    v.describe_switch(s.tray_mode)
+                }
+            }
+            hairline("foot_sep", st, mut v)
+            v.row("foot", ui.Box { h: .Fixed(38.0), align: .Center, gap: 12.0 }) { mut v =>
+                v.row("about", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v => v.text("t", about_line(s, room), st.meta) }
+                v.on_click(.ToggleColophon)
+                v.space()
+                let link = v.style(ui.Style { hover_color: .Some(p.fg), inherit_hover: true, ..text_style(12.0, ui.FACE_REGULAR, p.fg_2) })
+                v.row("keys", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("t", "Atajos de teclado", link)
+                    v.text("k", "F1", st.meta)
+                }
+                v.on_click(.ToggleHelp)
+                v.describe_label("Atajos de teclado (F1)")
+            }
+        }
+    }
+}

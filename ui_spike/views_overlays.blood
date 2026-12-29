@@ -1,0 +1,141 @@
+/// Paneles flotantes: ir a, atajos, renombrado en lote y confirmacion del mapa de espacio.
+namespace navaja.ui_spike
+
+/// Paneles flotantes. El velo cubre toda la ventana, asi que los atajos de debajo quedan mudos.
+priv fn draw_overlay(s: State, st: Styles, mut v: ui.View<Msg>) {
+    if s.overlay == .None { return }
+    let scrim = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(0u32, if is_light(s.theme) { 0.24 } else { 0.56 })),
+    })
+    v.stack("overlay", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseOverlay)
+        v.decorative()
+        v.col("over_col", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed(0.0), if s.overlay == .GoTo { .Fixed(72.0) } else { .Fill })
+            v.row("over_row", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed(0.0))
+                let w: f32 = match s.overlay {
+                    .GoTo => 560.0
+                    .SpaceTrash => 460.0
+                    _ => 760.0
+                }
+                v.col("panel", ui.Box { w: .Fixed(w), h: .Hug, gap: 12.0, style: st.float_panel }) { mut v =>
+                    v.describe_dialog()
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlay)
+                    match s.overlay {
+                        .GoTo => draw_goto(s, st, mut v)
+                        .Batch => draw_batch(s, st, mut v)
+                        .Help => draw_help(st, mut v)
+                        .SpaceTrash => draw_space_trash(s, st, mut v)
+                        .None => {}
+                    }
+                }
+                v.spacer("right", .Fill, .Fixed(0.0))
+            }
+            v.spacer("bottom", .Fixed(0.0), .Fill)
+        }
+    }
+}
+
+priv fn draw_goto(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.field("go_q", "Lugar, carpeta reciente o ruta", s.go_query, ui.FieldSpec { w: .Fill, h: .Fixed(36.0), style: field_look(st, s.go_query) }, { move text: str => Msg.SetGoQuery(move text) })
+    v.col("hits", ui.Box { gap: 1.0 }) { mut v =>
+        for i in 0..s.go_hits.len() {
+            let on = i == s.go_ix
+            v.row_at("hit", i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 16.0, style: if on { st.row_sel } else { st.row_idle } }) { mut v =>
+                v.on_click(.PickGo(i))
+                let font = ui.Font.sized(13.5, ui.FACE_MEDIUM)
+                let label = fit_name(s.go_hits[i].label, 200.0, font, mut v)
+                // Panel 560 menos margenes y los dos huecos de la fila
+                let room = 460.0 - v.measure_text(label, font)
+                v.text("label", label, if on { st.nav_active_txt } else { st.nav_idle_txt })
+                v.space()
+                v.text("path", fit_path(s.go_hits[i].path, room, ui.Font.sized(12.0, ui.FACE_REGULAR), mut v), st.meta)
+            }
+        }
+    }
+    if !s.go_error.is_empty() {
+        v.text("go_err", s.go_error, st.err)
+    } else if s.go_hits.is_empty() {
+        v.text("go_none", "Sin coincidencias. También puedes escribir una ruta.", st.sub)
+    }
+    v.text("go_hint", "Intro abre · Ctrl+Intro en otra pestaña · Esc cierra", st.meta)
+    v.key(ui.KeyIn.Up, ui.Mods {}, .MoveGo(false))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .MoveGo(true))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .AcceptGo(false))
+    v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .AcceptGo(true))
+}
+
+priv fn draw_help_rows(rows: [(str, str)], st: Styles, mut v: ui.View<Msg>) {
+    for i in 0..rows.len() {
+        v.row_ix(i, ui.Box { h: .Fixed(20.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("k", rows[i].0, .Fixed(142.0), .Hug, st.help_key)
+            v.text("d", rows[i].1, st.meta)
+        }
+    }
+}
+
+priv fn draw_help(st: Styles, mut v: ui.View<Msg>) {
+    v.text("help_t", "Atajos", st.title)
+    v.row("help_cols", ui.Box { h: .Hug, gap: 28.0 }) { mut v =>
+        v.col("help_files", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", "Archivos", st.label)
+            draw_help_rows(HELP_FILES, st, mut v)
+        }
+        v.col("help_viewer", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", "Visor", st.label)
+            draw_help_rows(HELP_VIEWER, st, mut v)
+            v.spacer("conv_gap", .Fill, .Fixed(8.0))
+            v.text("conv_h", "Convertir", st.label)
+            v.col("conv_keys", ui.Box { gap: 3.0 }) { mut v =>
+                draw_help_rows([("Ctrl+O · Ctrl+V", "Añadir o pegar archivos"), ("Ctrl+Intro", "Convertir o reintentar"), ("Ctrl+C", "Copiar resultados"), ("Supr", "Quitar de la cola"), ("Esc", "Cancelar el lote")], st, mut v)
+            }
+        }
+    }
+    v.key(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, .CloseOverlay)
+}
+
+priv fn draw_batch(s: State, st: Styles, mut v: ui.View<Msg>) {
+    let plan = s.batch_plan
+    let total = plan.items.len()
+    v.text("batch_t", "Renombrar en lote", st.title)
+    v.field("batch_in", "Plantilla, por ejemplo {carpeta} {n:03}", s.batch_template, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_look(st, s.batch_template) }, { move text: str => Msg.SetBatchTemplate(move text) })
+    v.row("tokens", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..BATCH_TOKENS.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: st.chip_idle }) { mut v =>
+                v.on_click(.AddBatchToken(BATCH_TOKENS[i]))
+                v.text("t", BATCH_TOKENS[i], st.chip_txt_idle)
+            }
+        }
+    }
+    v.scroll("preview", ui.Box { w: .Fill, h: .Fixed(264.0), gap: 4.0, style: st.well }) { mut v =>
+        let shown = if total < BATCH_PREVIEW { total } else { BATCH_PREVIEW }
+        for i in 0..shown {
+            let it = plan.items[i]
+            let bad = !it.error.is_empty()
+            v.row_ix(i, ui.Box { h: .Fixed(20.0), align: .Center, gap: 10.0 }) { mut v =>
+                v.row("old", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v => v.text("t", it.old_name, st.meta) }
+                v.text("arrow", "→", st.meta)
+                v.row("new", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v => v.text("t", it.new_name, if bad { st.err } else { st.body }) }
+                if bad { v.row("why", ui.Box { w: .Fixed(230.0), h: .Hug, style: st.clip }) { mut v => v.text("t", it.error, st.err) } }
+            }
+        }
+        if total > shown { v.text("more", "… y ${total - shown} más", st.meta) }
+    }
+    v.row("batch_foot", ui.Box { h: .Fixed(34.0), align: .Center, gap: 4.0 }) { mut v =>
+        if plan.errors > 0u64 {
+            v.text("note", "${plan.errors} con problema: no se cambia nada hasta arreglarlo", st.err)
+        } else {
+            v.text("note", "${plan.changed} de ${total} cambian", st.meta)
+        }
+        v.space()
+        v.button_box("cancel", "Cancelar", .Hug, .Fixed(32.0), st.btn_ghost, .CloseOverlay)
+        if plan.errors == 0u64 && plan.changed > 0u64 {
+            v.button_box("apply", "Renombrar ${plan.changed}", .Hug, .Fixed(32.0), st.btn_pri, .ApplyBatch)
+        }
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .ApplyBatch)
+}

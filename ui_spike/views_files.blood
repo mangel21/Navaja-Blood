@@ -1,0 +1,363 @@
+/// Explorador: pestanas, barra de navegacion, orden y lista virtualizada.
+namespace navaja.ui_spike
+
+/// Margen izquierdo de la fila que marca y desmarca.
+priv const CHECK_ZONE: f32 = 32.0
+priv const KIND_W: f32 = 76.0
+priv const DATE_W: f32 = 118.0
+priv const SIZE_W: f32 = 62.0
+/// Lo que ocupan los criterios de orden, las carpetas primero, el candado y el mapa de espacio.
+priv const SORT_W: f32 = 348.0
+
+priv fn compute_list_at(total: u64, scroll_y: f32) -> ui.ListAt {
+    if total == 0u64 {
+        return ui.ListAt.none()
+    }
+    let clamped_y = if scroll_y < 0.0 { 0.0 } else { scroll_y }
+    let anchor_raw = (clamped_y / FILE_ROW_H).to_u64()
+    let anchor = if anchor_raw >= total { total - 1u64 } else { anchor_raw }
+    let first = if anchor > 2u64 { anchor - 2u64 } else { 0u64 }
+    let end_raw = anchor + VLIST_WINDOW_ROWS
+    let end = if end_raw > total { total } else { end_raw }
+    let top = (anchor.to_f32() * FILE_ROW_H) - clamped_y
+    ui.ListAt { first, end, anchor, top, sticky: .None, count: total }
+}
+
+/// Que hay en la posicion `shown` de la lista: un separador (con su indice) o una fila.
+priv fn item_at(heads: [DateHead], shown: u64) -> (bool, u64) {
+    let before: u64 = 0u64
+    for h in heads {
+        if h.row + before == shown { return (true, before) }
+        if h.row + before > shown { break }
+        before += 1u64
+    }
+    (false, shown - before)
+}
+
+/// Posicion en la lista de la fila `row`, contando los separadores que tiene encima.
+priv fn shown_at(heads: [DateHead], row: u64) -> u64 {
+    let n = row
+    for h in heads {
+        if h.row <= row { n += 1u64 }
+    }
+    n
+}
+
+priv fn list_h(s: State) -> f32 {
+    let h = s.win_h - FILES_CHROME_H - if s.win_w < NARROW_W { FILES_NARROW_EXTRA_H } else { 0.0 }
+    if h < FILE_ROW_H * 3.0 { FILE_ROW_H * 3.0 } else { h }
+}
+
+priv fn max_scroll(tab: FolderTab, view_h: f32) -> f32 {
+    let total = (tab.filtered_ix.len() + tab.heads.len()).to_f32() * FILE_ROW_H
+    if total > view_h { total - view_h } else { 0.0 }
+}
+
+/// Candado de la vista: abierto, solo contorno; cerrado, relleno y con el acento.
+priv fn draw_view_lock(st: Styles, locked: bool, mut v: ui.View<Msg>) {
+    v.row("view_lock", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st.chip_idle, pad: ui.Insets.zero() }) { mut v =>
+        v.canvas("ico", ui.Size { w: 11.0, h: 14.0 }, { mut c, _t =>
+            let ink = if locked { st.ink_accent } else { st.ink_soft }
+            let thin = ui.canvas.StrokeStyle { width: 1.2, ink }
+            c.line(ui.canvas.Pt.new(2.5, 6.5), ui.canvas.Pt.new(2.5, 2.0), thin)
+            c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(9.0, 2.0), thin)
+            c.line(ui.canvas.Pt.new(8.5, 2.0), ui.canvas.Pt.new(8.5, if locked { 6.5 } else { 4.0 }), thin)
+            if locked {
+                c.line(ui.canvas.Pt.new(0.5, 9.7), ui.canvas.Pt.new(10.5, 9.7), ui.canvas.StrokeStyle { width: 6.6, ink })
+            } else {
+                c.line(ui.canvas.Pt.new(0.5, 7.1), ui.canvas.Pt.new(10.5, 7.1), thin)
+                c.line(ui.canvas.Pt.new(0.5, 12.3), ui.canvas.Pt.new(10.5, 12.3), thin)
+                c.line(ui.canvas.Pt.new(1.2, 7.1), ui.canvas.Pt.new(1.2, 12.3), thin)
+                c.line(ui.canvas.Pt.new(9.8, 7.1), ui.canvas.Pt.new(9.8, 12.3), thin)
+            }
+        })
+    }
+    v.on_click(.ToggleViewLock)
+    v.describe_label("Recordar la vista de esta carpeta")
+    v.describe_switch(locked)
+}
+
+priv fn draw_file_row(s: State, tab: FolderTab, r: u64, shown: u64, wide: bool, name_w: f32, st: Styles, mut v: ui.View<Msg>) {
+    let entry_ix = tab.filtered_ix[r]
+    let e = tab.entries[entry_ix]
+    let glow = row_glow(s, entry_ix, e.path)
+    let is_chk = entry_ix < tab.checked.len() && tab.checked[entry_ix]
+    // Con algo marcado manda la marca: la fila del cursor no entra en el grupo
+    let is_sel = if tab.checked_count > 0u64 { is_chk } else { tab.selected_row == .Some(r) }
+    // La casilla asoma al pasar por encima o cuando ya se esta eligiendo
+    let chk = if is_chk { st.chk_on } else if is_sel || tab.checked_count > 0u64 { st.chk_show } else { st.chk_idle }
+    v.row_ix(shown, ui.Box { w: .Fill, h: .Fixed(FILE_ROW_H), align: .Center, gap: 10.0, style: if is_sel { st.row_sel } else { st.row_idle } }) { mut v =>
+        paint_load(glow, center_room(s, v.width()), FILE_ROW_H, st.load, mut v)
+        v.button_box("chk", if is_chk { "✓" } else { " " }, .Fixed(16.0), .Fixed(16.0), chk, .ToggleCheck(entry_ix))
+        let (symbol, ink) = entry_icon(e, st)
+        glyph("ico", symbol, 18.0, 15.0 * glow.bump, if glow.level >= 0.0 && glow.fade > 0.2 { st.ink_accent } else { ink }, mut v)
+        let name = if tab.search_mode { fit_path(e.path, name_w, ui.Font.sized(13.5, ui.FACE_REGULAR), mut v) } else { fit_name(e.name, name_w, ui.Font.sized(13.5, ui.FACE_REGULAR), mut v) }
+        v.row("name", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v => v.text("t", name, st.body) }
+        if !tab.search_mode {
+            if wide {
+                v.text_box("kind", entry_badge(e), .Fixed(KIND_W), .Hug, st.meta)
+                v.text_box("date", navaja.format_date(e.local_ms), .Fixed(DATE_W), .Hug, st.num_right)
+            }
+            let size = if e.cloud_only { "nube" } else if e.kind is .File { navaja.human_size(e.size) } else { "" }
+            v.text_box("size", size, .Fixed(SIZE_W), .Hug, st.num_right)
+        }
+    }
+    let press: Option<Press> = match s.press {
+        .Some(p) if p.row == r => .Some(p)
+        _ => .None
+    }
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            .Down { button, clicks } => {
+                if button != .Left {
+                    .Pass
+                } else if e.x < CHECK_ZONE {
+                    // Basta con acertar cerca de la casilla
+                    .Send(.ToggleCheck(entry_ix))
+                } else if clicks == 2u32 && !e.mods.cmd && !e.mods.shift {
+                    .Send(.OpenRow(r))
+                } else {
+                    .Send(.PressRow(r, e.mods.cmd, e.mods.shift, e.x, e.y))
+                }
+            }
+            .Move => {
+                let .Some(p) = press else { return .Pass }
+                let dx = e.x - p.x
+                let dy = e.y - p.y
+                if dx * dx + dy * dy > DRAG_SLOP * DRAG_SLOP { .Send(.BeginDrag(e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+            }
+            // La fila se queda con el evento: sin esto la rueda no llega a la lista
+            .Wheel { dy, .. } => .Send(.ScrollFiles(dy))
+            .Up { .. } => if press is .Some(_) { .Send(.ReleasePress) } else { .Pass }
+            .Cancel => if press is .Some(_) { .Send(.CancelPress) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_tabs(s: State, t: u64, st: Styles, mut v: ui.View<Msg>) {
+    v.row("tab_bar", ui.Box { h: .Fixed(30.0), align: .Center, gap: 2.0 }) { mut v =>
+        let many = s.tabs.len() > 1u64
+        for i in 0..s.tabs.len() {
+            let active = i == t
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 4.0, style: if active { st.chip_active } else { st.chip_idle } }) { mut v =>
+                paint_spot(s, .Tab(i), st.load, mut v)
+                v.on_click(.SelectTab(i))
+                v.text("tl", fit_name(s.tabs[i].title, 170.0, ui.Font.sized(12.5, ui.FACE_SEMIBOLD), mut v), if active { st.chip_txt_active } else { st.chip_txt_idle })
+                if many { icon_button("x", "xmark", "Cerrar pestaña", 18.0, st, mut v, .CloseTab(i)) }
+            }
+        }
+        icon_button("new_tab", "plus", "Pestaña nueva", 28.0, st, mut v, .NewTab)
+        v.space()
+        // El mapa lleva su propia cuenta
+        if s.tabs[t].space is .None { v.text("summary", s.tabs[t].summary, st.meta) }
+    }
+}
+
+priv fn draw_nav_buttons(s: State, tab: FolderTab, st: Styles, mut v: ui.View<Msg>) {
+    v.row("up", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: st.chip_idle, pad: ui.Insets.zero() }) { mut v =>
+        paint_spot(s, .Up, st.load, mut v)
+        glyph("g", "arrow.up", 16.0, 12.0, st.ink, mut v)
+    }
+    v.on_click(.GoUp)
+    v.describe_label("Subir una carpeta")
+    icon_button("reload", "arrow.clockwise", "Recargar", 30.0, st, mut v, .ReloadDir)
+    v.button_box("pick", "Carpeta…", .Hug, .Fixed(30.0), st.btn_ghost, .PickFolder)
+    v.button_box("goto", "Ir a…", .Hug, .Fixed(30.0), st.btn_ghost, .OpenGoTo)
+    v.button_box("hidden", "Ocultos", .Hug, .Fixed(30.0), if tab.include_hidden { st.btn_on } else { st.btn_ghost }, .ToggleHidden)
+    v.describe_switch(tab.include_hidden)
+}
+
+priv fn draw_search(tab: FolderTab, st: Styles, mut v: ui.View<Msg>) {
+    v.field("query", if tab.search_mode { "Buscar en subcarpetas" } else { "Filtrar" }, tab.query, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: field_look(st, tab.query) }, { move text: str => Msg.SetQuery(move text) })
+    if tab.search_mode || !tab.query.is_empty() { icon_button("clear_search", "xmark", "Limpiar la búsqueda", 30.0, st, mut v, .ClearSearch) }
+    v.button_box("run_search", "Buscar en subcarpetas", .Hug, .Fixed(30.0), if tab.search_mode { st.btn_on } else { st.btn_ghost }, .RunSearch)
+}
+
+/// Con varios elegidos, la linea del orden deja sitio a lo que se hace con ellos.
+priv fn draw_selection_bar(s: State, tab: FolderTab, st: Styles, mut v: ui.View<Msg>) {
+    let n = tab.checked_count
+    v.row("sel_bar", ui.Box { h: .Fixed(26.0), align: .Center, gap: 2.0 }) { mut v =>
+        v.row("sel_lbl", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 10.0 } }) { mut v => v.text("sel_n", if n == 1u64 { "1 elegido" } else { "${n} elegidos" }, st.strong) }
+        v.space()
+        v.button_box("sel_conv", "Convertir", .Hug, .Fixed(26.0), st.btn_on, .SendSelectionToConvert)
+        v.button_box("sel_pdf", "A PDF", .Hug, .Fixed(26.0), st.btn_ghost, .SendSelectionToPdf)
+        v.button_box("sel_zip", "ZIP", .Hug, .Fixed(26.0), st.btn_ghost, .ZipSelection)
+        v.button_box("sel_copy", "Copiar", .Hug, .Fixed(26.0), st.btn_ghost, .CopySelection)
+        if v.width() >= NARROW_W {
+            v.row("sel_drag", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: st.chip_idle }) { mut v => v.text("t", "Arrastrar fuera", st.chip_txt_idle) }
+            let armed = s.handle_pressed
+            v.on_input({ move e: ui.InputEvent =>
+                match e.kind {
+                    .Down { button, .. } => if button == .Left { .Send(.PressDragHandle) } else { .Pass }
+                    .Move => if armed { .Send(.DragOut) } else { .Pass }
+                    .Up { .. } | .Cancel => if armed { .Send(.CancelPress) } else { .Pass }
+                    _ => .Pass
+                }
+            })
+        }
+        icon_button("sel_clr", "xmark", "No elegir nada", 26.0, st, mut v, .ClearChecks)
+    }
+}
+
+/// Donde se esta, a la izquierda; como se ordena, a la derecha.
+priv fn draw_sort_bar(s: State, tab: FolderTab, room: f32, st: Styles, mut v: ui.View<Msg>) {
+    v.row("sort_bar", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+        let path_w = room - SORT_W
+        if path_w > 90.0 {
+            v.row("where", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 10.0 } }) { mut v =>
+                v.text("cwd", fit_path(tab.dir, path_w - 10.0, ui.Font.sized(12.0, ui.FACE_REGULAR), mut v), st.meta)
+            }
+        }
+        v.space()
+        for i in 0..SORT_NAMES.len() {
+            let on = tab.sort.key == SORT_KEYS[i]
+            let arrow = if !on { "" } else if tab.sort.desc { " ↓" } else { " ↑" }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: st.chip_idle, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                v.on_click(.SortBy(i))
+                v.text("t", "${SORT_NAMES[i]}${arrow}", if on { st.sort_on } else { st.meta })
+            }
+        }
+        let first = tab.sort.dirs_first
+        v.rect("sort_div", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: st.line })
+        v.row("dirs_first", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: st.chip_idle, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.text("t", "Carpetas", if first { st.sort_on } else { st.meta })
+        }
+        v.on_click(.ToggleDirsFirst)
+        v.describe_label("Carpetas primero")
+        v.describe_switch(first)
+        draw_view_lock(st, navaja.is_view_locked(s.views, tab.dir), mut v)
+        draw_space_toggle(false, st, mut v)
+    }
+}
+
+/// Ancho libre de la columna central.
+priv fn center_room(s: State, vw: f32) -> f32 {
+    vw - rail_width(s) - INSPECTOR_W - 2.0 - CENTER_PAD_X * 2.0
+}
+
+priv fn draw_files_center(s: State, st: Styles, mut v: ui.View<Msg>) {
+    if s.tabs.is_empty() { return }
+    let t = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
+    let tab = s.tabs[t]
+    let wide = v.width() >= NARROW_W
+    let room = center_room(s, v.width())
+
+    draw_tabs(s, t, st, mut v)
+    if !wide {
+        v.row("files_bar", ui.Box { h: .Fixed(32.0), align: .Center, gap: 2.0 }) { mut v => draw_nav_buttons(s, tab, st, mut v) }
+    }
+    v.row("search_bar", ui.Box { h: .Fixed(32.0), align: .Center, gap: 2.0 }) { mut v =>
+        if wide { draw_nav_buttons(s, tab, st, mut v) }
+        draw_search(tab, st, mut v)
+    }
+
+    if s.dup_running {
+        v.row("dup_bar", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+            v.text("dup_progress", "Duplicando ${s.dup_cursor + 1u64} de ${s.dup_queue.len()}", st.sub)
+            v.space()
+            v.button_box("dup_stop", "Cancelar · Esc", .Hug, .Fixed(26.0), st.btn_ghost, .CancelDuplicate)
+        }
+    } else if tab.checked_count > 0u64 {
+        draw_selection_bar(s, tab, st, mut v)
+    } else {
+        draw_sort_bar(s, tab, room, st, mut v)
+    }
+    if !tab.error.is_empty() { v.text("dir_err", tab.error, st.err) }
+    hairline("files_sep", st, mut v)
+
+    let shown_count = tab.filtered_ix.len()
+    if shown_count == 0u64 {
+        if tab.search_mode {
+            draw_empty("Sin coincidencias", "No hay nada con ese nombre en las subcarpetas.", st, mut v)
+        } else if !tab.query.is_empty() {
+            draw_empty("Sin coincidencias", "Prueba con «Buscar en subcarpetas».", st, mut v)
+        } else if tab.summary == "Cargando..." {
+            draw_empty("Cargando…", "", st, mut v)
+        } else {
+            draw_empty("Carpeta vacía", "", st, mut v)
+        }
+    } else {
+        let at = compute_list_at(shown_count + tab.heads.len(), tab.scroll_y)
+        let fixed: f32 = if tab.search_mode { 0.0 } else if wide { KIND_W + DATE_W + SIZE_W + 30.0 } else { SIZE_W + 10.0 }
+        let name_w = room - 20.0 - 16.0 - 18.0 - 20.0 - fixed
+        v.list("files_vlist", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for shown in at.first..at.end {
+                let (is_head, ix) = item_at(tab.heads, shown)
+                if is_head {
+                    v.row_ix(shown, ui.Box { w: .Fill, h: .Fixed(FILE_ROW_H), align: .Center, pad: ui.Insets { left: 10.0, top: 12.0 } }) { mut v =>
+                        v.text("day", tab.heads[ix].label, st.label)
+                    }
+                } else {
+                    draw_file_row(s, tab, ix, shown, wide, name_w, st, mut v)
+                }
+            }
+        }
+        v.on_input({ move e: ui.InputEvent =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(.ScrollFiles(dy))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+priv fn bind_files_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    ctrl_key(mut v, 'a', 'A', false, .SelectAll)
+    ctrl_key(mut v, 'd', 'D', false, .DuplicateSelection)
+    ctrl_key(mut v, 'e', 'E', false, .Space(.Toggle))
+    ctrl_key(mut v, 'z', 'Z', false, .Undo)
+    ctrl_key(mut v, 'f', 'F', false, .FocusFilter)
+    ctrl_key(mut v, 't', 'T', false, .NewTab)
+    ctrl_key(mut v, 'w', 'W', false, .CloseActiveTab)
+    v.key(ui.KeyIn.F { n: 2u8 }, none, .BeginRename)
+    v.key(ui.KeyIn.F { n: 5u8 }, none, .ReloadDir)
+    v.key(ui.KeyIn.Enter, none, .EnterSelectedDir)
+    v.key(ui.KeyIn.Backspace, none, .GoUp)
+    v.key(ui.KeyIn.Delete, none, .RequestDeleteSelected)
+    v.key(ui.KeyIn.Escape, none, if s.drag is .Some(_) { .CancelDrag } else if s.confirm_delete_path is .Some(_) { .CancelDeleteFile } else if s.mkdir_open || !s.rename_path.is_empty() { .CloseInline } else if s.dup_running { .CancelDuplicate } else { .ClearChecks })
+    let steps: [(ui.KeyIn, CursorStep); 6] = [
+        (ui.KeyIn.Up, .Up), (ui.KeyIn.Down, .Down), (ui.KeyIn.PageUp, .PageUp),
+        (ui.KeyIn.PageDown, .PageDown), (ui.KeyIn.Home, .Home), (ui.KeyIn.End, .End),
+    ]
+    for st in steps {
+        v.key(st.0, none, .MoveCursor(st.1, false))
+        v.key(st.0, ui.Mods { shift: true }, .MoveCursor(st.1, true))
+    }
+}
+
+priv fn entry_badge(e: navaja.ListedEntry) -> str {
+    match e.kind {
+        .Dir => "Carpeta"
+        .Symlink => "Enlace"
+        .Other => "Otro"
+        .File => match e.family {
+            .Some(k) => k.label()
+            .None => "Archivo"
+        }
+    }
+}
+
+/// Icono del elemento y su tinta: el color distingue la familia sin necesidad de etiqueta.
+priv fn entry_icon(e: navaja.ListedEntry, st: Styles) -> (str, ui.Color) {
+    if e.kind is .Dir { return (entry_symbol(e), st.ink) }
+    let ink = st.ink_soft
+    let .Some(kind) = e.family else { return (entry_symbol(e), ink) }
+    for i in 0..navaja.ALL_KINDS.len() {
+        if navaja.ALL_KINDS[i] == kind { ink = st.family[i] }
+    }
+    (entry_symbol(e), ink)
+}
+
+priv fn entry_symbol(e: navaja.ListedEntry) -> str {
+    if e.kind is .Dir { return "folder.fill" }
+    let .Some(kind) = e.family else { return "doc" }
+    match kind {
+        .Image => "photo"
+        .Video => "video"
+        .Audio => "waveform.badge.plus"
+        .Data => "list.bullet"
+        _ => "doc"
+    }
+}

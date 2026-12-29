@@ -52,6 +52,137 @@ pub fn save_recents(state: str, recents: [str]) needs { std.sys.Fs } fails { std
     std.sys.Fs.rename(tmp, std.path.join(state, "recientes.txt"))?
 }
 
+/// Orden propio de una carpeta con el candado cerrado.
+pub struct FolderView {
+    pub dir: str
+    pub sort: SortSpec
+}
+
+/// Vistas del explorador: la general y la de cada carpeta con el candado cerrado.
+pub struct ViewBook {
+    pub general: SortSpec = SortSpec {}
+    pub locked: Vec<FolderView> = []
+}
+
+/// `path_key` sin la barra final: `C:\\Fotos\\` y `c:/fotos` son la misma carpeta.
+priv fn folder_key(dir: str) -> str {
+    let key = path_key(dir)
+    let b: [u8] = key
+    if b.len() > 1 && b[b.len() - 1] == '/' { std.text.from_utf8_lossy(b[0..(b.len() - 1)]) } else { key.clone() }
+}
+
+priv fn locked_ix(book: ViewBook, dir: str) -> Option<u64> {
+    let key = folder_key(dir)
+    for i in 0..book.locked.len() {
+        if folder_key(book.locked[i].dir) == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn is_view_locked(book: ViewBook, dir: str) -> bool { locked_ix(book, dir) is .Some(_) }
+
+pub fn view_for(book: ViewBook, dir: str) -> SortSpec {
+    if locked_ix(book, dir) is .Some(i) { book.locked[i].sort } else { book.general }
+}
+
+/// Un cambio de orden es de la carpeta si tiene el candado cerrado; si no, de la vista general.
+pub fn remember_view(mut book: ViewBook, dir: str, sort: SortSpec) {
+    if locked_ix(book, dir) is .Some(i) { book.locked[i].sort = sort } else { book.general = sort }
+}
+
+/// Cierra el candado con el orden `sort`, o lo abre. Devuelve si queda cerrado.
+pub fn toggle_view_lock(mut book: ViewBook, dir: str, sort: SortSpec) -> bool {
+    if locked_ix(book, dir) is .Some(i) {
+        let kept: Vec<FolderView> = []
+        for j in 0..book.locked.len() {
+            if j != i { kept.push(FolderView { dir: book.locked[j].dir.clone(), sort: book.locked[j].sort }) }
+        }
+        book.locked = move kept
+        return false
+    }
+    book.locked.push(FolderView { dir: dir.clone(), sort })
+    true
+}
+
+/// La vista fijada sigue a su carpeta, y a las que lleva dentro, cuando cambia de ruta. Los pares
+/// se aplican a la vez: en un lote puede haber nombres cruzados. Devuelve si ha cambiado algo.
+pub fn relocate_views(mut book: ViewBook, pairs: [MovePair]) -> bool {
+    if book.locked.is_empty() { return false }
+    let stay: Vec<FolderView> = []
+    let moved: Vec<FolderView> = []
+    for v in book.locked {
+        let key = folder_key(v.dir)
+        let kb: [u8] = key
+        let best: u64 = 0
+        let dir = ""
+        for p in pairs {
+            let src = folder_key(p.src)
+            // Manda la ruta mas larga: la carpeta concreta antes que la que la contiene
+            if src.len() > best && (key == src || key.starts_with("${src}/")) {
+                best = src.len()
+                dir = "${p.dst}${std.text.from_utf8_lossy(kb[best..kb.len()])}"
+            }
+        }
+        if best > 0 {
+            moved.push(FolderView { dir: move dir, sort: v.sort })
+        } else {
+            stay.push(FolderView { dir: v.dir.clone(), sort: v.sort })
+        }
+    }
+    if moved.is_empty() { return false }
+    // En una ruta ocupada por una vista antigua manda la carpeta que acaba de llegar
+    book.locked = move moved
+    for v in stay {
+        if !is_view_locked(book, v.dir) { book.locked.push(FolderView { dir: v.dir.clone(), sort: v.sort }) }
+    }
+    true
+}
+
+const VIEW_KEYS: [SortKey; 4] = [SortKey.Name, SortKey.Date, SortKey.Size, SortKey.Type]
+
+/// `vistas.txt`: una linea por vista, `<columna><descendente><carpetas primero> <carpeta>`; la general, con `*`.
+priv fn push_view_line(mut out: std.bytes.Bytes, dir: str, sort: SortSpec) {
+    for i in 0..VIEW_KEYS.len() {
+        if VIEW_KEYS[i] == sort.key { out.push_byte('0' + i.to_u8()) }
+    }
+    out.push_byte(if sort.desc { '1' } else { '0' })
+    out.push_byte(if sort.dirs_first { '1' } else { '0' })
+    out.push_byte(' ')
+    out.push_str(dir)
+    out.push_byte('\n')
+}
+
+/// Vistas guardadas. Las lineas ilegibles se saltan; sin archivo, la vista de siempre.
+pub fn load_views(state: str) -> ViewBook needs { std.sys.Fs } {
+    let book = ViewBook {}
+    if state.is_empty() { return book }
+    let text: str = try { std.sys.Fs.read_text(std.path.join(state, "vistas.txt"))? } catch { std.sys.IoError { .. } => return book, std.Malformed { .. } => return book }
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        let b: [u8] = line
+        if b.len() < 5 || b[0] < '0' || b[0] > '3' || b[3] != ' ' { continue }
+        let sort = SortSpec { key: VIEW_KEYS[(b[0] - '0').to_u64()], desc: b[1] == '1', dirs_first: b[2] == '1' }
+        let dir = std.text.from_utf8_lossy(b[4..b.len()])
+        if dir == "*" {
+            book.general = sort
+        } else if !is_view_locked(book, dir) {
+            book.locked.push(FolderView { dir, sort })
+        }
+    }
+    book
+}
+
+pub fn save_views(state: str, book: ViewBook) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state.is_empty() { return }
+    std.sys.Fs.make_dir_all(state)?
+    let out = std.bytes.Bytes.with_capacity(1024)
+    push_view_line(mut out, "*", book.general)
+    for v in book.locked { push_view_line(mut out, v.dir, v.sort) }
+    let tmp = std.path.join(state, "vistas.tmp")
+    std.sys.Fs.write(tmp, out.into_vec())?
+    std.sys.Fs.rename(tmp, std.path.join(state, "vistas.txt"))?
+}
+
 priv fn is_sep(b: u8) -> bool { b == '/' || b == '\\' }
 
 /// Carpeta escrita a mano: absoluta, `~` o relativa a `cwd` si lleva separador o es `..`.
@@ -109,7 +240,7 @@ priv fn ascii_upper_drive(d: str) -> str {
 }
 
 /// Lugares que contienen todas las palabras en el nombre o la ruta, antes los que empiezan por ella
-/// en el nombre. Devuelve indices de `places`.
+/// en el nombre. Si quedan huecos hasta `limit`, completa con coincidencia difusa (`pkg/fuzzy`).
 pub fn filter_places(places: [Place], query: str, limit: u64) -> Vec<u64> {
     let words: Vec<str> = []
     for w in std.text.lower(query).split(" ") {
@@ -118,6 +249,7 @@ pub fn filter_places(places: [Place], query: str, limit: u64) -> Vec<u64> {
     let first: Vec<u64> = []
     let named: Vec<u64> = []
     let rest: Vec<u64> = []
+    let matched = Vec.filled<bool>(places.len(), false)
     for i in 0..places.len() {
         let label = std.text.lower(places[i].label)
         let path = std.text.lower(places[i].path)
@@ -127,6 +259,7 @@ pub fn filter_places(places: [Place], query: str, limit: u64) -> Vec<u64> {
             true
         }
         if !all { continue }
+        matched[i] = true
         if words.is_empty() || label.starts_with(words[0]) {
             first.push(i)
         } else if label.contains(words[0]) {
@@ -137,12 +270,40 @@ pub fn filter_places(places: [Place], query: str, limit: u64) -> Vec<u64> {
     }
     for i in named { first.push(i) }
     for i in rest { first.push(i) }
+    if first.len() < limit && !words.is_empty() {
+        let q = query.trim()
+        let matcher = fuzzy.Matcher.new(.Insensitive)
+        let hits: Vec<(u64, i64)> = []
+        for i in 0..places.len() {
+            if matched[i] { continue }
+            let s1 = matcher.score_only(q, places[i].label)
+            let s2 = matcher.score_only(q, places[i].path)
+            let best: Option<i64> = match (s1, s2) {
+                (.Some(a), .Some(b)) => .Some(if a >= b { a } else { b })
+                (.Some(a), .None) => .Some(a)
+                (.None, .Some(b)) => .Some(b)
+                (.None, .None) => .None
+            }
+            if best is .Some(score) { hits.push((i, score)) }
+        }
+        hits.sort_by { a, b => b.1.cmp(a.1) }
+        for h in hits {
+            if first.len() >= limit { break }
+            first.push(h.0)
+        }
+    }
     first.truncate(limit)
     first
 }
 
 test "recientes: sin repetir, con tope y de ida y vuelta al disco" {
     provide { std.sys.MemFs } {
+        let hits = filter_places([
+            Place { label: "Documentos", path: "/casa/Documentos" },
+            Place { label: "Navaja-Blood", path: "/casa/Navaja-Blood" },
+            Place { label: "Fotos", path: "/casa/Fotos" },
+        ], "nvbl", 5u64)
+        assert !hits.is_empty() && hits[0] == 1u64
         let list: Vec<str> = []
         for i in 0..30 { list = remember_dir(list, "/c/${i}") }
         assert list.len() == RECENT_LIMIT && list[0] == "/c/29"
@@ -153,6 +314,66 @@ test "recientes: sin repetir, con tope y de ida y vuelta al disco" {
         save_recents("/estado", ["/fotos/Año nuevo", "/b"])?
         save_recents("/estado", ["/fotos/Año nuevo", "/c"])?
         assert load_recents("/estado") == ["/fotos/Año nuevo", "/c"]
+    }
+}
+
+test "candado: la carpeta fijada guarda su ultimo orden y no toca la general" {
+    provide { std.sys.MemFs } {
+        let by_date = SortSpec { key: .Date, desc: true, dirs_first: false }
+        let by_size = SortSpec { key: .Size, desc: true }
+        let book = load_views("/estado")
+        assert book.general == SortSpec {} && book.locked.is_empty()
+
+        remember_view(mut book, "C:\\Descargas", by_date)
+        assert book.general == by_date
+        assert toggle_view_lock(mut book, "C:\\Descargas", by_date)
+        remember_view(mut book, "C:\\Docs", by_size)
+        assert view_for(book, "c:/descargas/") == by_date && view_for(book, "C:\\Descargas\\Dentro") == by_size
+        remember_view(mut book, "C:\\Descargas", SortSpec { key: .Type })
+        assert view_for(book, "C:\\Descargas") == SortSpec { key: .Type } && book.general == by_size
+
+        assert toggle_view_lock(mut book, "C:\\Año nuevo 2", by_date)
+        save_views("/estado", book)?
+        save_views("/estado", book)?
+        let again = load_views("/estado")
+        assert again.general == by_size && again.locked.len() == 2
+        assert view_for(again, "C:\\Descargas") == SortSpec { key: .Type } && view_for(again, "C:\\Año nuevo 2") == by_date
+
+        assert !toggle_view_lock(mut again, "C:\\DESCARGAS", by_date)
+        assert view_for(again, "C:\\Descargas") == by_size && again.locked.len() == 1
+    }
+}
+
+test "candado: la vista sigue a la carpeta renombrada o movida, y a las de dentro" {
+    let by_date = SortSpec { key: .Date, desc: true }
+    let by_size = SortSpec { key: .Size }
+    let book = ViewBook {}
+    let _ = toggle_view_lock(mut book, "C:\\Descargas", by_date)
+    let _ = toggle_view_lock(mut book, "C:\\Descargas\\Año", by_size)
+    let _ = toggle_view_lock(mut book, "C:\\Descargas 2", by_size)
+
+    assert !relocate_views(mut book, [MovePair { src: "C:\\Desc", dst: "C:\\X" }])
+    assert relocate_views(mut book, [MovePair { src: "c:\\descargas", dst: "D:\\Bajadas" }])
+    assert view_for(book, "D:\\Bajadas") == by_date && view_for(book, "D:\\Bajadas\\Año") == by_size
+    assert !is_view_locked(book, "C:\\Descargas") && is_view_locked(book, "C:\\Descargas 2") && book.locked.len() == 3
+
+    // Dos nombres cruzados en el mismo lote
+    let swap = [MovePair { src: "D:\\Bajadas", dst: "C:\\Descargas 2" }, MovePair { src: "C:\\Descargas 2", dst: "D:\\Bajadas" }]
+    assert relocate_views(mut book, swap)
+    assert view_for(book, "C:\\Descargas 2") == by_date && view_for(book, "D:\\Bajadas") == by_size && book.locked.len() == 3
+
+    // Llegar a una ruta con una vista vieja no deja dos
+    let _ = relocate_views(mut book, [MovePair { src: "C:\\Descargas 2", dst: "D:\\Bajadas" }])
+    assert view_for(book, "D:\\Bajadas") == by_date && book.locked.len() == 2
+}
+
+test "candado: un archivo de vistas dañado no estropea el arranque" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/estado")?
+        std.sys.write_text("/estado/vistas.txt", "\n9\n911 /x\nbasura\n111 *\n201 /bien\n001 /bien\n01")?
+        let book = load_views("/estado")
+        assert book.general == SortSpec { key: .Date, desc: true } && book.locked.len() == 1
+        assert view_for(book, "/bien") == SortSpec { key: .Size }
     }
 }
 

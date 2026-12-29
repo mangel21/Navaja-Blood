@@ -57,7 +57,6 @@ priv const ZIP_LIMITS: zip.Options = zip.Options {
     max_inflated_bytes: ZIP_MAX_BYTES * 2,
     max_inflate_bytes: ZIP_MAX_BYTES,
 }
-priv const MD_MAX_DEPTH: u64 = 12
 
 // ---------------------------------------------------------------------------
 // Bytes y texto
@@ -107,15 +106,30 @@ priv fn starts_at(b: [u8], at: u64, want: str) -> bool {
     true
 }
 
-/// Texto de un archivo: UTF-8 con o sin BOM, o Windows-1252 si no es UTF-8 valido (CSV de Excel).
+/// Excel exporta «Texto Unicode» como UTF-16 con BOM y tabuladores.
 priv fn decode_text(raw: [u8]) -> str fails { ConvertError } {
     let n = raw.len()
     if n >= 2 && ((raw[0] == 0xFFu8 && raw[1] == 0xFEu8) || (raw[0] == 0xFEu8 && raw[1] == 0xFFu8)) {
-        fail .Unsupported { msg: "El archivo está en UTF-16. Guárdalo como UTF-8 y vuelve a probar." }
+        if n % 2 != 0 { fail .Invalid { msg: "Texto UTF-16 incompleto." } }
+        let le = raw[0] == 0xFFu8
+        let units = Vec.with_capacity<u16>(n / 2 - 1)
+        for i in 1..(n / 2) {
+            let a = raw[2 * i].to_u16()
+            let b = raw[2 * i + 1].to_u16()
+            let unit = if le { a | (b << 8u16) } else { (a << 8u16) | b }
+            if unit == 0u16 { fail .Invalid { msg: "El texto UTF-16 contiene un carácter nulo." } }
+            units.push(unit)
+        }
+        return try { std.utf16.utf16_to_utf8_strict(units)? } catch {
+            std.Malformed { .. } => fail .Invalid { msg: "Texto UTF-16 dañado." }
+        }
     }
     let from: u64 = if n >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 { 3 } else { 0 }
     try { std.text.from_utf8_slice(raw[from..n])? } catch {
-        std.Malformed { .. } => std.text.from_windows_1252(raw[from..n])
+        std.Malformed { .. } => {
+            if from > 0 { fail .Invalid { msg: "Texto UTF-8 dañado." } }
+            std.text.from_windows_1252(raw[from..n])
+        }
     }
 }
 
@@ -187,64 +201,122 @@ priv fn detect_delimiter(b: [u8]) -> u8 {
     best
 }
 
-priv fn parse_delimited(b: [u8], delim: u8) -> Vec<Vec<str>> fails { ConvertError } {
-    let rows: Vec<Vec<str>> = []
-    let row: Vec<str> = []
-    let field = std.bytes.Bytes.with_capacity(64)
-    let n = b.len()
-    let i: u64 = 0
-    let line: u64 = 1
-    let was_quoted = false
-    while i < n {
-        let c = b[i]
-        if c == '"' && field.is_empty() && !was_quoted {
-            was_quoted = true
-            let opened = line
-            let closed = false
-            i += 1
-            while i < n {
-                let q = b[i]
-                if q == '"' {
-                    if i + 1 < n && b[i + 1] == '"' {
-                        field.push_byte('"')
-                        i += 2
-                        continue
-                    }
-                    closed = true
-                    i += 1
-                    break
-                }
-                if q == '\n' { line += 1 }
-                field.push_byte(q)
-                i += 1
-            }
-            if !closed {
-                fail .Invalid { msg: "CSV no válido: la comilla abierta en la línea ${opened} no se cierra." }
-            }
-        } else if c == delim {
-            row.push(text_of(field.view_of()))
-            field.clear()
-            was_quoted = false
-            i += 1
-        } else if c == '\n' || c == '\r' {
-            i += if c == '\r' && i + 1 < n && b[i + 1] == '\n' { 2 } else { 1 }
-            line += 1
-            if !row.is_empty() || !field.is_empty() || was_quoted {
-                row.push(text_of(field.view_of()))
-                rows.push(std.mem.replace(mut row, []))
-            }
-            field.clear()
-            was_quoted = false
-        } else {
-            field.push_byte(c)
-            i += 1
-        }
+priv fn csv_err_msg(e: csv.Error) -> ConvertError {
+    match e {
+        .UnclosedQuote { line, .. } => .Invalid { msg: "CSV no válido: la comilla abierta en la línea ${line} no se cierra." }
+        .BareQuote { line, .. } => .Invalid { msg: "CSV no válido: comilla inesperada en la línea ${line}." }
+        .TrailingAfterQuote { line, .. } => .Invalid { msg: "CSV no válido: texto tras la comilla de cierre en la línea ${line}." }
+        .FieldTooLarge { line, .. } => .Invalid { msg: "CSV no válido: celda demasiado grande en la línea ${line}." }
+        .TooManyFields { line, .. } => .Invalid { msg: "CSV no válido: demasiadas columnas en la línea ${line}." }
     }
-    if !row.is_empty() || !field.is_empty() || was_quoted {
-        row.push(text_of(field.view_of()))
+}
+
+/// Parsea CSV/TSV con el cursor SIMD de `pkg/csv` (`track_lines: false` en ruta caliente,
+/// calculando la linea exacta solo en caso de error).
+priv fn parse_delimited(b: [u8], delim: u8) -> Vec<Vec<str>> fails { ConvertError } {
+    let opts = csv.Options { delimiter: delim, track_lines: false }
+    let cur = csv.Cursor.new(0u64, 1u64)
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = []
+    loop {
+        let next = try { cur.next_record(b, opts, mut rec)? } catch {
+            e => fail csv_err_msg(e)
+        }
+        let .Some(_) = next else { break }
+        if rec.is_empty() { continue }
+        let n = rec.len()
+        let row = Vec.with_capacity<str>(n)
+        for c in 0..n {
+            row.push(text_of(rec.field(c)))
+        }
         rows.push(move row)
     }
     rows
+}
+
+/// Separa la directiva `sep=X` de Excel y determina el delimitador de un texto CSV/TSV.
+priv fn csv_slice_and_delim(b: [u8], format: str) -> ([u8], u8) {
+    if format == "tsv" { return (b, '\t') }
+    if b.len() >= 6 && starts_at(b, 0, "sep=") && (b[4] == ';' || b[4] == ',' || b[4] == '\t' || b[4] == '|') && (b[5] == '\r' || b[5] == '\n') {
+        let from: u64 = if b.len() > 6 && b[5] == '\r' && b[6] == '\n' { 7 } else { 6 }
+        return (b[from..b.len()], b[4])
+    }
+    (b, detect_delimiter(b))
+}
+
+@inline(always)
+priv fn is_plain_number_bytes(b: [u8]) -> bool {
+    let n = b.len()
+    let i: u64 = if n > 0 && b[0] == '-' { 1 } else { 0 }
+    let int_from = i
+    while i < n && is_digit(b[i]) { i += 1 }
+    let int_len = i - int_from
+    if int_len == 0 || (int_len > 1 && b[int_from] == '0') { return false }
+    let digits = int_len
+    if i < n && b[i] == '.' {
+        let frac_from = i + 1
+        i = frac_from
+        while i < n && is_digit(b[i]) { i += 1 }
+        if i == frac_from { return false }
+        digits += i - frac_from
+    }
+    i == n && digits <= 15 && !(n == 2 && b[0] == '-' && b[1] == '0')
+}
+
+/// Ruta rapida SIMD CSV/TSV -> JSON sin construir la tabla intermedia `Vec<Vec<str>>`.
+/// Devuelve `.None` si alguna fila supera el numero de cabeceras (tablas irregulares),
+/// delegando en `DataTable` para rellenar columnas extra de forma identica.
+priv fn csv_to_json_stream(b: [u8], delim: u8) -> Option<str> fails { ConvertError } {
+    let opts = csv.Options { delimiter: delim, track_lines: false }
+    let cur = csv.Cursor.new(0u64, 1u64)
+    let rec = csv.OwnedRecord.new()
+    let raw_headers: Vec<str> = []
+    loop {
+        let next = try { cur.next_record(b, opts, mut rec)? } catch {
+            e => fail csv_err_msg(e)
+        }
+        let .Some(_) = next else { break }
+        if rec.is_empty() { continue }
+        for c in 0..rec.len() { raw_headers.push(text_of(rec.field(c))) }
+        break
+    }
+    if raw_headers.is_empty() { fail .Invalid { msg: "El archivo no tiene datos." } }
+    let names = unique_headers(raw_headers)
+    let ncols = names.len()
+    // Pre-codifica cada clave JSON `"clave": ` una sola vez para las 50.000 filas.
+    let key_prefixes = Vec.with_capacity<Vec<u8>>(ncols)
+    for c in 0..ncols {
+        let kb = std.bytes.Bytes.with_capacity(names[c].len() + 6)
+        if c > 0 { kb.push_str(", ") }
+        std.json.push_str(mut kb, names[c])
+        kb.push_str(": ")
+        key_prefixes.push(kb.into_vec())
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2 + 4096)
+    out.push_byte('[')
+    let row_count: u64 = 0
+    loop {
+        let next = try { cur.next_record(b, opts, mut rec)? } catch {
+            e => fail csv_err_msg(e)
+        }
+        let .Some(_) = next else { break }
+        if rec.is_empty() { continue }
+        if rec.len() > ncols { return .None }
+        out.push_str(if row_count > 0 { ",\n  {" } else { "\n  {" })
+        for c in 0..ncols {
+            out.push_bytes(key_prefixes[c].view_of())
+            let cell = rec.field(c)
+            if is_plain_number_bytes(cell) {
+                out.push_bytes(cell)
+            } else {
+                std.json.push_str(mut out, text_of(cell))
+            }
+        }
+        out.push_byte('}')
+        row_count += 1
+    }
+    out.push_str(if row_count == 0 { "]\n" } else { "\n]\n" })
+    .Some(text_of(out.view_of()))
 }
 
 priv fn push_delimited_cell(mut out: std.bytes.Bytes, cell: str, delim: u8, alone: bool) {
@@ -311,6 +383,26 @@ priv fn json_cell(v: std.json.Value) -> str {
         .Number { value } => value.text.clone()
         _ => v.encode()
     }
+}
+
+/// Una fila por objeto, sin montar un segundo JSON con el fichero entero.
+priv fn table_from_jsonl(text: str) -> DataTable fails { ConvertError } {
+    let columns: Map<str, u64> = Map.new()
+    let headers: Vec<str> = []
+    let rows: Vec<Vec<str>> = [[]]
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        if raw.trim().is_empty() { continue }
+        let obj = try { std.json.Value.parse(raw)? } catch {
+            e => fail .Invalid { msg: "JSONL no válido en la línea ${line}: ${e.format_in(raw)}" }
+        }
+        if !obj.is_object() { fail .Invalid { msg: "Se esperaba un objeto JSON en la línea ${line}." } }
+        rows.push(json_object_row(obj, mut columns, mut headers)?)
+    }
+    if headers.is_empty() { fail .Invalid { msg: "El JSONL no tiene campos." } }
+    rows[0] = move headers
+    table_from_rows(move rows)?
 }
 
 priv fn table_from_json(text: str) -> DataTable fails { ConvertError } {
@@ -851,9 +943,17 @@ pub fn is_doc_conversion(from: str, to: str) -> bool {
 pub fn parse_table(raw: [u8], format: str) -> DataTable fails { ConvertError } {
     let text = decode_text(raw)?
     match format {
-        "csv" => table_from_rows(parse_delimited(text, detect_delimiter(text))?)?
+        "csv" => {
+            let b: [u8] = text
+            if b.len() >= 6 && starts_at(b, 0, "sep=") && (b[4] == ';' || b[4] == ',' || b[4] == '\t' || b[4] == '|') && (b[5] == '\r' || b[5] == '\n') {
+                let from: u64 = if b.len() > 6 && b[5] == '\r' && b[6] == '\n' { 7 } else { 6 }
+                return table_from_rows(parse_delimited(b[from..b.len()], b[4])?)?
+            }
+            table_from_rows(parse_delimited(text, detect_delimiter(text))?)?
+        }
         "tsv" => table_from_rows(parse_delimited(text, '\t')?)?
         "json" => table_from_json(text)?
+        "jsonl" => table_from_jsonl(text)?
         "md" => table_from_markdown(text)?
         "html" => table_from_html(text)?
         _ => fail .Unsupported { msg: "«${format}» no es un formato de datos. Usa csv, json, tsv, md o html." }
@@ -895,594 +995,39 @@ priv fn html_page(title: str, body: [u8]) -> str {
     text_of(out.view_of())
 }
 
-/// Enlaces relativos o con un esquema conocido; `javascript:` y similares se quedan en texto.
-priv fn is_safe_url(url: [u8]) -> bool {
-    for i in 0..url.len() {
-        let c = url[i]
-        if c <= 32u8 || c == 127u8 { return false }
-        if c == '/' || c == '?' || c == '#' { return true }
-        if c == ':' {
-            let scheme = ascii_lower(text_of(url[0..i]))
-            return scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "ftp"
-        }
-    }
-    true
-}
-
-priv fn run_length(b: [u8], at: u64, c: u8) -> u64 {
-    let i = at
-    while i < b.len() && b[i] == c { i += 1 }
-    i - at
-}
-
-/// Cierre de `*`, `_` o `~` de `width` signos que empieza en `from`: pegado a texto por la izquierda.
-priv fn find_closer(b: [u8], from: u64, c: u8, width: u64) -> Option<u64> {
-    let i = from
-    while i < b.len() {
-        if b[i] == '\\' {
-            i += 2
-            continue
-        }
-        if b[i] == '`' {
-            let ticks = run_length(b, i, '`')
-            i = match find_ticks(b, i + ticks, ticks) {
-                .Some(close) => close + ticks
-                .None => i + ticks
-            }
-            continue
-        }
-        if b[i] != c {
-            i += 1
-            continue
-        }
-        let run = run_length(b, i, c)
-        let after = i + run
-        let ok_word = c != '_' || after >= b.len() || !is_alnum_byte(b[after])
-        if i > from && !is_blank_byte(b[i - 1]) && ok_word && (run == width || run == 3) {
-            return .Some(after - width)
-        }
-        i = after
-    }
-    .None
-}
-
-priv fn find_ticks(b: [u8], from: u64, ticks: u64) -> Option<u64> {
-    let i = from
-    while i < b.len() {
-        if b[i] == '`' {
-            let run = run_length(b, i, '`')
-            if run == ticks { return .Some(i) }
-            i += run
-        } else {
-            i += 1
-        }
-    }
-    .None
-}
-
-@derive(Copy)
-priv struct MdLink {
-    label_end: u64
-    url_from: u64
-    url_to: u64
-    end: u64
-}
-
-/// `[texto](url "titulo")` a partir del corchete de apertura.
-priv fn read_link(b: [u8], at: u64) -> Option<MdLink> {
-    let depth: u64 = 0
-    let i = at
-    while i < b.len() {
-        if b[i] == '\\' {
-            i += 2
-            continue
-        }
-        if b[i] == '[' { depth += 1 }
-        if b[i] == ']' {
-            depth -= 1
-            if depth == 0 { break }
-        }
-        i += 1
-    }
-    if i + 1 >= b.len() || b[i + 1] != '(' { return .None }
-    let label_end = i
-    i += 2
-    while i < b.len() && is_blank_byte(b[i]) { i += 1 }
-    let url_from = i
-    let url_to = i
-    if i < b.len() && b[i] == '<' {
-        let .Some(gt) = find_byte(b, i, '>') else { return .None }
-        url_from = i + 1
-        url_to = gt
-        i = gt + 1
-    } else {
-        let parens: u64 = 0
-        while i < b.len() && !is_blank_byte(b[i]) {
-            if b[i] == '(' { parens += 1 }
-            if b[i] == ')' {
-                if parens == 0 { break }
-                parens -= 1
-            }
-            i += 1
-        }
-        url_to = i
-    }
-    while i < b.len() && is_blank_byte(b[i]) { i += 1 }
-    if i < b.len() && (b[i] == '"' || b[i] == '\'') {
-        let .Some(close) = find_byte(b, i + 1, b[i]) else { return .None }
-        i = close + 1
-        while i < b.len() && is_blank_byte(b[i]) { i += 1 }
-    }
-    if i >= b.len() || b[i] != ')' { return .None }
-    .Some(MdLink { label_end, url_from, url_to, end: i + 1 })
-}
-
-priv fn push_anchor_open(mut out: std.bytes.Bytes, url: [u8]) {
-    out.push_str("<a href=\"")
-    push_html(mut out, url)
-    out.push_str("\">")
-}
-
-/// Final de una direccion `http(s)://` escrita suelta, sin la puntuacion que la sigue.
-priv fn bare_url_end(b: [u8], at: u64) -> u64 {
-    let end = at
-    while end < b.len() && !is_blank_byte(b[end]) && b[end] != '<' && b[end] != '>' && b[end] != '"' { end += 1 }
-    while end > at {
-        let c = b[end - 1]
-        if c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' || c == '*' || c == '_' { end -= 1 } else { break }
-    }
-    end
-}
-
-priv fn push_md_inline(mut out: std.bytes.Bytes, b: [u8], depth: u64) {
+/// Elimina el bloque YAML frontmatter inicial (`--- ... ---`) usado en notas de Obsidian.
+priv fn strip_yaml_frontmatter(text: str) -> str {
+    let b: [u8] = text
     let n = b.len()
-    let i: u64 = 0
-    // Un signo sin cierre desde aqui tampoco lo tendra mas adelante: no volver a buscarlo
-    let dead_star = false
-    let dead_under = false
-    let dead_tilde = false
-    while i < n {
-        let c = b[i]
-        if c == '\\' && i + 1 < n && (is_punct_byte(b[i + 1]) || b[i + 1] == '\n') {
-            if b[i + 1] == '\n' { out.push_str("<br>\n") } else { push_html_byte(mut out, b[i + 1]) }
-            i += 2
-            continue
-        }
-        if c == '\n' && i >= 2 && b[i - 1] == ' ' && b[i - 2] == ' ' {
-            out.push_str("<br>\n")
-            i += 1
-            continue
-        }
-        if c == '`' {
-            let ticks = run_length(b, i, '`')
-            if find_ticks(b, i + ticks, ticks) is .Some(close) {
-                let from = i + ticks
-                let to = close
-                if to > from + 2 && b[from] == ' ' && b[to - 1] == ' ' {
-                    from += 1
-                    to -= 1
-                }
-                out.push_str("<code>")
-                push_html(mut out, b[from..to])
-                out.push_str("</code>")
-                i = close + ticks
-            } else {
-                for _ in 0..ticks { out.push_byte('`') }
-                i += ticks
-            }
-            continue
-        }
-        let image = c == '!' && i + 1 < n && b[i + 1] == '['
-        if (c == '[' || image) && depth < MD_MAX_DEPTH {
-            let open = if image { i + 1 } else { i }
-            if read_link(b, open) is .Some(link) {
-                let url = b[link.url_from..link.url_to]
-                let safe = is_safe_url(url)
-                if image && safe {
-                    out.push_str("<img src=\"")
-                    push_html(mut out, url)
-                    out.push_str("\" alt=\"")
-                    push_html(mut out, b[(open + 1)..link.label_end])
-                    out.push_str("\">")
-                } else {
-                    if safe { push_anchor_open(mut out, url) }
-                    push_md_inline(mut out, b[(open + 1)..link.label_end], depth + 1)
-                    if safe { out.push_str("</a>") }
-                }
-                i = link.end
-                continue
-            }
-        }
-        if c == '<' {
-            if starts_at(b, i, "<http://") || starts_at(b, i, "<https://") || starts_at(b, i, "<mailto:") {
-                if find_byte(b, i, '>') is .Some(gt) && is_safe_url(b[(i + 1)..gt]) {
-                    let shown = if starts_at(b, i, "<mailto:") { i + 8 } else { i + 1 }
-                    push_anchor_open(mut out, b[(i + 1)..gt])
-                    push_html(mut out, b[shown..gt])
-                    out.push_str("</a>")
-                    i = gt + 1
-                    continue
-                }
-            }
-            if starts_at(b, i, "<br>") || starts_at(b, i, "<br/>") || starts_at(b, i, "<br />") {
-                out.push_str("<br>")
-                while b[i] != '>' { i += 1 }
-                i += 1
-                continue
-            }
-        }
-        if c == 'h' && (i == 0 || !is_alnum_byte(b[i - 1])) && (starts_at(b, i, "http://") || starts_at(b, i, "https://")) {
-            let end = bare_url_end(b, i)
-            push_anchor_open(mut out, b[i..end])
-            push_html(mut out, b[i..end])
-            out.push_str("</a>")
-            i = end
-            continue
-        }
-        if (c == '*' && !dead_star) || (c == '_' && !dead_under) || (c == '~' && !dead_tilde) {
-            let run = run_length(b, i, c)
-            let width: u64 = if c == '~' || run >= 2 { 2 } else { 1 }
-            let after = i + run
-            let opens = run <= 3 && run >= width && after < n && !is_blank_byte(b[after]) && depth < MD_MAX_DEPTH
-                && (c != '_' || i == 0 || !is_alnum_byte(b[i - 1]))
-            if opens {
-                if find_closer(b, i + width, c, width) is .Some(close) {
-                    let tag = if c == '~' { "del" } else if width == 2 { "strong" } else { "em" }
-                    out.push_str("<${tag}>")
-                    push_md_inline(mut out, b[(i + width)..close], depth + 1)
-                    out.push_str("</${tag}>")
-                    i = close + width
-                    continue
-                }
-                if width == 1 || c == '~' {
-                    if c == '*' { dead_star = true } else if c == '_' { dead_under = true } else { dead_tilde = true }
-                }
-            }
-            for _ in 0..run { out.push_byte(c) }
-            i = after
-            continue
-        }
-        if c == '&' && read_entity(b, i) is .Some(_) {
-            out.push_byte('&')
-            i += 1
-            continue
-        }
-        push_html_byte(mut out, c)
-        i += 1
+    let start: u64 = if n >= 3u64 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 { 3u64 } else { 0u64 }
+    if start + 4u64 > n || b[start] != '-' || b[start + 1u64] != '-' || b[start + 2u64] != '-' {
+        return if start == 0u64 { text.clone() } else { text_of(b[start..n]) }
     }
-}
-
-priv fn indent_of(line: str) -> u64 {
-    let b: [u8] = line
-    let i: u64 = 0
-    while i < b.len() && b[i] == ' ' { i += 1 }
-    i
-}
-
-priv fn drop_bytes(line: str, count: u64) -> str {
-    let b: [u8] = line
-    if count >= b.len() { "" } else { text_of(b[count..b.len()]) }
-}
-
-/// Nivel de un titulo `# ...`, o 0.
-priv fn heading_level(line: str) -> u64 {
-    let b: [u8] = line
-    let from = indent_of(line)
-    if from > 3 { return 0 }
-    let level = run_length(b, from, '#')
-    let end = from + level
-    if level >= 1 && level <= 6 && (end == b.len() || b[end] == ' ') { level } else { 0 }
-}
-
-priv fn is_rule(line: str) -> bool {
-    let b: [u8] = line
-    if indent_of(line) > 3 { return false }
-    let mark: u8 = 0
-    let count: u64 = 0
-    for i in 0..b.len() {
-        if is_blank_byte(b[i]) { continue }
-        if mark == 0u8 && (b[i] == '-' || b[i] == '*' || b[i] == '_') { mark = b[i] }
-        if mark == 0u8 || b[i] != mark { return false }
-        count += 1
+    let after_open = start + 3u64
+    if after_open < n && b[after_open] == '\r' { after_open += 1u64 }
+    if after_open >= n || b[after_open] != '\n' {
+        return if start == 0u64 { text.clone() } else { text_of(b[start..n]) }
     }
-    count >= 3
-}
-
-/// Signo y longitud de una valla de codigo, o longitud 0.
-priv fn fence_of(line: str) -> (u8, u64) {
-    let b: [u8] = line
-    let from = indent_of(line)
-    if from > 3 || from >= b.len() || (b[from] != '`' && b[from] != '~') { return (0, 0) }
-    let len = run_length(b, from, b[from])
-    // Una linea con ``codigo`` en medio no abre un bloque
-    if len < 3 || (b[from] == '`' && find_byte(b, from + len, '`') is .Some(_)) { return (0, 0) }
-    (b[from], len)
-}
-
-@derive(Copy)
-priv struct ListMark {
-    ordered: bool
-    start: u64
-    content: u64
-}
-
-priv fn list_mark(line: str) -> Option<ListMark> {
-    let b: [u8] = line
-    let from = indent_of(line)
-    if from > 3 || from >= b.len() || is_rule(line) { return .None }
-    let end = from
-    let start: u64 = 0
-    let ordered = is_digit(b[from])
-    if ordered {
-        while end < b.len() && is_digit(b[end]) && end - from < 9 {
-            start = start * 10 + (b[end] - '0').to_u64()
-            end += 1
+    let pos = after_open + 1u64
+    while pos < n {
+        let line_end = pos
+        while line_end < n && b[line_end] != '\n' { line_end += 1u64 }
+        let trim_end = if line_end > pos && b[line_end - 1u64] == '\r' { line_end - 1u64 } else { line_end }
+        if trim_end - pos == 3u64 && b[pos] == '-' && b[pos + 1u64] == '-' && b[pos + 2u64] == '-' {
+            let next = if line_end < n { line_end + 1u64 } else { n }
+            return text_of(b[next..n])
         }
-        if end >= b.len() || (b[end] != '.' && b[end] != ')') { return .None }
-    } else if b[from] != '-' && b[from] != '*' && b[from] != '+' {
-        return .None
+        pos = if line_end < n { line_end + 1u64 } else { n }
     }
-    end += 1
-    if end == b.len() { return .Some(ListMark { ordered, start, content: end + 1 }) }
-    if b[end] != ' ' { return .None }
-    let content = end
-    while content < b.len() && b[content] == ' ' { content += 1 }
-    // Mas de cuatro espacios tras el signo son codigo dentro del punto
-    if content - end > 4 || content == b.len() { content = end + 1 }
-    .Some(ListMark { ordered, start, content })
+    if start == 0u64 { text.clone() } else { text_of(b[start..n]) }
 }
 
-priv fn is_quote_line(line: str) -> bool {
-    let b: [u8] = line
-    let from = indent_of(line)
-    from <= 3 && from < b.len() && b[from] == '>'
-}
-
-priv fn starts_block(lines: [str], at: u64) -> bool {
-    let line = lines[at]
-    let (_, fence) = fence_of(line)
-    heading_level(line) > 0 || is_rule(line) || fence > 0 || is_quote_line(line)
-        || list_mark(line) is .Some(_) || is_md_table_start(lines, at)
-}
-
-priv fn push_md_paragraph(mut out: std.bytes.Bytes, lines: [str], tight: bool) {
-    let joined = std.bytes.Bytes.with_capacity(256)
-    for i in 0..lines.len() {
-        if i > 0 { joined.push_byte('\n') }
-        joined.push_str(std.text.trim_start(lines[i]))
-    }
-    let b: [u8] = joined.view_of()
-    let (_, to) = trim_bytes(b)
-    if !tight { out.push_str("<p>") }
-    push_md_inline(mut out, b[0..to], 0)
-    out.push_str(if tight { "\n" } else { "</p>\n" })
-}
-
-priv fn push_md_table(mut out: std.bytes.Bytes, lines: [str], at: u64) -> u64 {
-    let aligns: Vec<str> = []
-    for rule in split_md_row(lines[at + 1]) {
-        aligns.push(if rule.starts_with(":") && rule.ends_with(":") { " style=\"text-align:center\"" } else if rule.ends_with(":") { " style=\"text-align:right\"" } else { "" })
-    }
-    out.push_str("<table>\n<thead>\n")
-    let i = at
-    while i < lines.len() && (i <= at + 1 || lines[i].contains("|")) {
-        if i == at + 1 {
-            out.push_str("</thead>\n<tbody>\n")
-            i += 1
-            continue
-        }
-        let tag = if i == at { "th" } else { "td" }
-        let cells = split_md_row(lines[i])
-        out.push_str("<tr>")
-        for c in 0..aligns.len() {
-            out.push_str("<${tag}${aligns[c]}>")
-            if c < cells.len() { push_md_inline(mut out, cells[c], 0) }
-            out.push_str("</${tag}>")
-        }
-        out.push_str("</tr>\n")
-        i += 1
-    }
-    out.push_str("</tbody>\n</table>\n")
-    i
-}
-
-/// Dibuja una lista completa y devuelve la primera linea que ya no es suya.
-priv fn push_md_list(mut out: std.bytes.Bytes, lines: [str], at: u64, first: ListMark, depth: u64) -> u64 {
-    let items: Vec<Vec<str>> = []
-    let loose = false
-    let content = first.content
-    let i = at
-    let blank_before = false
-    while i < lines.len() {
-        let line = lines[i]
-        if line.trim().is_empty() {
-            blank_before = true
-            i += 1
-            continue
-        }
-        let nested = !items.is_empty() && indent_of(line) >= content
-        let mark = if nested { Option<ListMark>.None } else { list_mark(line) }
-        if nested {
-            let last = items.len() - 1
-            if blank_before {
-                loose = true
-                items[last].push("")
-            }
-            items[last].push(drop_bytes(line, content))
-        } else if mark is .Some(m) {
-            if m.ordered != first.ordered { break }
-            if blank_before && !items.is_empty() { loose = true }
-            content = m.content
-            items.push([drop_bytes(line, content)])
-        } else if !blank_before && !starts_block(lines, i) {
-            // Parrafo que sigue en la linea de abajo sin sangria
-            let last = items.len() - 1
-            items[last].push(line.clone())
-        } else {
-            break
-        }
-        blank_before = false
-        i += 1
-    }
-    let tag = if first.ordered { "ol" } else { "ul" }
-    if first.ordered && first.start != 1 { out.push_str("<ol start=\"${first.start}\">\n") } else { out.push_str("<${tag}>\n") }
-    for item in mut items {
-        out.push_str("<li>")
-        let head = ascii_lower(item[0])
-        if head.starts_with("[ ] ") || head.starts_with("[x] ") {
-            out.push_str(if head.starts_with("[x]") { "<input type=\"checkbox\" checked disabled> " } else { "<input type=\"checkbox\" disabled> " })
-            item[0] = drop_bytes(item[0], 4)
-        }
-        push_md_blocks(mut out, item, depth + 1, !loose)
-        out.push_str("</li>\n")
-    }
-    out.push_str("</${tag}>\n")
-    i
-}
-
-priv fn push_md_blocks(mut out: std.bytes.Bytes, lines: [str], depth: u64, tight: bool) {
-    let i: u64 = 0
-    while i < lines.len() {
-        let line = lines[i]
-        if line.trim().is_empty() {
-            i += 1
-            continue
-        }
-        let (mark, fence) = fence_of(line)
-        if fence > 0 {
-            let lang = drop_bytes(line, indent_of(line) + fence).trim()
-            out.push_str("<pre><code")
-            if !lang.is_empty() {
-                out.push_str(" class=\"language-")
-                push_html(mut out, lang)
-                out.push_str("\"")
-            }
-            out.push_str(">")
-            let strip = indent_of(line)
-            i += 1
-            while i < lines.len() {
-                let (m, len) = fence_of(lines[i])
-                if m == mark && len >= fence && lines[i].trim().len() == len { break }
-                let own = indent_of(lines[i])
-                push_html(mut out, drop_bytes(lines[i], if own < strip { own } else { strip }))
-                out.push_byte('\n')
-                i += 1
-            }
-            out.push_str("</code></pre>\n")
-            i += 1
-            continue
-        }
-        let level = heading_level(line)
-        if level > 0 {
-            let title = drop_bytes(line, indent_of(line) + level).trim()
-            let tb: [u8] = title
-            let to = tb.len()
-            while to > 0 && tb[to - 1] == '#' { to -= 1 }
-            // Solo son de cierre las almohadillas separadas por un espacio (`C#` se conserva)
-            if to > 0 && tb[to - 1] != ' ' { to = tb.len() }
-            out.push_str("<h${level}>")
-            let (_, end) = trim_bytes(tb[0..to])
-            push_md_inline(mut out, tb[0..end], 0)
-            out.push_str("</h${level}>\n")
-            i += 1
-            continue
-        }
-        if is_rule(line) {
-            out.push_str("<hr>\n")
-            i += 1
-            continue
-        }
-        if is_quote_line(line) && depth < MD_MAX_DEPTH {
-            let inner: Vec<str> = []
-            while i < lines.len() && is_quote_line(lines[i]) {
-                let body = drop_bytes(lines[i], indent_of(lines[i]) + 1)
-                inner.push(if body.starts_with(" ") { drop_bytes(body, 1) } else { body })
-                i += 1
-            }
-            out.push_str("<blockquote>\n")
-            push_md_blocks(mut out, inner, depth + 1, false)
-            out.push_str("</blockquote>\n")
-            continue
-        }
-        if depth < MD_MAX_DEPTH && list_mark(line) is .Some(first) {
-            i = push_md_list(mut out, lines, i, first, depth)
-            continue
-        }
-        if is_md_table_start(lines, i) {
-            i = push_md_table(mut out, lines, i)
-            continue
-        }
-        if indent_of(line) >= 4 {
-            out.push_str("<pre><code>")
-            while i < lines.len() && indent_of(lines[i]) >= 4 {
-                push_html(mut out, drop_bytes(lines[i], 4))
-                out.push_byte('\n')
-                i += 1
-            }
-            out.push_str("</code></pre>\n")
-            continue
-        }
-        let from = i
-        let setext: u64 = 0
-        i += 1
-        while i < lines.len() && !lines[i].trim().is_empty() {
-            let under = lines[i].trim()
-            let ub: [u8] = under
-            if run_length(ub, 0, '=') == ub.len() { setext = 1 }
-            if run_length(ub, 0, '-') == ub.len() { setext = 2 }
-            if setext > 0 || (starts_block(lines, i) && depth < MD_MAX_DEPTH) { break }
-            i += 1
-        }
-        if setext > 0 {
-            out.push_str("<h${setext}>")
-            push_md_paragraph(mut out, lines[from..i], true)
-            out.push_str("</h${setext}>\n")
-            i += 1
-        } else {
-            push_md_paragraph(mut out, lines[from..i], tight)
-        }
-    }
-}
-
-/// Lineas sin `\r` y con los tabuladores de la sangria como cuatro espacios.
-priv fn md_lines(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for raw in text.lines() {
-        let b: [u8] = raw
-        let end = if b.len() > 0 && b[b.len() - 1] == '\r' { b.len() - 1 } else { b.len() }
-        let line = std.bytes.Bytes.with_capacity(end)
-        let i: u64 = 0
-        while i < end && (b[i] == ' ' || b[i] == '\t') {
-            if b[i] == '\t' {
-                line.push_byte(' ')
-                while line.len() % 4 != 0 { line.push_byte(' ') }
-            } else {
-                line.push_byte(' ')
-            }
-            i += 1
-        }
-        line.push_bytes(b[i..end])
-        out.push(text_of(line.view_of()))
-    }
-    out
-}
-
-/// Markdown a una pagina HTML completa y monocroma. El HTML incrustado se muestra como texto.
+/// Markdown (CommonMark + GFM via `pkg/md` con SIMD) a una pagina HTML completa y monocroma.
+/// `md.Options.gfm()` escapa todo HTML incrustado (`unsafe_html: false`) y bloquea URLs peligrosas.
 pub fn markdown_to_html(text: str, title: str) -> str {
-    let lines = md_lines(text)
-    // Las propiedades YAML del principio (Obsidian) no son contenido
-    let from: u64 = 0
-    if lines.len() > 1 && lines[0] == "---" {
-        for i in 1..lines.len() {
-            if lines[i] == "---" {
-                from = i + 1
-                break
-            }
-        }
-    }
-    let body = std.bytes.Bytes.with_capacity(text.len() * 2)
-    push_md_blocks(mut body, lines.view_of()[from..lines.len()], 0, false)
-    html_page(title, body.view_of())
+    let source = strip_yaml_frontmatter(text)
+    let body = md.to_html_with(source, md.Options.gfm())
+    html_page(title, body)
 }
 
 // ---------------------------------------------------------------------------
@@ -1612,20 +1157,8 @@ priv fn read_file(path: str) -> Vec<u8> needs { FileOps, std.sys.Fs } fails { Co
     }
 }
 
-/// Escribe en un nombre libre (o encima, con `overwrite`) y crea la carpeta si falta.
-priv fn write_output(out_path: str, bytes: [u8], overwrite: bool) -> str needs { std.sys.Fs } fails { ConvertError } {
-    try {
-        if has_path_sep(out_path) { std.sys.Fs.make_dir_all(parent_dir_of(out_path))? }
-        let dst = unique_path(out_path, overwrite)?
-        std.sys.Fs.write_atomic(dst, bytes) catch {
-            e => {
-                // No dejar el archivo vacio que reservo `unique_path`
-                if !overwrite { let _ = try { std.sys.Fs.remove(dst)?; true } catch { std.sys.IoError { .. } => false } }
-                fail e
-            }
-        }
-        dst
-    } catch {
+priv fn write_output(out_path: str, bytes: [u8], overwrite: bool, inputs: [str]) -> str needs { std.sys.Fs } fails { ConvertError } {
+    try { save_output(out_path, bytes, overwrite, inputs)? } catch {
         std.sys.IoError { kind, path } => fail .Io { kind, path }
     }
 }
@@ -1642,12 +1175,21 @@ priv fn output_path(src: str, out: str, ext: str) -> str needs { std.sys.Fs } {
 pub fn convert_data(src: str, target: str, out: str, overwrite: bool) -> TextOutcome needs { FileOps, std.sys.Fs } fails { ConvertError } {
     let from = text_format(ext_of(src))
     let to = text_format(target)
-    if !is_data_format(from) || !is_data_format(to) {
+    if !(is_data_format(from) || from == "jsonl") || !is_data_format(to) {
         fail .Unsupported { msg: "No se puede pasar de «${from}» a «${to}». Formatos de datos: csv, json, tsv, md y html." }
     }
     let raw = read_file(src)?
-    let text = format_table(parse_table(raw, from)?, to, file_stem(src))?
-    let dst = write_output(output_path(src, out, to), text, overwrite)?
+    let text: str = if (from == "csv" || from == "tsv") && to == "json" {
+        let decoded = decode_text(raw)?
+        let (body, delim) = csv_slice_and_delim(decoded, from)
+        match csv_to_json_stream(body, delim)? {
+            .Some(fast) => move fast
+            .None => format_table(table_from_rows(parse_delimited(body, delim)?)?, to, file_stem(src))?
+        }
+    } else {
+        format_table(parse_table(raw, from)?, to, file_stem(src))?
+    }
+    let dst = write_output(output_path(src, out, to), text, overwrite, [src.clone()])?
     TextOutcome { dst, before: raw.len(), after: text.len() }
 }
 
@@ -1661,7 +1203,7 @@ pub fn convert_doc(src: str, target: str, out: str, overwrite: bool) -> TextOutc
     let raw = read_file(src)?
     let source = decode_text(raw)?
     let text = if to == "html" { markdown_to_html(source, file_stem(src)) } else { html_to_text(source) }
-    let dst = write_output(output_path(src, out, to), text, overwrite)?
+    let dst = write_output(output_path(src, out, to), text, overwrite, [src.clone()])?
     TextOutcome { dst, before: raw.len(), after: text.len() }
 }
 
@@ -1670,7 +1212,7 @@ pub fn can_convert(ext: str, target: str) -> bool {
     let from = text_format(ext)
     let to = text_format(target)
     if is_data_format(to) || to == "txt" {
-        return is_doc_conversion(from, to) || (is_data_format(from) && is_data_format(to) && from != to)
+        return is_doc_conversion(from, to) || ((is_data_format(from) || from == "jsonl") && is_data_format(to) && from != to)
     }
     kind_of("x.${ext}") == .Some(.Image) || ext == "qoi" || ext == "ppm"
 }
@@ -1679,7 +1221,7 @@ priv fn convert_mixed_one(src: str, opts: ConvertOptions) -> ConvertOutcome need
     let from = text_format(ext_of(src))
     let to = text_format(opts.target)
     let text_target = is_data_format(to) || to == "txt"
-    if !text_target && !is_data_format(from) { return convert_one(src, opts) }
+    if !text_target && !is_data_format(from) && from != "jsonl" { return convert_one(src, opts) }
     try {
         let r = if is_doc_conversion(from, to) {
             convert_doc(src, to, opts.out_dir, opts.overwrite)?
@@ -1695,7 +1237,14 @@ priv fn convert_mixed_one(src: str, opts: ConvertOptions) -> ConvertOutcome need
 /// Convierte en paralelo un lote que puede mezclar imagenes, datos y documentos.
 pub fn convert_mixed_par(paths: [str], opts: ConvertOptions) -> Vec<ConvertOutcome> needs { FileOps, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if !opts.out_dir.is_empty() { std.sys.Fs.make_dir_all(opts.out_dir)? }
-    std.tasks.par_map(paths, { p: str => convert_mixed_one(p, opts) })
+    if !opts.overwrite || paths.len() <= 1 { return std.tasks.par_map(paths, { p: str => convert_mixed_one(p, opts) }) }
+    let allowed = replacement_plan(paths, [], opts.target, opts.out_dir)
+    let indices = [i for i in 0..paths.len()]
+    std.tasks.par_map(indices, { i: u64 =>
+        let task = opts.clone()
+        task.overwrite = allowed[i]
+        convert_mixed_one(paths[i], task)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,6 +1294,8 @@ pub fn zip_create(paths: [str], out: str, overwrite: bool) -> ZipOutcome needs {
     let archive = zip.Archive.new()
     let files: u64 = 0
     let before: u64 = 0
+    let out_key = try { path_key(std.sys.Fs.resolve(out)?) } catch { std.sys.IoError { .. } => path_key(out) }
+    let out_name = path_key(last_component(out))
     let used: Set<str> = Set.new()
     let pending: Vec<ZipSource> = []
     for path in paths {
@@ -1755,7 +1306,7 @@ pub fn zip_create(paths: [str], out: str, overwrite: bool) -> ZipOutcome needs {
         // Dos archivos con el mismo nombre de carpetas distintas: el segundo se numera
         let (stem, suffix) = split_stem_suffix(name)
         let n: u64 = 1
-        while !used.insert(ascii_lower(name)) {
+        while !used.insert(path_key(name)) {
             name = "${stem} (${n})${suffix}"
             n += 1
         }
@@ -1783,7 +1334,10 @@ pub fn zip_create(paths: [str], out: str, overwrite: bool) -> ZipOutcome needs {
                 }
             }
             .File => {
-                if path == out { continue }
+                if name.contains("/") && path_key(last_component(path)) == out_name {
+                    let key = try { path_key(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => path_key(path) }
+                    if key == out_key { continue }
+                }
                 before += st.len
                 if before > ZIP_MAX_BYTES { fail .Invalid { msg: "Son más de 1 GB: el ZIP se prepara en memoria." } }
                 let raw = read_file(path)?
@@ -1794,7 +1348,7 @@ pub fn zip_create(paths: [str], out: str, overwrite: bool) -> ZipOutcome needs {
         }
     }
     let bytes = zip.Archive.to_bytes(archive)
-    let dst = write_output(out, bytes, overwrite)?
+    let dst = write_output(out, bytes, overwrite, paths)?
     ZipOutcome { dst, files, before, after: bytes.len() }
 }
 
@@ -1856,8 +1410,7 @@ pub fn zip_extract(src: str, out_dir: str) -> ZipOutcome needs { FileOps, std.sy
             if is_dir { continue }
             let plain: Vec<u8> = []
             let _ = archive.bytes_at_into(i, ZIP_LIMITS, mut scratch, mut plain)?
-            let dst = unique_path(std.path.join(dir, parts[parts.len() - 1]), false)?
-            std.sys.Fs.write_atomic(dst, plain)?
+            let _ = save_output(std.path.join(dir, parts[parts.len() - 1]), plain, false, [])?
             files += 1
             after += plain.len()
         }
@@ -1890,6 +1443,8 @@ test "datos: CSV a JSON, TSV, Markdown y HTML y vuelta conserva comillas, comas,
 }
 
 test "datos: detecta el separador, quita el BOM y lee Windows-1252" {
+    let explicit = parse_table("sep=|\r\nid|precio\r\n01|2,50\r\n", "csv")?
+    assert explicit.headers == ["id", "precio"] && explicit.rows[0] == ["01", "2,50"]
     let semi = parse_table("\u{FEFF}a;b\n1,5;\"x;y\"\n", "csv")?
     assert semi.headers == ["a", "b"]
     assert semi.rows[0] == ["1,5", "x;y"]
@@ -1914,10 +1469,11 @@ test "datos: JSON conserva los tipos seguros, une claves y rechaza lo que no es 
 }
 
 test "documentos: Markdown a HTML con titulos, listas, tablas, codigo y enlaces seguros" {
-    let md = "---\ntags: x\n---\n# Título *uno*\n\nHola **mundo** y `a<b`.\n\n- uno\n  - dentro\n- dos\n\n1. a\n2. b\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n```\nif a < b\n```\n\n[web](https://example.com) [mal](javascript:alert(1)) <script>x</script>\n"
+    let md = "---\ntags: x\n---\n# Título *uno*\n\nHola **mundo**, ~~tachado~~ y `a<b`.\n\n- [x] hecho\n  - dentro\n- dos\n\n1. a\n2. b\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n```\nif a < b\n```\n\n[web](https://example.com) [mal](javascript:alert(1)) [ofuscado](j\tava\nscript:x) <script>x</script>\n"
     let html = markdown_to_html(md, "Año & más")
     for want in [
-        "<title>Año &amp; más</title>", "<h1>Título <em>uno</em></h1>", "<strong>mundo</strong>", "<code>a&lt;b</code>",
+        "<title>Año &amp; más</title>", "<h1>Título <em>uno</em></h1>", "<strong>mundo</strong>",
+        "<del>tachado</del>", "<code>a&lt;b</code>", "type=\"checkbox\"",
         "<ul>", "<ol>", "<th>x</th>", "<td>2</td>", "if a &lt; b", "<a href=\"https://example.com\"", "&lt;script&gt;",
     ] {
         assert html.contains(want)
@@ -2000,4 +1556,58 @@ test "zip: rechaza entero un archivo con rutas que salen de la carpeta" {
         let broken = try { let _ = zip_extract("/z/in/roto.zip", "")?; false } catch { ConvertError.Invalid { .. } => true, _ => ? }
         assert broken
     }
+}
+
+test "datos: UTF-16 de Excel en ambos ordenes, pares sustitutos e incompletos" {
+    let le: [u8] = [255,254, 97,0,9,0,98,0,10,0, 241,0,9,0, 0x3D,0xD8,0x80,0xDE]
+    let be: [u8] = [254,255, 0,97,0,9,0,98,0,10, 0,241,0,9, 0xD8,0x3D,0xDE,0x80]
+    assert parse_table(le, "csv")?.rows[0] == ["ñ", "\u{1F680}"]
+    assert decode_text(be)? == decode_text(le)?
+    assert (try decode_text([255u8,254u8,65u8])).ok() is .None
+    assert (try decode_text([254u8,255u8,216u8,0u8])).ok() is .None
+}
+
+test "salidas: reemplazar protege la fuente y admite sustituir resultados" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write_atomic("/in/a.csv", "a,b\n1,2")?
+        let r = convert_data("/in/a.csv", "json", "/in/a.csv", true)?
+        assert r.dst == "/in/a (1).csv"
+        assert std.sys.Fs.read_text("/in/a.csv")? == "a,b\n1,2"
+        let zip_result = zip_create(["/in/a.csv"], "/in/a.csv", true)?
+        assert zip_result.dst == "/in/a (2).csv" && zip_result.files == 1
+        let replaced = convert_data("/in/a.csv", "tsv", r.dst, true)?
+        assert replaced.dst == r.dst
+        assert std.sys.Fs.read_text(r.dst)? == "a\tb\r\n1\t2\r\n"
+    }
+}
+
+test "lote: dos entradas con igual nombre, un original de destino y un reintento" {
+    provide { std.sys.MemFs, FileOps.Portable, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write_atomic("/in/a.csv", "id\n1\n")?
+        std.sys.Fs.write_atomic("/in/a.tsv", "id\n2\n")?
+        std.sys.Fs.write_atomic("/out/a.json", "anterior")?
+        let paths = ["/in/a.csv", "/in/a.tsv"]
+        let opts = ConvertOptions { target: "json", out_dir: "/out", overwrite: true }
+        let results = convert_mixed_par(paths, opts)?
+        assert results[0].dst == "/out/a.json" && results[1].dst == "/out/a (1).json"
+        assert std.sys.Fs.read_text(results[0].dst)?.contains(": 1")
+        assert std.sys.Fs.read_text(results[1].dst)?.contains(": 2")
+        assert replacement_plan(paths, ["/out/a.json"], "json", "/out") == [false, false]
+        assert replacement_plan(["/in/a.csv", "/out/a.json"], [], "json", "/out") == [false, false]
+    }
+}
+
+test "JSONL une las claves en orden y señala la linea incorrecta" {
+    let table = parse_table("{\"id\":\"007\"}\r\n\r\n{\"id\":2,\"valor\":\"ñ\"}\n", "jsonl")?
+    assert table.headers == ["id", "valor"]
+    assert table.rows == [["007", ""], ["2", "ñ"]]
+    let why = try { parse_table("{}\n\n[1]\n", "jsonl")?.headers[0].clone() } catch {
+        ConvertError.Invalid { msg } => msg.clone()
+        _ => ?
+    }
+    assert why.contains("línea 3")
+    assert can_convert("jsonl", "csv") && !can_convert("csv", "jsonl")
 }

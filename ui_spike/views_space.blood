@@ -1,0 +1,794 @@
+/// Mapa de espacio: que ocupa sitio en una carpeta. Lista a la izquierda; anillos y cifra a la derecha.
+namespace navaja.ui_spike
+
+/// Orden de `FAMILY_*` para que dos puestos vecinos no se confundan.
+const HUE_ORDER: [u64; 7] = [4u64, 3u64, 2u64, 6u64, 1u64, 5u64, 0u64]
+const DIGITS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+/// Raya entre sectores, del color del fondo.
+priv const ARC_GAP: f32 = 1.6
+/// Cada sector gasta como mucho tres trazos (arco y dos rayas) y un lienzo admite 256: 85 x 3 = 255.
+priv const ARCS_PER_CANVAS: u64 = 85u64
+/// Todo lo que no es lista ni anillo: barras, margenes y el aviso inferior.
+priv const SPACE_CHROME_H: f32 = 219.0
+/// Las acciones bajo el anillo, siempre reservadas para que no se mueva al elegir algo.
+priv const SPACE_ACTS_H: f32 = 40.0
+/// Ancho de «Abrir en Archivos» y «Enviar a la Papelera…» juntos, para que no se recorten con un anillo pequeno.
+priv const SPACE_ACTS_W: f32 = 264.0
+priv const SPACE_GAP: f32 = 28.0
+/// Con menos ancho solo cabe el anillo.
+priv const SPACE_LIST_MIN_W: f32 = 560.0
+priv const RING_MAX: f32 = 520.0
+priv const SMALL_LABEL: str = "Archivos de menos de 1 MB"
+
+/// Criticamente amortiguado y corto: la cifra se lee antes de que el raton llegue a otro sector.
+priv const ROLL: motion.Spring = motion.Spring { duration: 0.30, bounce: 0.0 }
+priv const FOCUS: motion.Spring = motion.Spring { duration: 0.16, bounce: 0.0 }
+priv const TRAVEL: motion.Spring = motion.Spring { duration: 0.24, bounce: 0.0 }
+priv const OPEN: motion.Spring = motion.Spring { duration: 0.38, bounce: 0.0 }
+
+@derive(Copy, Eq)
+enum SpaceMsg {
+    Toggle
+    /// Punto del anillo, en partes de su lado: vale para cualquier tamano.
+    HoverAt(f32, f32)
+    HoverRow(u64)
+    Leave
+    Click(f32, f32)
+    Row(u64)
+    Go(u32)
+    Up
+    Cloud(bool)
+    Move(bool)
+    Enter
+    OpenInFiles
+    Rescan
+    Scroll(f32)
+    AskTrash
+    Trash
+}
+
+// ---------------------------------------------------------------------------
+// Estado
+// ---------------------------------------------------------------------------
+
+pub struct Space {
+    tree: navaja.SpaceTree
+    page: navaja.SpacePage = navaja.SpacePage {}
+    scanning: bool = false
+    /// Peticion que lo esta midiendo; 0 si aun no se ha pedido.
+    ticket: u64 = 0u64
+    /// Color de cada sector, en el orden de `page.arcs`.
+    hues: Vec<u8> = []
+    zoom: navaja.SpaceZoom = navaja.SpaceZoom {}
+    zoom_v: motion.Value = motion.Value { x: 1.0, v: 0.0, to: 1.0 }
+    // El raton esta sobre un sector o sobre una fila; lo elegido es siempre una fila
+    hover: Option<u64> = .None
+    row: Option<u64> = .None
+    sel: Option<u64> = .None
+    /// Ultimo punto del raton sobre el anillo: midiendo, los sectores se mueven debajo de el.
+    at: Option<(f32, f32)> = .None
+    /// Archivo a la espera de confirmacion.
+    doomed: Option<u32> = .None
+    scroll_y: f32 = 0.0
+    lit: Vec<motion.Value> = []
+    dim: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    turn: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    span: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    mark: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    odo: motion.Odometer
+    dec: motion.Value = motion.Value { x: 1.0, v: 0.0, to: 1.0 }
+    unit: u64 = 0u64
+    swap: motion.Value = motion.Value { x: 1.0, v: 0.0, to: 1.0 }
+    live: bool = false
+}
+
+/// De que habla el centro del anillo.
+@derive(Copy, Eq)
+priv enum Reading { Whole, Row(u64), Nested(u32) }
+
+/// Los limites son constantes validas: siempre sale a la primera.
+priv fn new_odometer() -> motion.Odometer {
+    loop { if motion.Odometer.with_spring(0u64, 5u64, ROLL) is .Some(o) { break o } }
+}
+
+/// Mapa de `dir` a la espera de que el hilo lo mida.
+pub fn Space.open(dir: str) -> Space {
+    Space { tree: navaja.SpaceTree.new(dir, leaf_name(dir)), scanning: true, odo: new_odometer() }
+}
+
+pub fn Space.adopt(mut s: Space, move page: navaja.SpacePage) {
+    s.hues.clear()
+    s.lit.clear()
+    for a in page.arcs {
+        s.hues.push(page.rows[a.row.to_u64()].hue.to_u8())
+        s.lit.push(motion.rest(0.0))
+    }
+    s.page = move page
+    s.hover = .None
+    s.row = .None
+    s.sel = .None
+}
+
+/// Igual que `adopt`, sin perder lo que haya bajo el raton quieto.
+pub fn Space.refresh(mut s: Space, move page: navaja.SpacePage) {
+    let (row, at) = (s.row, s.at)
+    s.adopt(move page)
+    if row is .Some(r) && r < s.page.rows.len() { s.row = row }
+    if at is .Some(p) { s.hover = navaja.hit_arc(s.page.arcs, navaja.SpaceRing.new(1.0), p.0, p.1) }
+    s.retune(false)
+    for i in 0..s.lit.len() { s.lit[i] = motion.rest(s.lit[i].to) }
+}
+
+/// Avance de la medicion. El arbol sigue en el otro hilo: solo el primer anillo tiene nombre.
+pub fn Space.progress(mut s: Space, move page: navaja.SpacePage) {
+    let arcs = [a for a in page.arcs if a.level == 1u8]
+    page.arcs = move arcs
+    s.refresh(move page)
+}
+
+/// Medicion terminada: el arbol cambia de manos sin copiarse.
+pub fn Space.land(mut s: Space, move tree: navaja.SpaceTree) {
+    s.tree = move tree
+    s.scanning = false
+    let page = s.tree.page(0u32, false, s.page)
+    s.refresh(move page)
+}
+
+pub fn Space.reading(s: Space) -> Reading {
+    if s.hover is .Some(i) {
+        let a = s.page.arcs[i]
+        return if a.level == 1u8 { .Row(a.row.to_u64()) } else { .Nested(a.node) }
+    }
+    if s.row is .Some(r) { return .Row(r) }
+    if s.sel is .Some(r) { return .Row(r) }
+    .Whole
+}
+
+pub fn Space.bytes_read(s: Space) -> u64 {
+    match s.reading() {
+        .Whole => s.page.total
+        .Row(r) => s.page.rows[r].bytes
+        .Nested(n) => navaja.node_bytes(s.tree.nodes[n.to_u64()], s.page.cloud)
+    }
+}
+
+pub fn Space.arc_of_row(s: Space, r: u64) -> Option<u64> {
+    for i in 0..s.page.arcs.len() {
+        if s.page.arcs[i].level == 1u8 && s.page.arcs[i].row.to_u64() == r { return .Some(i) }
+    }
+    .None
+}
+
+/// Lleva muelles y ruedas al objetivo de ahora, sin perder posicion ni velocidad.
+pub fn Space.retune(mut s: Space, snap: bool) {
+    let at: Option<u64> = if s.hover is .Some(_) { s.hover } else if s.row is .Some(r) { s.arc_of_row(r) } else if s.sel is .Some(r) { s.arc_of_row(r) } else { .None }
+    s.dim.to = if at is .Some(_) { 1.0 } else { 0.0 }
+    for i in 0..s.lit.len() {
+        let a = s.page.arcs[i]
+        // Encendido: el sector, lo que contiene y lo que lo contiene
+        let on = match at {
+            .Some(j) => {
+                let b = s.page.arcs[j]
+                let inside = a.start >= b.start - 0.00001 && a.end <= b.end + 0.00001 && a.level >= b.level
+                let around = b.start >= a.start - 0.00001 && b.end <= a.end + 0.00001 && b.level >= a.level
+                inside || around
+            }
+            .None => false
+        }
+        s.lit[i].to = if on { 1.0 } else { 0.0 }
+    }
+    s.mark.to = 0.0
+    if at is .Some(j) {
+        let a = s.page.arcs[j]
+        let m = (a.start + a.end) * 0.5
+        // Por el camino corto, tambien al cruzar las doce
+        let near = m + (s.turn.x - m).round()
+        s.mark.to = 1.0
+        if s.mark.x < 0.02 {
+            s.turn = motion.rest(near)
+            s.span = motion.rest(a.end - a.start)
+        }
+        s.turn.to = near
+        s.span.to = a.end - a.start
+    }
+    let (tenths, unit) = navaja.scaled_size(s.bytes_read())
+    // GB y MB no se cruzan rodando: al cambiar de unidad, la cifra se releva entera
+    let jump = snap || unit != s.unit
+    let _ = s.odo.set(tenths, jump)
+    s.dec.to = if unit == 0u64 || tenths >= 1000u64 { 0.0 } else { 1.0 }
+    if jump { s.dec = motion.rest(s.dec.to) }
+    if unit != s.unit && !snap { s.swap = motion.Value { x: 0.0, v: 0.0, to: 1.0 } }
+    s.unit = unit
+}
+
+/// Un paso del reloj. `true` si hay que repintar; en reposo, nada pide otro fotograma.
+@budget(max_heap_allocs: 0)
+pub fn Space.step(mut s: Space, dt: f32) -> bool {
+    let moving = s.odo.advance(dt)
+    for i in 0..s.lit.len() {
+        if motion.moving(s.lit[i]) { moving = motion.advance(mut s.lit[i], FOCUS, dt, 0.004) || moving }
+    }
+    moving = motion.advance(mut s.dim, FOCUS, dt, 0.004) || moving
+    moving = motion.advance(mut s.turn, TRAVEL, dt, 0.0002) || moving
+    moving = motion.advance(mut s.span, TRAVEL, dt, 0.0002) || moving
+    moving = motion.advance(mut s.mark, FOCUS, dt, 0.004) || moving
+    moving = motion.advance(mut s.dec, ROLL, dt, 0.002) || moving
+    moving = motion.advance(mut s.swap, FOCUS, dt, 0.004) || moving
+    if s.zoom.e < 1.0 {
+        if motion.advance(mut s.zoom_v, OPEN, dt, 0.0006) { s.zoom.e = s.zoom_v.x; moving = true } else { s.zoom.e = 1.0 }
+    }
+    // El fotograma en que todo se para tambien hay que pintarlo
+    let paint = moving || s.live
+    s.live = moving
+    paint
+}
+
+/// Entra en `node` abriendo su sector, o vuelve a `node` cerrando el que se deja.
+pub fn Space.go(mut s: Space, node: u32, cloud: bool) {
+    let from = s.page.node
+    let next = s.tree.page(node, cloud, navaja.SpacePage {})
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    let back = false
+    for x in s.page.arcs { if x.node == node { a = x.start; b = x.end } }
+    if b == 0.0 {
+        for x in next.arcs { if x.node == from { a = x.start; b = x.end; back = true } }
+    }
+    s.adopt(move next)
+    s.at = .None
+    s.scroll_y = 0.0
+    if b > 0.0 {
+        s.zoom = navaja.SpaceZoom { a, b, back, e: 0.0 }
+        s.zoom_v = motion.Value { x: 0.0, v: 0.0, to: 1.0 }
+    }
+    s.retune(false)
+}
+
+/// Abre la carpeta o elige el archivo. Lo de un anillo exterior se elige dentro de su carpeta.
+pub fn Space.pick(mut s: Space, node: u32) {
+    let n = s.tree.nodes[node.to_u64()]
+    if n.kind == .Dir {
+        s.go(node, s.page.cloud)
+        return
+    }
+    let parent = n.parent
+    if parent != s.page.node { s.go(parent, s.page.cloud) }
+    let was = s.sel
+    s.sel = .None
+    for r in 0..s.page.rows.len() { if s.page.rows[r].node == node { s.sel = .Some(r) } }
+    if was == s.sel { s.sel = .None }
+    s.hover = .None
+    s.row = .None
+    s.retune(false)
+}
+
+pub fn Space.up(mut s: Space) {
+    let parent = s.tree.nodes[s.page.node.to_u64()].parent
+    if parent != navaja.NO_NODE { s.go(parent, s.page.cloud) }
+}
+
+/// Lo elegido o, si no hay nada elegido, la carpeta que se ve.
+pub fn Space.target(s: Space) -> u32 {
+    match s.sel {
+        .Some(r) => s.page.rows[r].node
+        .None => s.page.node
+    }
+}
+
+/// Archivo elegido: lo unico que se puede enviar a la Papelera desde aqui.
+pub fn Space.file_picked(s: Space) -> Option<u32> {
+    if s.scanning { return .None }
+    match s.sel {
+        .Some(r) if s.page.rows[r].kind == .File => .Some(s.page.rows[r].node)
+        _ => .None
+    }
+}
+
+priv fn space_on(s: State) -> bool {
+    s.view == VIEW_FILES && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].space is .Some(_)
+}
+
+/// Avanza el mapa que se ve; los demas esperan quietos.
+priv fn step_space(mut s: State, dt: f32) -> bool {
+    if !space_on(s) { return false }
+    let t = s.active_tab
+    let .Some(sp) = std.mem.replace(mut s.tabs[t].space, .None) else { return false }
+    let paint = sp.step(dt)
+    s.tabs[t].space = .Some(move sp)
+    paint
+}
+
+/// Lado del anillo, ancho de la lista (0 si no cabe) y alto del cuerpo.
+priv fn space_sizes(s: State) -> (f32, f32, f32) {
+    let w = s.win_w - rail_width(s) - 1.0 - CENTER_PAD_X * 2.0
+    let h = std.num.max(s.win_h - SPACE_CHROME_H, 200.0)
+    let tall = std.num.min(h - SPACE_ACTS_H, RING_MAX)
+    if w < SPACE_LIST_MIN_W { return (std.num.min(tall, w), 0.0, h) }
+    let ring = std.num.min(tall, w * 0.5)
+    (ring, w - std.num.max(ring, SPACE_ACTS_W) - SPACE_GAP, h)
+}
+
+// ---------------------------------------------------------------------------
+// Acciones
+// ---------------------------------------------------------------------------
+
+/// Deja el mapa y ensena en la lista lo elegido.
+priv fn open_in_files(mut s: State, t: u64) needs { navaja.FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(sp) = std.mem.replace(mut s.tabs[t].space, .None) else { return }
+    let node = sp.target()
+    let n = sp.tree.nodes[node.to_u64()]
+    let dir = sp.tree.path_of(if n.kind == .Dir { node } else { n.parent })
+    let name = if n.kind == .File { n.name.clone() } else { "" }
+    let was_search = s.tabs[t].search_mode
+    s.tabs[t].search_mode = false
+    s.tabs[t].pending_deep_search = false
+    if (was_search || dir_key(dir) != dir_key(s.tabs[t].dir)) && !load_dir_in_tab(mut s, t, dir) {
+        let why = s.tabs[t].error.clone()
+        s.tabs[t].error = ""
+        s.tabs[t].search_mode = was_search
+        s.tabs[t].space = .Some(move sp)
+        set_toast(mut s, why, true)
+        return
+    }
+    if name.is_empty() { return }
+    // El mapa cuenta tambien lo oculto: si la lista no lo ensena, que lo ensene
+    if !show_named(mut s, t, name) {
+        s.tabs[t].include_hidden = true
+        let _ = load_dir_in_tab(mut s, t, dir)
+        if !show_named(mut s, t, name) { set_toast(mut s, "«${name}» ya no está en la carpeta", true) }
+    }
+}
+
+priv fn show_named(mut s: State, t: u64, name: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if !s.tabs[t].query.is_empty() {
+        s.tabs[t].query = ""
+        filter_in_tab(mut s, t)
+    }
+    let path = ""
+    for e in s.tabs[t].entries { if e.name == name { path = e.path.clone() } }
+    if path.is_empty() { return false }
+    mark_paths(mut s.tabs[t], [path])
+    show_cursor(mut s.tabs[t], list_h(s))
+    sync_inspector_from_selection(mut s)
+    true
+}
+
+priv fn on_space(mut s: State, t: u64, m: SpaceMsg, mut cmds: ui.Cmds<Msg>) needs { navaja.FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Trash } {
+    if m == .Toggle && s.tabs[t].space is .None {
+        s.press = .None
+        s.mkdir_open = false
+        s.rename_path = ""
+        s.confirm_delete_path = .None
+        s.tabs[t].space = .Some(Space.open(s.tabs[t].dir))
+        return
+    }
+    if m == .OpenInFiles {
+        open_in_files(mut s, t)
+        return
+    }
+    let (_, _, view_h) = space_sizes(s)
+    let .Some(sp) = std.mem.replace(mut s.tabs[t].space, .None) else { return }
+    match m {
+        .Toggle => return
+        .OpenInFiles => {}
+        .HoverAt(x, y) => {
+            sp.at = .Some((x, y))
+            // A media apertura no hay acierto: lo pulsado tiene que ser lo que se ve
+            let hit = if sp.zoom.e < 0.9 { Option<u64>.None } else { navaja.hit_arc(sp.page.arcs, navaja.SpaceRing.new(1.0), x, y) }
+            if hit != sp.hover || sp.row is .Some(_) {
+                sp.hover = hit
+                sp.row = .None
+                sp.retune(false)
+            }
+        }
+        .HoverRow(r) => {
+            if sp.row != .Some(r) && r < sp.page.rows.len() {
+                sp.row = .Some(r)
+                sp.hover = .None
+                sp.at = .None
+                sp.retune(false)
+            }
+        }
+        .Leave => {
+            sp.at = .None
+            if sp.hover is .Some(_) || sp.row is .Some(_) {
+                sp.hover = .None
+                sp.row = .None
+                sp.retune(false)
+            }
+        }
+        // Midiendo, las filas cambian de puesto: se mira, pero no se toca
+        .Click(x, y) => {
+            let ring = navaja.SpaceRing.new(1.0)
+            if sp.scanning || sp.zoom.e < 0.9 {
+            } else if navaja.in_hub(ring, x, y) {
+                sp.up()
+            } else if navaja.hit_arc(sp.page.arcs, ring, x, y) is .Some(i) {
+                sp.pick(sp.page.arcs[i].node)
+            }
+        }
+        .Row(r) => { if !sp.scanning && r < sp.page.rows.len() { sp.pick(sp.page.rows[r].node) } }
+        .Go(node) => { if !sp.scanning && node.to_u64() < sp.tree.nodes.len() && node != sp.page.node { sp.go(node, sp.page.cloud) } }
+        .Up => { if !sp.scanning { sp.up() } }
+        .Cloud(cloud) => { if !sp.scanning && cloud != sp.page.cloud { sp.go(sp.page.node, cloud) } }
+        .Move(down) => {
+            let n = sp.page.rows.len()
+            if !sp.scanning && n > 0u64 {
+                let next: u64 = match sp.sel {
+                    .Some(r) => if down { std.num.min(r + 1u64, n - 1u64) } else if r > 0u64 { r - 1u64 } else { 0u64 }
+                    .None => if down { 0u64 } else { n - 1u64 }
+                }
+                sp.sel = .Some(next)
+                sp.hover = .None
+                sp.row = .None
+                sp.at = .None
+                let top = next.to_f32() * FILE_ROW_H
+                if top < sp.scroll_y { sp.scroll_y = top } else if top + FILE_ROW_H > sp.scroll_y + view_h { sp.scroll_y = top + FILE_ROW_H - view_h }
+                sp.retune(false)
+            }
+        }
+        .Enter => {
+            if sp.sel is .Some(r) && !sp.scanning {
+                if sp.page.rows[r].kind == .Dir { sp.go(sp.page.rows[r].node, sp.page.cloud) } else { cmds.send(.Space(.OpenInFiles)) }
+            }
+        }
+        .Rescan => {
+            let dir = sp.tree.path.clone()
+            sp = Space.open(dir)
+        }
+        .Scroll(dy) => {
+            let most = std.num.max(sp.page.rows.len().to_f32() * FILE_ROW_H - view_h, 0.0)
+            sp.scroll_y = std.num.min(std.num.max(sp.scroll_y + dy, 0.0), most)
+        }
+        .AskTrash => {
+            if sp.file_picked() is .Some(node) {
+                sp.doomed = .Some(node)
+                open_overlay(mut s, .SpaceTrash)
+            } else if sp.sel is .Some(_) {
+                set_toast(mut s, "Solo se pueden enviar archivos a la Papelera", true)
+            }
+        }
+        .Trash => {
+            let doomed = sp.doomed
+            sp.doomed = .None
+            close_overlay(mut s, mut cmds)
+            if doomed is .Some(node) {
+                let name = sp.tree.nodes[node.to_u64()].name.clone()
+                if Trash.send(sp.tree.path_of(node)) {
+                    sp.tree.forget(node)
+                    let page = sp.tree.page(sp.page.node, sp.page.cloud, sp.page)
+                    sp.adopt(move page)
+                    sp.retune(false)
+                    s.files_stale = true
+                    set_toast(mut s, "En la Papelera: ${name}. El espacio se libera al vaciarla.", false)
+                } else {
+                    set_toast(mut s, "No se pudo enviar a la Papelera; el archivo sigue en su sitio", true)
+                }
+            }
+        }
+    }
+    s.tabs[t].space = .Some(move sp)
+}
+
+priv fn bind_space_keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    ctrl_key(mut v, 'e', 'E', false, .Space(.Toggle))
+    ctrl_key(mut v, 'f', 'F', false, .FocusFilter)
+    ctrl_key(mut v, 't', 'T', false, .NewTab)
+    ctrl_key(mut v, 'w', 'W', false, .CloseActiveTab)
+    v.key(ui.KeyIn.Up, none, .Space(.Move(false)))
+    v.key(ui.KeyIn.Down, none, .Space(.Move(true)))
+    v.key(ui.KeyIn.Enter, none, .Space(.Enter))
+    v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .Space(.OpenInFiles))
+    v.key(ui.KeyIn.Backspace, none, .Space(.Up))
+    v.key(ui.KeyIn.Delete, none, .Space(.AskTrash))
+    v.key(ui.KeyIn.F { n: 5u8 }, none, .Space(.Rescan))
+    v.key(ui.KeyIn.Escape, none, .Space(.Toggle))
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+priv struct SpaceInks { bg: ui.Color, hue: [ui.Color; 8], light: bool }
+
+priv fn space_inks(theme: u64, p: Palette) -> SpaceInks {
+    let light = is_light(theme)
+    let hue: [ui.Color; 8] = [ui.Color.mix_srgb(p.bg, p.fg_3, if light { 0.58 } else { 0.62 }); 8]
+    for i in 0..7u64 {
+        let c = ui.Color.from_rgb(if light { FAMILY_LIGHT[HUE_ORDER[i]] } else { FAMILY_DARK[HUE_ORDER[i]] }, 1.0)
+        // Un punto de tinta del tema dentro de cada color: todos parecen de la misma caja
+        hue[i] = ui.Color.mix_srgb(c, p.fg_3, if light { 0.26 } else { 0.14 })
+    }
+    SpaceInks { bg: p.bg, hue, light }
+}
+
+/// Tinta opaca ya mezclada en sRGB: la GPU mezcla en lineal y con alfa el mismo tono saldria distinto
+/// en claro y en oscuro.
+@budget(max_heap_allocs: 0)
+priv fn arc_ink(k: SpaceInks, a: navaja.SpaceArc, hue: u64, lit: f32, dim: f32) -> ui.Color {
+    let base: f32 = match a.level {
+        1u8 => if k.light { 0.84 } else { 0.86 }
+        2u8 => (if k.light { 0.56 } else { 0.58 }) - if a.odd { 0.09 } else { 0.0 }
+        _ => (if k.light { 0.34 } else { 0.36 }) - if a.odd { 0.07 } else { 0.0 }
+    }
+    let quiet = base * (1.0 - 0.44 * dim)
+    let loud = base + (1.0 - base) * 0.55 * dim
+    ui.Color.mix_srgb(k.bg, k.hue[hue], quiet + (loud - quiet) * lit)
+}
+
+/// Pinta `arcs[from..to]`. Cada sector lleva sus dos rayas, asi que un lienzo no depende del
+/// siguiente, y la raya tapa el corte sin suavizar del arco.
+@budget(max_heap_allocs: 0)
+priv fn paint_arcs(mut c: ui.canvas.Ctx, s: Space, g: navaja.SpaceRing, k: SpaceInks, from: u64, to: u64) {
+    let mid = ui.canvas.Pt.new(g.cx, g.cy)
+    let seam = ui.canvas.StrokeStyle { width: ARC_GAP, ink: k.bg }
+    for i in from..to {
+        let a = s.page.arcs[i]
+        let t0 = s.zoom.turn(a.start)
+        let t1 = s.zoom.turn(a.end)
+        let (r0, r1) = s.zoom.radii(g, a.level)
+        let width = r1 - r0 - ARC_GAP
+        if width < 0.3 || t1 - t0 < 0.0004 { continue }
+        c.arc(mid, (r0 + r1) * 0.5, (t0 - 0.25) * navaja.TAU, (t1 - 0.25) * navaja.TAU, ui.canvas.StrokeStyle { width, ink: arc_ink(k, a, s.hues[i].to_u64(), s.lit[i].x, s.dim.x) })
+        // Un unico sector de vuelta entera es un anillo cerrado, sin corte
+        if t1 - t0 > 0.9995 { continue }
+        for e in 0..2u64 {
+            let w = ((if e == 0u64 { t0 } else { t1 }) - 0.25) * navaja.TAU
+            let cs = std.f32.cos(w)
+            let sn = std.f32.sin(w)
+            c.line(ui.canvas.Pt.new(g.cx + cs * r0, g.cy + sn * r0), ui.canvas.Pt.new(g.cx + cs * r1, g.cy + sn * r1), seam)
+        }
+    }
+}
+
+/// Entra y sale del mapa con el mismo dibujo: un anillo con un sector apartado.
+priv fn draw_space_toggle(on: bool, st: Styles, mut v: ui.View<Msg>) {
+    v.row("space_toggle", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st.chip_idle, pad: ui.Insets.zero() }) { mut v =>
+        v.canvas("ico", ui.Size { w: 16.0, h: 16.0 }, { mut c, _t =>
+            let ink = if on { st.ink_accent } else { st.ink_soft }
+            c.arc(ui.canvas.Pt.new(7.5, 8.5), 5.2, 0.12, 4.60, ui.canvas.StrokeStyle { width: 1.3, ink })
+            c.arc(ui.canvas.Pt.new(8.8, 7.2), 5.2, 4.72, 6.28, ui.canvas.StrokeStyle { width: 2.4, ink })
+        })
+    }
+    v.on_click(.Space(.Toggle))
+    v.describe_label("Ver qué ocupa espacio (Ctrl+E)")
+    v.describe_switch(on)
+}
+
+/// Cifra central: una ventana fija por digito y el rodillo detras. La coma y la unidad no ruedan.
+priv fn draw_hub_number(s: Space, pt: f32, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    let font = ui.Font.aligned(pt, FACE_DISPLAY, .Center)
+    let plain = ui.Font.sized(pt, FACE_DISPLAY)
+    let dw = v.measure_text("0", plain)
+    let cw = v.measure_text(",", plain)
+    let h: f32 = pt * 1.34
+    let wheels = s.odo.wheels()
+    let group = v.style(ui.Style { opacity: s.swap.x })
+    let unit = v.style(text_style(pt * 0.52, FACE_DISPLAY, p.fg_2))
+    v.row("num", ui.Box { w: .Hug, h: .Fixed(h), align: .Center, style: group }) { mut v =>
+        for col in 0..wheels.len() {
+            let place = wheels.len() - col - 1u64
+            let f = wheels[place].faces()
+            // La casilla 0 son las decimas; la 1, las unidades, que siempre estan
+            let show = if place == 0u64 { s.dec.x } else if place == 1u64 { 1.0 } else { f.reveal }
+            if show <= 0.01 { continue }
+            if place == 0u64 {
+                v.stack("comma", ui.Box { w: .Fixed(cw * show), h: .Fill, style: st.clip }) { mut v =>
+                    let _ = v.paint_text(",", ui.PaintText { at: ui.Rect.new(0.0, 0.0, cw + 2.0, h), color: p.fg.with_alpha(show), font: plain })
+                }
+            }
+            v.stack_ix(place, ui.Box { w: .Fixed(dw * show), h: .Fill, style: st.clip }) { mut v =>
+                let soft: f32 = if f.fraction > 0.0 { pt * 0.16 } else { 0.0 }
+                let mark = ui.PaintText { at: ui.Rect.new(0.0, 0.0, dw, h), color: p.fg.with_alpha(show), font, fade_y: soft }
+                let _ = v.paint_text(DIGITS[f.first], ui.PaintText { shift_y: 0.0 - f.fraction * h, ..mark })
+                if f.fraction > 0.0 { let _ = v.paint_text(DIGITS[f.second], ui.PaintText { shift_y: (1.0 - f.fraction) * h, ..mark }) }
+            }
+        }
+        v.row("u", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: pt * 0.16, top: pt * 0.22 } }) { mut v => v.text("t", navaja.SIZE_UNITS[s.unit], unit) }
+    }
+}
+
+priv fn files_text(n: u64) -> str { navaja.count_of(n, "archivo", "archivos") }
+
+/// Parte del total; lo minimo no se redondea a cero.
+priv fn share_text(part: u64, total: u64) -> str {
+    if total == 0u64 { return "" }
+    let pct = (part.to_f64() * 100.0 / total.to_f64() + 0.5).to_u64()
+    if pct == 0u64 { "menos del 1 %" } else { "${pct} %" }
+}
+
+/// Nombre y nota que acompanan a la cifra del centro.
+pub fn Space.caption(s: Space) -> (str, str) {
+    let (name, kind, files) = match s.reading() {
+        .Whole => return (s.tree.nodes[s.page.node.to_u64()].name.clone(), files_text(s.page.files))
+        .Row(r) => (s.page.rows[r].name.clone(), s.page.rows[r].kind, s.page.rows[r].files)
+        .Nested(ix) => {
+            let n = s.tree.nodes[ix.to_u64()]
+            (n.name.clone(), n.kind, n.files)
+        }
+    }
+    let share = share_text(s.bytes_read(), s.page.total)
+    (if kind == .Small { SMALL_LABEL } else { name }, if kind == .File { share } else { "${share} · ${files_text(files)}" })
+}
+
+priv fn draw_ring(s: Space, size: f32, p: Palette, k: SpaceInks, st: Styles, mut v: ui.View<Msg>) {
+    let ring = navaja.SpaceRing.new(size)
+    let n_arcs = s.page.arcs.len()
+    v.stack("ring", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        let from: u64 = 0u64
+        while from < n_arcs {
+            let to = std.num.min(from + ARCS_PER_CANVAS, n_arcs)
+            v.stack_ix(from, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+                v.canvas("arcs", ui.Size { w: size, h: size }, { mut c, _t => paint_arcs(mut c, s, ring, k, from, to) })
+            }
+            from = to
+        }
+        // Un solo trazo para toda la marca: viaja, no salta
+        v.canvas("mark", ui.Size { w: size, h: size }, { mut c, _t =>
+            let r = ring.r[0] - 5.0
+            let half = std.num.max(s.span.x * 0.5 - 1.6 / (r * navaja.TAU), 0.0015)
+            if s.mark.x > 0.01 && s.zoom.e >= 1.0 {
+                c.arc(ui.canvas.Pt.new(ring.cx, ring.cy), r, (s.turn.x - half - 0.25) * navaja.TAU, (s.turn.x + half - 0.25) * navaja.TAU,
+                    ui.canvas.StrokeStyle { width: 2.2, ink: p.accent.with_alpha(s.mark.x), caps: ui.CAP_ROUND })
+            }
+        })
+        let (name, note) = s.caption()
+        v.col("hub", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let font = ui.Font.sized(12.5, ui.FACE_MEDIUM)
+            v.text("name", fit_name(name, ring.r[0] * 1.42, font, mut v), v.style(ui.Style { font, color: .Some(p.fg_2) }))
+            draw_hub_number(s, std.num.min(std.num.max(ring.r[0] * 0.31, 13.0), 34.0), p, st, mut v)
+            // En un anillo pequeno la nota no cabe en el hueco
+            if ring.r[0] >= 64.0 { v.text("note", note, st.meta) }
+        }
+    }
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            .Move => .Send(.Space(.HoverAt(e.x / e.rect.w, e.y / e.rect.h)))
+            .Leave => .Send(.Space(.Leave))
+            .Down { button, .. } => if button == .Left { .Send(.Space(.Click(e.x / e.rect.w, e.y / e.rect.h))) } else { .Pass }
+            _ => .Pass
+        }
+    })
+    v.describe_label("${name_of_reading(s)}: ${navaja.human_size(s.bytes_read())}")
+}
+
+priv fn name_of_reading(s: Space) -> str { s.caption().0 }
+
+priv fn draw_space_row(s: Space, r: u64, w: f32, k: SpaceInks, st: Styles, mut v: ui.View<Msg>) {
+    let it = s.page.rows[r]
+    // La fila se enciende si el raton esta en ella o en cualquier sector suyo del mapa
+    let on = s.row == .Some(r) || (match s.hover { .Some(i) => s.page.arcs[i].row.to_u64() == r, .None => false })
+    let look = if s.sel == .Some(r) { st.row_sel } else if on { st.nav_active_box } else { st.row_idle }
+    let small = it.kind == .Small
+    v.row_ix(r, ui.Box { w: .Fixed(w), h: .Fixed(FILE_ROW_H), align: .Center, gap: 10.0, style: look }) { mut v =>
+        v.canvas("dot", ui.Size { w: 9.0, h: 9.0 }, { mut c, _t =>
+            c.line(ui.canvas.Pt.new(4.5, 4.5), ui.canvas.Pt.new(4.501, 4.5), ui.canvas.StrokeStyle { width: 8.0, ink: ui.Color.mix_srgb(k.bg, k.hue[it.hue], 0.94), caps: ui.CAP_ROUND })
+        })
+        v.text("n", if small { SMALL_LABEL } else { fit_name(it.name, w - 142.0, ui.Font.sized(13.5, ui.FACE_REGULAR), mut v) }, if small { st.sub } else { st.body })
+        v.space()
+        v.text_box("s", navaja.human_size(it.bytes), .Fixed(66.0), .Hug, st.num_right)
+        v.text_box("c", if it.kind == .Dir && on && !s.scanning { "›" } else { "" }, .Fixed(8.0), .Hug, st.meta)
+    }
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            .Move => .Send(.Space(.HoverRow(r)))
+            .Leave => .Send(.Space(.Leave))
+            .Down { button, .. } => if button == .Left { .Send(.Space(.Row(r))) } else { .Pass }
+            .Wheel { dy, .. } => .Send(.Space(.Scroll(dy)))
+            _ => .Pass
+        }
+    })
+}
+
+/// Donde se esta y como volver. Con mucha profundidad, la primera carpeta y las dos ultimas.
+priv fn draw_crumbs(s: Space, st: Styles, mut v: ui.View<Msg>) {
+    let chain: Vec<u32> = []
+    let at = s.page.node
+    while at != navaja.NO_NODE { chain.push(at); at = s.tree.nodes[at.to_u64()].parent }
+    let n = chain.len()
+    v.row("crumbs", ui.Box { h: .Fixed(32.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 2.0, right: 8.0 } }) { mut v =>
+        for i in 0..n {
+            let hidden = n > 4u64 && i > 0u64 && i + 2u64 < n
+            if hidden && i + 3u64 < n { continue }
+            let node = chain[n - 1u64 - i]
+            if i > 0u64 { v.row_at("sep", i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("t", "›", st.meta) } }
+            let last = i + 1u64 == n
+            let font = ui.Font.sized(12.5, if last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            let label = if hidden { "…" } else { fit_name(s.tree.nodes[node.to_u64()].name, 180.0, font, mut v) }
+            v.row_at("crumb", i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: st.chip_idle }) { mut v =>
+                v.on_click(.Space(.Go(node)))
+                v.text("t", label, if last { st.chip_txt_active } else { st.chip_txt_idle })
+            }
+        }
+        v.space()
+        if !s.scanning {
+            v.text("files", files_text(s.page.files), st.meta)
+            if s.tree.skipped > 0u64 { v.text("skipped", " · ${navaja.count_of(s.tree.skipped, "carpeta sin permiso", "carpetas sin permiso")}", st.meta) }
+        }
+    }
+}
+
+priv fn draw_measure(key: str, label: str, bytes: u64, on: bool, cloud: bool, st: Styles, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 6.0, style: if on { st.chip_active } else { st.chip_idle } }) { mut v =>
+        v.text("t", label, if on { st.chip_txt_active } else { st.chip_txt_idle })
+        v.text("n", navaja.human_size(bytes), st.meta)
+    }
+    v.on_click(.Space(.Cloud(cloud)))
+    v.describe_radio(on)
+}
+
+priv fn draw_space_bar(s: Space, st: Styles, mut v: ui.View<Msg>) {
+    v.row("space_bar", ui.Box { h: .Fixed(26.0), align: .Center, gap: 2.0 }) { mut v =>
+        if s.scanning {
+            v.row("busy", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 10.0 } }) { mut v => v.text("t", "Midiendo… ${files_text(s.page.files)}", st.sub) }
+        } else if s.page.other > 0u64 || s.page.cloud {
+            let (here, there) = if s.page.cloud { (s.page.other, s.page.total) } else { (s.page.total, s.page.other) }
+            draw_measure("pc", "En este equipo", here, !s.page.cloud, false, st, mut v)
+            draw_measure("od", "Solo en OneDrive", there, s.page.cloud, true, st, mut v)
+        }
+        v.space()
+        if !s.scanning { icon_button("rescan", "arrow.clockwise", "Volver a medir (F5)", 26.0, st, mut v, .Space(.Rescan)) }
+        draw_space_toggle(true, st, mut v)
+    }
+}
+
+/// Lo que se puede hacer con lo elegido. Las carpetas no se envian a la Papelera desde aqui.
+priv fn draw_space_acts(s: Space, st: Styles, mut v: ui.View<Msg>) {
+    v.row("acts", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+        if s.scanning || s.target() == 0u32 { return }
+        v.button_box("open", "Abrir en Archivos", .Hug, .Fixed(28.0), st.btn_ghost, .Space(.OpenInFiles))
+        if s.file_picked() is .Some(_) { v.button_box("bin", "Enviar a la Papelera…", .Hug, .Fixed(28.0), st.btn_err, .Space(.AskTrash)) }
+    }
+}
+
+priv fn draw_space_center(s: State, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    let t = s.active_tab
+    let .Some(sp) = s.tabs[t].space else { return }
+    draw_tabs(s, t, st, mut v)
+    draw_crumbs(sp, st, mut v)
+    draw_space_bar(sp, st, mut v)
+    hairline("space_sep", st, mut v)
+
+    if !sp.scanning && sp.page.total == 0u64 {
+        if sp.tree.skipped > 0u64 && sp.page.files == 0u64 {
+            draw_empty("No se pudo leer la carpeta", "Windows no da permiso para verla.", st, mut v)
+        } else if sp.page.other > 0u64 && !sp.page.cloud {
+            draw_empty("Aquí nada ocupa espacio en este equipo", "Todo está solo en OneDrive.", st, mut v)
+        } else {
+            draw_empty("Aquí nada ocupa espacio", "", st, mut v)
+        }
+        return
+    }
+    let k = space_inks(s.theme, p)
+    let (ring, list_w, h) = space_sizes(s)
+    v.row("space_body", ui.Box { w: .Fill, h: .Fixed(h), gap: SPACE_GAP, justify: if list_w > 0.0 { .Start } else { .Center } }) { mut v =>
+        if list_w > 0.0 {
+            let at = compute_list_at(sp.page.rows.len(), sp.scroll_y)
+            v.list("rows", ui.Box { w: .Fixed(list_w), h: .Fill }, at) { mut v =>
+                for r in at.first..at.end { draw_space_row(sp, r, list_w, k, st, mut v) }
+            }
+        }
+        v.col("map", ui.Box { w: .Fixed(std.num.max(ring, SPACE_ACTS_W)), h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            draw_ring(sp, ring, p, k, st, mut v)
+            draw_space_acts(sp, st, mut v)
+        }
+    }
+}
+
+priv fn draw_space_trash(s: State, st: Styles, mut v: ui.View<Msg>) {
+    let .Some(sp) = s.tabs[s.active_tab].space else { return }
+    let .Some(node) = sp.doomed else { return }
+    let n = sp.tree.nodes[node.to_u64()]
+    v.text("ask", "¿Enviar «${fit_name(n.name, 380.0, ui.Font.sized(15.0, FACE_DISPLAY), mut v)}» a la Papelera?", st.group)
+    v.col("facts", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("keeps", "El espacio no se libera hasta vaciar la Papelera.", st.sub)
+        if n.cloud > 0u64 { v.text("cloud", "Solo está en OneDrive: también se borrará en todos tus dispositivos.", st.err) }
+    }
+    v.row("foot", ui.Box { h: .Fixed(34.0), align: .Center, gap: 4.0 }) { mut v =>
+        v.space()
+        v.button_box("no", "Cancelar", .Hug, .Fixed(32.0), st.btn_soft, .CloseOverlay)
+        v.button_box("yes", "A la Papelera", .Hug, .Fixed(32.0), st.btn_err, .Space(.Trash))
+    }
+}

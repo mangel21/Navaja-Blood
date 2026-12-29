@@ -1,0 +1,290 @@
+/// Barra superior, barra lateral e inspector.
+namespace navaja.ui_spike
+
+priv fn topbar_title(s: State) -> str {
+    if s.view == VIEW_VIEWER && !s.viewer.name.is_empty() { return s.viewer.name.clone() }
+    match s.view {
+        VIEW_CONVERT => "Convertir"
+        VIEW_PDF => "PDF"
+        VIEW_VIEWER => "Visor"
+        VIEW_SETTINGS => "Ajustes"
+        _ => "Archivos"
+    }
+}
+
+/// Datos de lo que se ve, en una sola linea y sin jerga.
+priv fn topbar_meta(s: State) -> str {
+    if s.view != VIEW_VIEWER || !s.viewer.error.is_empty() { return "" }
+    let size = navaja.human_size(s.viewer.size_bytes)
+    if s.viewer.is_video {
+        let codec = if s.viewer.video_is_hevc { "HEVC" } else { ascii_upper(s.viewer.video_codec) }
+        if codec.is_empty() { return if s.viewer.width > 0u32 { "${s.viewer.width}×${s.viewer.height}" } else { "" } }
+        return if s.viewer.width > 0u32 { "${s.viewer.width}×${s.viewer.height} · ${codec}" } else { codec }
+    }
+    if s.viewer.is_audio { return "" }
+    if s.viewer.pdf_pages > 0u64 { return "${page_label(s)} · ${size}" }
+    if s.viewer.svg_tone != SvgTone.None { return "SVG · ${size}" }
+    if s.viewer.width > 0u32 { "${s.viewer.width}×${s.viewer.height} · ${size}" } else { "" }
+}
+
+priv fn draw_topbar(s: State, st: Styles, mut v: ui.View<Msg>) {
+    let in_viewer = s.view == VIEW_VIEWER
+    v.row("topbar", ui.Box { w: .Fill, h: .Fixed(TOPBAR_H), align: .Center, gap: 2.0, style: st.topbar }) { mut v =>
+        let title = fit_name(topbar_title(s), 280.0, ui.Font.sized(13.0, ui.FACE_SEMIBOLD), mut v)
+        v.text("tb_title", title, if in_viewer { st.strong } else { st.sub })
+        let meta = topbar_meta(s)
+        if !meta.is_empty() && v.width() >= 1000.0 {
+            v.row("tb_info", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 12.0 } }) { mut v => v.text("tb_meta", meta, st.meta) }
+        }
+        v.space()
+        if in_viewer {
+            if !s.viewer.path.is_empty() {
+                v.button_box("tb_folder", "Mostrar en la carpeta", .Hug, .Fixed(26.0), st.btn_ghost, .RevealInFiles)
+                v.button_box("tb_v2", "Otra ventana", .Hug, .Fixed(26.0), st.btn_ghost, .OpenSecondViewer)
+            }
+            v.button_box("tb_back", "Volver", .Hug, .Fixed(26.0), st.btn_ghost, .BackToFiles)
+        }
+        v.button_box("tb_pin", if s.pinned { "Fijada" } else { "Fijar" }, .Hug, .Fixed(26.0), if s.pinned { st.btn_on } else { st.btn_ghost }, .TogglePin)
+        v.button_box("tb_fs", if s.fullscreen { "Salir · F11" } else { "F11" }, .Hug, .Fixed(26.0), if s.fullscreen { st.btn_on } else { st.btn_ghost }, .ToggleFullscreen)
+        v.button_box("tb_help", "?", .Fixed(28.0), .Fixed(26.0), st.btn_ghost, .ToggleHelp)
+        v.describe_label("Atajos (F1)")
+    }
+    hairline("topbar_sep", st, mut v)
+}
+
+priv fn rail_width(s: State) -> f32 {
+    if s.rail_collapsed { RAIL_SLIM_W } else { RAIL_W }
+}
+
+priv fn draw_nav_item(key: str, symbol: str, label: str, count: u64, view: u64, s: State, st: Styles, mut v: ui.View<Msg>) {
+    let on = s.view == view
+    let slim = s.rail_collapsed
+    v.row(key, ui.Box { h: .Fixed(32.0), align: .Center, justify: if slim { .Center } else { .Start }, gap: 10.0, style: if on { st.nav_active_box } else { st.nav_idle_box } }) { mut v =>
+        glyph("ico", symbol, 16.0, 14.0, if on { st.ink_accent } else { st.ink_soft }, mut v)
+        if !slim {
+            v.text("lbl", label, if on { st.nav_active_txt } else { st.nav_idle_txt })
+            v.space()
+            if count > 0u64 { v.text("n", "${count}", st.meta) }
+        }
+    }
+    v.on_click(.SelectView(view))
+    v.describe_label(label)
+}
+
+priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
+    let slim = s.rail_collapsed
+    v.col("rail", ui.Box { w: .Fixed(rail_width(s)), h: .Fill, gap: 2.0, style: st.rail }) { mut v =>
+        v.button_box("brand", if slim { "N" } else { "Navaja" }, .Fill, .Fixed(34.0), st.brand, .ToggleRail)
+        v.spacer("brand_gap", .Fill, .Fixed(8.0))
+        draw_nav_item("nav_files", "folder", "Archivos", 0u64, VIEW_FILES, s, st, mut v)
+        draw_nav_item("nav_convert", "arrow.triangle.2.circlepath", "Convertir", s.queue.len(), VIEW_CONVERT, s, st, mut v)
+        draw_nav_item("nav_pdf", "doc.text", "PDF", s.pdf_queue.len(), VIEW_PDF, s, st, mut v)
+        if !s.viewer.path.is_empty() {
+            draw_nav_item("nav_viewer", "photo", "Visor", 0u64, VIEW_VIEWER, s, st, mut v)
+        }
+
+        if !slim && !s.places.is_empty() {
+            v.row("places_hdr", ui.Box { h: .Fixed(38.0), align: .End, pad: ui.Insets { left: 10.0, bottom: 6.0 } }) { mut v => v.text("t", "Lugares", st.label) }
+            // Con poca altura se desplazan los lugares: Ajustes no se pierde nunca
+            v.scroll("places", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("list", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    for i in 0..s.places.len() {
+                        v.row_at("place", i, ui.Box { h: .Fixed(28.0), align: .Center, style: st.nav_idle_box }) { mut v =>
+                            paint_spot(s, .Place(i), st.load_rail, mut v)
+                            v.on_click(.OpenFolder(s.places[i].path.clone()))
+                            v.text("lbl", s.places[i].label, st.sub)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.space()
+        }
+        v.spacer("settings_gap", .Fill, .Fixed(8.0))
+        draw_nav_item("nav_settings", "gearshape", "Ajustes", 0u64, VIEW_SETTINGS, s, st, mut v)
+    }
+}
+
+/// Campo del inspector que se abre en su sitio.
+priv struct InlineField {
+    row: str
+    field: str
+    hint: str
+    value: str
+    action: str
+    done: Msg
+}
+
+/// Lleva su boton al lado; Intro lo aplica y Esc lo cierra.
+priv fn draw_inline_field(f: InlineField, st: Styles, mut v: ui.View<Msg>, send: |move str| -> Msg) {
+    v.row(f.row, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        v.field(f.field, f.hint, f.value, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: field_look(st, f.value) }, send)
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, f.done.clone())
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseInline)
+        v.button_box("apply", f.action, .Hug, .Fixed(30.0), st.btn_soft, f.done.clone())
+    }
+}
+
+/// Una linea hasta que se pide; entonces, el campo en el mismo sitio.
+priv fn draw_new_dir(s: State, st: Styles, mut v: ui.View<Msg>) {
+    if s.mkdir_open {
+        let f = InlineField { row: "mkdir_row", field: "mkdir_in", hint: "Nombre de la carpeta", value: s.new_dir_name.clone(), action: "Crear", done: .CreateDir }
+        draw_inline_field(f, st, mut v, { move text: str => Msg.SetNewDirName(move text) })
+    } else {
+        action_row("mkdir", "Nueva carpeta", "", st, mut v, .OpenNewDir)
+    }
+}
+
+/// Lo que se puede hacer con varios elementos a la vez.
+priv fn draw_group_actions(s: State, tab: FolderTab, st: Styles, mut v: ui.View<Msg>) {
+    let bytes: u64 = 0u64
+    let dirs: u64 = 0u64
+    let cloud: u64 = 0u64
+    for i in 0..tab.checked.len() {
+        if !tab.checked[i] { continue }
+        bytes += tab.entries[i].size
+        if tab.entries[i].kind is .Dir { dirs += 1u64 }
+        if tab.entries[i].cloud_only { cloud += 1u64 }
+    }
+    v.col("grp_head", ui.Box { gap: 4.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 14.0 } }) { mut v =>
+        v.text("grp_n", "${tab.checked_count} elementos", st.group)
+        let extra = if dirs == 0u64 { "" } else if dirs == 1u64 { " · 1 carpeta" } else { " · ${dirs} carpetas" }
+        if !tab.search_mode { v.text("grp_size", "${navaja.human_size(bytes)}${extra}", st.sub) }
+        if cloud > 0u64 { v.text("grp_cloud", "${cloud} solo en OneDrive", st.sub) }
+    }
+    action_row("grp_ren", "Renombrar en lote…", "F2", st, mut v, .OpenBatch)
+    action_row("grp_dup", "Duplicar", "Ctrl+D", st, mut v, .DuplicateSelection)
+    action_row("grp_move", "Mover…", "", st, mut v, .MoveSelectionTo)
+    draw_new_dir(s, st, mut v)
+}
+
+/// La accion principal de cada tipo de elemento; el resto va en la lista.
+priv fn draw_main_action(e: navaja.ListedEntry, st: Styles, mut v: ui.View<Msg>) {
+    let h = ui.Sizing.Fixed { pt: 34.0 }
+    if e.kind is .Dir {
+        v.button_box("enter_dir", "Abrir carpeta", .Fill, h, st.btn_pri, .EnterSelectedDir)
+    } else if viewer_openable(e.family) {
+        v.button_box("open_view", "Abrir", .Fill, h, st.btn_pri, .OpenInViewer(e.path.clone()))
+    } else if navaja.ext_of(e.path) == "zip" {
+        v.button_box("unzip", "Extraer ZIP", .Fill, h, st.btn_pri, .UnzipSelected)
+    } else {
+        v.button_box("to_conv", "Convertir", .Fill, h, st.btn_pri, .QueueSelectedEntry)
+    }
+}
+
+priv fn draw_entry_actions(s: State, e: navaja.ListedEntry, st: Styles, mut v: ui.View<Msg>) {
+    if s.rename_path == e.path {
+        let f = InlineField { row: "ren_row", field: "ren_in", hint: "Nuevo nombre", value: s.rename_name.clone(), action: "Renombrar", done: .RenameSelected }
+        draw_inline_field(f, st, mut v, { move text: str => Msg.SetRenameName(move text) })
+    } else {
+        action_row("ren", "Renombrar", "F2", st, mut v, .BeginRename)
+    }
+    draw_new_dir(s, st, mut v)
+    if !(e.kind is .Dir) && (viewer_openable(e.family) || navaja.ext_of(e.path) == "zip") {
+        action_row("to_conv_row", "Convertir", "", st, mut v, .QueueSelectedEntry)
+    }
+    if navaja.ext_of(e.path) == "pdf" { action_row("to_pdf", "Unir o extraer páginas", "", st, mut v, .SendSelectedToPdf) }
+    action_row("dup", "Duplicar", "Ctrl+D", st, mut v, .DuplicateSelection)
+    action_row("move", "Mover…", "", st, mut v, .MoveSelectionTo)
+    action_row("copy_sel", "Copiar", "", st, mut v, .CopySelectedEntry)
+    action_row("reveal_sel", "Mostrar en el Explorador", "", st, mut v, .RevealSelectedEntry)
+}
+
+priv fn draw_files_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
+    if s.tabs.is_empty() { return }
+    let tab = s.tabs[if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }]
+    if tab.checked_count > 1u64 {
+        draw_group_actions(s, tab, st, mut v)
+        return
+    }
+    let .Some(ix) = selected_entry_ix(tab) else {
+        v.col("none_head", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 14.0 } }) { mut v => v.text("none", "Nada seleccionado", st.sub) }
+        draw_new_dir(s, st, mut v)
+        return
+    }
+    let e = tab.entries[ix]
+    v.col("sel_head", ui.Box { gap: 6.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+        if !s.icon_id.is_none() && s.icon_path == e.path {
+            v.image("icon", ui.Size { w: 32.0, h: 32.0 }, s.icon_id)
+            v.describe_image("Icono de Windows")
+        } else {
+            let (symbol, ink) = entry_icon(e, st)
+            glyph("kind", symbol, 28.0, 28.0, ink, mut v)
+        }
+        v.text("sel_name", fit_name(e.name, INSPECTOR_W * 2.6, ui.Font.sized(15.0, FACE_DISPLAY), mut v), st.group)
+        let size = match s.selected_stat_size {
+            .Some(sz) => " · ${navaja.human_size(sz)}"
+            .None => ""
+        }
+        v.text("sel_meta", "${entry_badge(e)}${size} · ${navaja.format_date(e.local_ms)}", st.sub)
+        let where_w = INSPECTOR_W - 44.0
+        v.text("sel_path", fit_path(navaja.parent_dir_of(e.path), where_w, ui.Font.sized(12.0, ui.FACE_REGULAR), mut v), st.meta)
+        if e.cloud_only { v.text("sel_cloud", "Solo en OneDrive: abrirlo lo descargaría", st.err) }
+    }
+    draw_main_action(e, st, mut v)
+    v.spacer("main_gap", .Fill, .Fixed(8.0))
+    v.scroll("acts", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("list", ui.Box { w: .Fill, gap: 1.0 }) { mut v => draw_entry_actions(s, e, st, mut v) }
+    }
+    if e.kind is .File {
+        if s.confirm_delete_path is .Some(pending) && pending == e.path {
+            v.row("del_ask", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text("del_warn", "¿Enviar «${fit_name(e.name, INSPECTOR_W * 1.5, ui.Font.sized(12.5, ui.FACE_REGULAR), mut v)}» a la Papelera?", st.sub) }
+            v.row("del_confirm_row", ui.Box { gap: 4.0 }) { mut v =>
+                v.button_box("del_yes", "A la Papelera", .Fill, .Fixed(30.0), st.btn_err, .ConfirmDeleteFile)
+                v.button_box("del_no", "Cancelar", .Fill, .Fixed(30.0), st.btn_soft, .CancelDeleteFile)
+            }
+        } else {
+            v.row("del_req", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, style: st.chip_idle }) { mut v =>
+                v.text("t", "Enviar a la Papelera…", st.err)
+                v.space()
+                v.text("k", "Supr", st.meta)
+            }
+            v.on_click(.RequestDeleteSelected)
+        }
+    }
+}
+
+priv fn draw_convert_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
+    if s.batch_running {
+        v.col("run_head", ui.Box { gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.text("insp_title", "Convirtiendo a ${TARGET_LABELS[s.target_ix]}", st.group)
+            v.text("dest", if s.out_dir.is_empty() { "En la misma carpeta" } else { s.out_dir.clone() }, st.sub)
+            v.text("stop_hint", "Esc detiene el lote entre archivos.", st.meta)
+        }
+        v.space()
+    } else {
+        v.scroll("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("options", ui.Box { w: .Fill, gap: 14.0 }) { mut v => draw_convert_settings(s, st, mut v) }
+        }
+    }
+    let has_results = !s.last_zip.is_empty()
+    for it in s.queue { if it.status == 1u8 { has_results = true } }
+    if has_results {
+        v.row("results", ui.Box { gap: 4.0 }) { mut v =>
+            v.button_box("copy_res", "Copiar", .Fill, .Fixed(30.0), st.btn_ghost, .CopyResults)
+            v.button_box("reveal_res", "Mostrar", .Fill, .Fixed(30.0), st.btn_ghost, .RevealFirstResult)
+        }
+        v.spacer("results_gap", .Fill, .Fixed(6.0))
+    }
+    if s.batch_recoverable {
+        v.button_box("retry", "Reintentar pendientes (${s.queue.len() - s.batch_ok_count})", .Fill, .Fixed(34.0), st.btn_pri, .RetryConvert)
+        v.spacer("retry_gap", .Fill, .Fixed(4.0))
+    }
+    if !s.batch_running {
+        let label = if s.batch_recoverable { "Convertir todos" } else if s.queue.is_empty() { "Convertir" } else { "Convertir ${s.queue.len()}" }
+        // Con la cola vacia no hay nada que destacar
+        v.button_box("convert", label, .Fill, .Fixed(34.0), if s.batch_recoverable || s.queue.is_empty() { st.btn_soft } else { st.btn_pri }, .RunConvert)
+    }
+}
+
+priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.col("inspector", ui.Box { w: .Fixed(INSPECTOR_W), h: .Fill, style: st.panel }) { mut v =>
+        if s.view == VIEW_FILES {
+            draw_files_inspector(s, st, mut v)
+        } else if s.view == VIEW_CONVERT {
+            draw_convert_inspector(s, st, mut v)
+        } else {
+            draw_pdf_inspector(s, st, mut v)
+        }
+    }
+}

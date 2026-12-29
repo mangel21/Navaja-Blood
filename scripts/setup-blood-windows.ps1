@@ -22,7 +22,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "0.0.25",
+    [string]$Version = "0.0.26",
     [switch]$InstallLlvm,
     [switch]$CheckOnly,
     [switch]$NoPathUpdate,

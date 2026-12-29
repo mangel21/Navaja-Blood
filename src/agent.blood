@@ -838,11 +838,32 @@ priv fn hash_prefix_one(item: SizedPath) -> HashedPath needs { std.sys.Fs } {
     HashedPath { size: item.size, digest: hex_32(std.hash.blake3(raw)), path: item.path.clone(), ok: true }
 }
 
+priv const HASH_CHUNK_BYTES: u64 = 262_144u64
+
+/// Calcula el hash BLAKE3 de un archivo en bloques de 256 KiB (memoria acotada O(1)
+/// incluso con videos de varios GB, conservando compatibilidad 100 % con `MemFs`).
+pub fn hash_file_blake3(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    let off: u64 = 0u64
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, off, HASH_CHUNK_BYTES, mut buf)?
+        if n == 0u64 { break }
+        std.hash.Blake3.update(mut hasher, buf.view_of())
+        off += n
+        if n < HASH_CHUNK_BYTES { break }
+    }
+    hex_32(std.hash.Blake3.finish(hasher))
+}
+
 priv fn hash_full_one(item: SizedPath) -> HashedPath needs { std.sys.Fs } {
-    let raw: Vec<u8> = try { std.sys.Fs.read(item.path)? } catch {
+    let digest: str = try { hash_file_blake3(item.path)? } catch {
         std.sys.IoError { .. } => return HashedPath { size: item.size, digest: "", path: item.path.clone(), ok: false }
     }
-    HashedPath { size: item.size, digest: hex_32(std.hash.blake3(raw)), path: item.path.clone(), ok: true }
+    HashedPath { size: item.size, digest, path: item.path.clone(), ok: true }
 }
 
 /// Detector exacto de duplicados en 3 fases: tamano -> prefijo 4 KB -> BLAKE3 completo en paralelo.
@@ -1120,5 +1141,23 @@ test "simular y mover dan el mismo destino para dos archivos con igual nombre" {
         assert plan[0].to != plan[1].to && plan[1].collision_renamed
         let actual = move_entries_with_ops(paths, "/out", MoveOptions {})?
         assert plan[1].to == actual[1].to && std.sys.Fs.read_text(actual[0].to)? == "1"
+    }
+}
+
+test "hash_file_blake3 coincide con blake3 en archivos vacios, pequenos y mayores de 256 KiB" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/vacio.bin", [])?
+        assert hash_file_blake3("/vacio.bin")? == hex_32(std.hash.blake3([]))
+
+        let small = std.bytes.of_str("navaja-blood-streaming-blake3")
+        std.sys.Fs.write("/pequeno.bin", small)?
+        assert hash_file_blake3("/pequeno.bin")? == hex_32(std.hash.blake3(small))
+
+        let big = Vec.zeroed_u8(300_000u64)
+        for i in 0..300_000u64 {
+            big[i] = ((i * 31u64 + 7u64) & 255u64).to_u8()
+        }
+        std.sys.Fs.write("/grande.bin", big)?
+        assert hash_file_blake3("/grande.bin")? == hex_32(std.hash.blake3(big))
     }
 }

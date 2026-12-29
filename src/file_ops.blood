@@ -483,6 +483,8 @@ pub struct UndoReport {
     pub label: str
     /// Rutas recuperadas, para volver a seleccionarlas.
     pub paths: Vec<str> = []
+    /// Lo que ha cambiado de ruta al deshacer.
+    pub moved: Vec<MovePair> = []
 }
 
 pub enum UndoError {
@@ -512,10 +514,10 @@ pub fn UndoStack.record(mut u: UndoStack, move op: UndoOp) {
     u.ops.push(move op)
 }
 
-priv fn undo_pairs(pairs: [MovePair]) -> Vec<str> needs { FileOps } fails { FileOpError } {
-    let back = [MovePair { src: p.dst.clone(), dst: p.src.clone() } for p in pairs]
-    move_pairs_atomic(back)?
-    [p.src.clone() for p in pairs]
+priv fn undo_pairs(label: str, pairs: [MovePair]) -> UndoReport needs { FileOps } fails { FileOpError } {
+    let moved = [MovePair { src: p.dst.clone(), dst: p.src.clone() } for p in pairs]
+    move_pairs_atomic(moved)?
+    UndoReport { label: label.clone(), paths: [p.src.clone() for p in pairs], moved }
 }
 
 /// Deshace la ultima operacion, entera o nada. Nunca reemplaza un archivo ajeno ni borra una
@@ -525,9 +527,9 @@ pub fn UndoStack.undo(mut u: UndoStack) -> UndoReport needs { FileOps } fails { 
     let last = u.ops.len() - 1
     let report: UndoReport = try {
         match u.ops[last] {
-            .Rename(p) => UndoReport { label: "«${last_component(p.dst)}» vuelve a ser «${last_component(p.src)}»", paths: undo_pairs([p.clone()])? }
-            .BatchRename(ps) => UndoReport { label: "${ps.len()} nombre(s) recuperado(s)", paths: undo_pairs(ps)? }
-            .Move(ps) => UndoReport { label: "${ps.len()} elemento(s) de vuelta en su carpeta", paths: undo_pairs(ps)? }
+            .Rename(p) => undo_pairs("«${last_component(p.dst)}» vuelve a ser «${last_component(p.src)}»", [p.clone()])?
+            .BatchRename(ps) => undo_pairs(count_of(ps.len(), "nombre recuperado", "nombres recuperados"), ps)?
+            .Move(ps) => undo_pairs("${count_of(ps.len(), "elemento", "elementos")} de vuelta en su carpeta", ps)?
             .CreateDir(dir) => {
                 try { FileOps.remove_empty_dir(dir)? } catch { std.sys.IoError { kind, path } => fail FileOpError.Io { kind, path } }
                 UndoReport { label: "Carpeta «${last_component(dir)}» retirada" }
