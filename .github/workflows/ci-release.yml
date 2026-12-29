@@ -30,27 +30,15 @@ jobs:
         run: |
           python -c "from pathlib import Path; bad = [str(p) for p in Path('.').rglob('*.blood') if b'\r\n' in p.read_bytes()]; assert not bad, f'CRLF found: {bad}'; print('LF OK')"
 
-      - name: Install LLVM 23.1.7 and Blood v0.0.25 toolchain
+      - name: Install Blood v0.0.25 toolchain
         shell: pwsh
         run: |
-          $llvmVer = "23.1.7"
-          $llvmDest = "$env:LOCALAPPDATA\Programs\LLVM"
-          $llvmTar = "$env:TEMP\clang-llvm-$llvmVer-win64.tar.xz"
-          $llvmUrl = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVer/clang+llvm-$llvmVer-x86_64-pc-windows-msvc.tar.xz"
-          New-Item -ItemType Directory -Force -Path $llvmDest | Out-Null
-          curl.exe -fSL --retry 2 -o $llvmTar $llvmUrl
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $prefix = "clang+llvm-$llvmVer-x86_64-pc-windows-msvc"
-          & "$env:SystemRoot\System32\tar.exe" -xf $llvmTar -C $llvmDest --strip-components=1 "$prefix/bin/clang.exe" "$prefix/bin/lld-link.exe" "$prefix/bin/lld.exe" "$prefix/bin/LLVM-C.dll" "$prefix/lib/clang"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item $llvmTar -Force -ErrorAction SilentlyContinue
           pwsh -File scripts/setup-blood-windows.ps1 -Version 0.0.25 -NoPathUpdate
 
       - name: Fetch Blood packages and check, lint and test workspace
         shell: pwsh
         run: |
-          $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
-          $env:BLOOD_CC = "$env:LOCALAPPDATA\Programs\LLVM\bin\clang.exe"
+          $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;C:\Program Files\LLVM\bin;$env:PATH"
           blood pkg fetch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood check
@@ -63,8 +51,7 @@ jobs:
       - name: Build release binaries
         shell: pwsh
         run: |
-          $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
-          $env:BLOOD_CC = "$env:LOCALAPPDATA\Programs\LLVM\bin\clang.exe"
+          $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;C:\Program Files\LLVM\bin;$env:PATH"
           blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
