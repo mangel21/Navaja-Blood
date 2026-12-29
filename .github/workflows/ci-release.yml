@@ -30,6 +30,26 @@ jobs:
         run: |
           python -c "from pathlib import Path; bad = [str(p) for p in Path('.').rglob('*.blood') if b'\r\n' in p.read_bytes()]; assert not bad, f'CRLF found: {bad}'; print('LF OK')"
 
+      - name: Select Windows SDK <= 10.0.22621.0 for Blood v0.0.25 C verifier
+        shell: pwsh
+        run: |
+          $incRoot = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $libRoot = "C:\Program Files (x86)\Windows Kits\10\Lib"
+          $sdks = Get-ChildItem $incRoot -Directory | Select-Object -ExpandProperty Name
+          Write-Host "Installed Windows SDKs: $($sdks -join ', ')"
+          if ($sdks -contains "10.0.22621.0") {
+            foreach ($ver in $sdks) {
+              if ($ver -gt "10.0.22621.0") {
+                Write-Host "Hiding newer SDK $ver from ephemeral CI runner so Blood v0.0.25 selects 10.0.22621.0"
+                Move-Item (Join-Path $incRoot $ver) (Join-Path $env:TEMP "sdk-inc-$ver") -Force -ErrorAction SilentlyContinue
+                if (Test-Path (Join-Path $libRoot $ver)) {
+                  Move-Item (Join-Path $libRoot $ver) (Join-Path $env:TEMP "sdk-lib-$ver") -Force -ErrorAction SilentlyContinue
+                }
+              }
+            }
+          }
+          Write-Host "Active Windows SDKs: $((Get-ChildItem $incRoot -Directory | Select-Object -ExpandProperty Name) -join ', ')"
+
       - name: Install Blood v0.0.25 toolchain
         shell: pwsh
         run: |
