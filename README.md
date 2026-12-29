@@ -1,21 +1,38 @@
 # Navaja-Blood
 
-Exploración y reescritura nativa de **Navaja** (explora, busca, convierte imágenes y manipula PDFs en Windows) en el lenguaje de programación **Blood** ([`anomalyco/blood`](https://github.com/anomalyco/blood), objetivo `v0.0.25`).
+Exploración y reescritura nativa de **Navaja** (explora, busca, convierte imágenes y manipula PDFs en Windows) en el lenguaje de programación **Blood** ([`anomalyco/blood`](https://github.com/anomalyco/blood), objetivo `v0.0.26`).
+
+> **Requisitos Windows:** Windows 10/11 de 64 bits con CPU compatible con **AVX2** (`x86-64-v3`, objetivo por defecto de Blood; usa `BLOOD_CPU=generic` si compilas para equipos antiguos). El ZIP portable incluye `vcruntime140.dll` junto a los ejecutables para arrancar en instalaciones limpias sin redistribuibles previos.
 
 Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades explícitas mínimas y pruebas deterministas sobre `std.sys.MemFs`, `std.tasks.Tasks.Deterministic` y `std.Tape`) con una aplicación de escritorio nativa GPU (`ui_spike/navaja-blood-ui.exe`) sobre **Direct3D 12 + DirectWrite** y **cero WebView2**.
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el diseño completo, [CHANGELOG.md](CHANGELOG.md) para el historial por versión y [`skills/navaja/SKILL.md`](skills/navaja/SKILL.md) para la skill lista para agentes.
 
+## Cambios locales posteriores a 1.1.0
+
+- **Convertir** permite parar con `Esc` entre dos archivos. `Ctrl+Intro` reintenta los errores y los pendientes sin repetir aciertos. La cola conserva cada resultado y el tiempo total de la operación.
+- **Candado de carpeta** junto a «Carpetas». Al cerrarlo se guardan la columna, el sentido y «Carpetas primero». Los cambios posteriores se guardan solos. Al abrirlo recuperas el orden general. Las subcarpetas tienen su propio ajuste. Si renombras o mueves una carpeta desde Navaja, sus vistas fijadas la acompañan, también al deshacer. Windows y otras aplicaciones pueden cambiar la ruta fuera de Navaja. En ese caso hay que volver a fijarla.
+- **Archivos** permite cancelar una duplicación con `Esc` y continuar los pendientes con `Ctrl+D`. El filtro se conserva y los elementos ocultos dejan de estar seleccionados.
+- **Tablas** admite UTF-16 con BOM en ambos órdenes de bytes, CSV con la indicación de Excel `sep=;` y JSONL de entrada con un objeto por línea. Los errores JSONL indican la línea del archivo.
+- **Reemplazar** protege los archivos de origen. Cuando dos tareas generan el mismo nombre, se numeran las salidas adicionales. Si cancelas y reintentas, se conservan los resultados ya obtenidos.
+- **CLI** permite convertir tablas y documentos por lotes, incluye servidor **MCP por stdio** (`navaja-blood mcp`), streaming BLAKE3 de memoria acotada, lectura instantánea de dimensiones en `info`, **Markdown→HTML** con `pkg/md` SIMD (CommonMark + GFM seguro), lectura/rasterizado **SVG** (`pkg/svg`) y salida a **TIFF**, **TGA** y **Foto → PDF** (`/DCTDecode`). En caso de fallo de conversión, `--json` devuelve `ok: false`, `error` e `items` con los resultados individuales. El código de salida es 1. Con todos correctos mantiene el formato de lista.
+- **Interfaz D3D12 rediseñada y modular (`ui_spike/`):** tipografía `Segoe UI Variable` sin cajas innecesarias, paleta cálida con acento ámbar en los 4 temas, vista **Ajustes** (`Ctrl+,`) con persistencia en `ajustes.txt`, **reproductor de audio con 3 modos** (**Vinilo** LP `33⅓` / Single `45` con brazo animado y giro manual, **CD** iridiscente y **Sencillo**, atajo `D`), **arrastre interno con barra de carga horizontal y Onda B** de micropuntos + relevo a `DoDragDrop`, **Mapa de espacio radial (`Ctrl+E`)** con números rodantes `motion.Odometer` y separación equipo/OneDrive, iconos vectoriales, revelación progresiva en el inspector, vigilancia automática de carpetas y textos revisados (`better-microcopy`).
+
+```powershell
+.\navaja-blood.exe --json convertir "medidas.csv" "registro.jsonl" -a tsv -o "salida"
+```
+
 ## Empezar a usar en 1 minuto (sin instalar Python, Node, WebView2 ni programas externos)
 
 1. **Opción más rápida (portable):** descarga `Navaja-Blood-win64-portable.zip` desde [Releases](https://github.com/mangel21/Navaja-Blood/releases), descomprímelo donde quieras y abre `navaja-blood-ui.exe`.
 2. **Instalar en tu cuenta de Windows (sin permisos de administrador ni `pwsh`):**
-   - Doble clic en `scripts\instalar.cmd`, o desde consola normal:
+   - En el ZIP, abre `instalar.cmd` con doble clic. Desde el repositorio puedes ejecutar lo siguiente en una consola normal.
      ```powershell
      scripts\instalar.cmd -Escritorio -MenuContextual -InicioRapido
      ```
    - Funciona con el **Windows PowerShell 5.1** de serie (y con PowerShell 7). Instala `navaja-blood.exe` y `navaja-blood-ui.exe` en `%LOCALAPPDATA%\Programs\Navaja-Blood`, añade la CLI al `PATH` del usuario, crea accesos directos, registra «Abrir con Navaja (Blood)» en el menú contextual y (opcionalmente) activa `--precargar` en bandeja.
    - Usa `-SoloCarpeta -Destino <ruta>` para una copia portátil, `-Idioma en` para inglés, o `-Desinstalar` para retirarlo limpiamente.
+   - Si la aplicación o la CLI siguen trabajando en esa carpeta, el instalador sale con un aviso. Cierra Navaja y vuelve a ejecutarlo. Para salir del modo residente, usa el icono de la bandeja.
 
 ### Qué funciona 100 % sin dependencias externas (solo Windows 10/11)
 
@@ -50,6 +67,7 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el diseño completo, [CHANGELOG
   - **Duplicar** (`Ctrl+D`) numera las copias y se salta los archivos de OneDrive que solo están en la nube.
   - **Deshacer** (`Ctrl+Z`), hasta 50 pasos: renombrar, renombrar por lotes, mover y crear carpeta.
 - **Archivos:** selección múltiple con `Ctrl` y `Mayús`, orden por nombre natural (2 antes que 10), fecha, tamaño o tipo, carpetas primero opcional y separadores por fecha.
+  - **`Ctrl+E`** enseña qué ocupa espacio en la carpeta: tres anillos y una lista, con lo que está en el equipo y lo que solo está en OneDrive por separado. `Intro` entra, `Retroceso` sube, `Ctrl+Intro` abre en Archivos, `Supr` envía un archivo a la Papelera (con confirmación), `F5` vuelve a medir y `Esc` sale.
   - **`Ctrl+P`** abre «Ir a…» con los lugares habituales, las carpetas recientes (`src/places.blood`) o una ruta escrita. **`F1`** muestra los atajos y **`Ctrl+Mayús+T`** reabre la última pestaña cerrada.
   - **Arrastrar fuera:** la selección se suelta en otra aplicación con `DoDragDrop`.
   - El inspector muestra el icono de Windows del archivo, con una caché de 64. No lo pide para los archivos que solo están en la nube.
@@ -57,7 +75,7 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el diseño completo, [CHANGELOG
 - **Barra de título** del color del tema: Negro `#0B0B0B`, Grafito `#18181A`, Claro `#F7F7F5` y Crema `#F3EEE4`.
 - **OneDrive:** convertir, unir PDF y crear ZIP rechazan con un aviso los archivos que solo están en la nube, en vez de descargarlos.
 - **Corregido:** `Ctrl+1/2/3`, `Ctrl+Mayús+F` y `Ctrl`+rueda no respondían en Windows, porque Blood entrega `Ctrl` como `Mods.cmd`.
-- **Límites:** duplicar no se deshace; mover a otra unidad se rechaza con un aviso; copiar y convertir ocupan la interfaz mientras duran.
+- En v0.9 no se podía mover a otra unidad. A partir de v1.1 se pueden mover archivos locales entre unidades. Duplicar sigue sin tener deshacer.
 
 ## Novedades en v0.8 (lector de PDF nativo en GPU, datos, documentos, ZIP y borrado reversible)
 
@@ -72,7 +90,7 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el diseño completo, [CHANGELOG
 - **CLI:** `navaja datos`, `navaja doc`, `navaja zip crear` y `navaja zip extraer`.
 - **App:** Convertir admite los formatos nuevos y propone un destino posible según el primer archivo; «Crear ZIP» y «Extraer ZIP» están en Convertir y en Archivos.
 - **«Eliminar» va a la Papelera de Windows** también en Archivos, con confirmación. El borrado definitivo (`delete_file_safe`) desaparece del código.
-- **Límites:** el ZIP se prepara en memoria (1 GB como máximo) y no guarda las fechas; un CSV en UTF-16 se rechaza con un aviso; del Markdown se cubre lo habitual, no toda la especificación CommonMark.
+- **Límites:** el ZIP se prepara en memoria (1 GB como máximo) y no guarda las fechas. Markdown cubre las funciones habituales de CommonMark.
 
 ## Novedades en v0.7 (audio WASAPI nativo sin `ffplay`, salto real, visor de audio y Papelera)
 
@@ -201,13 +219,19 @@ blood pkg fetch
 blood check
 blood lint
 
-# Ejecutar las 60 pruebas deterministas (núcleo + interfaz headless)
+# Ejecutar las pruebas deterministas del núcleo y de la interfaz
 blood test
 
 # Compilar CLI y aplicación de escritorio nativa GPU
 blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
 blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
+
+# Probar los ejecutables en carpetas temporales con Python 3
+python scripts/test_cli_diario.py
+python scripts/test_escritorio_diario.py
 ```
+
+La prueba de escritorio requiere Windows con una sesión gráfica que admita una ventana de 1160 × 720 puntos. Abre dos veces la aplicación D3D12 con un perfil temporal. Comprueba el candado tras reiniciar y reintenta un lote con un archivo dañado.
 
 ### Ejemplos de CLI
 

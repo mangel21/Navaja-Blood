@@ -1,0 +1,112 @@
+/// Medicion del Mapa de espacio en un hilo aparte. Reparte las carpetas por tandas y deja en un tablon
+/// lo ultimo medido: la interfaz nunca espera al disco, solo recoge cuando la despiertan.
+namespace navaja.ui_spike
+
+/// Ocho avances por segundo: se ve crecer sin gastar en repintar.
+priv const PUBLISH_NS: u64 = 120_000_000u64
+
+priv struct Board {
+    want: str = ""
+    /// Numero de la ultima peticion: lo medido para otra carpeta se descarta solo.
+    ticket: u64 = 0u64
+    page: Option<navaja.SpacePage> = .None
+    done: Option<navaja.SpaceTree> = .None
+    quit: bool = false
+}
+
+priv struct ScanJob { node: u32, path: str }
+
+/// Mide `root` entero, salvo que a mitad pidan otra cosa o se cierre la ventana.
+priv fn scan_tree(root: str, ticket: u64, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { Win32Bridge, navaja.Win32FastFs, std.tasks.Tasks, std.sys.Clock } {
+    let shown = std.sys.Clock.now()
+    let tree = navaja.SpaceTree.new(root, leaf_name(root))
+    let front: Vec<u32> = [0u32]
+    let last = navaja.SpacePage {}
+    while !front.is_empty() {
+        let jobs: Vec<ScanJob> = Vec.with_capacity(navaja.WAVE)
+        while jobs.len() < navaja.WAVE && !front.is_empty() {
+            let ix = front.pop() catch { std.NotFound {} => break }
+            jobs.push(ScanJob { node: ix, path: tree.path_of(ix) })
+        }
+        let got: Vec<navaja.SpaceListing> = std.tasks.par_map_dynamic(jobs, 4u64, { j: ScanJob => navaja.read_listing(j.node, j.path) })
+        for l in got { tree.merge(l, mut front) }
+        let now = std.sys.Clock.now()
+        if now - shown > PUBLISH_NS {
+            shown = now
+            last = tree.page(0u32, false, last)
+            let news: Option<navaja.SpacePage> = .Some(last.clone())
+            let go = std.sync.Shared.with_mutex(board, { mut b: Board =>
+                if b.quit || b.ticket != ticket { return false }
+                std.mem.swap(mut b.page, mut news)
+                true
+            })
+            if !go { return }
+            Win32Bridge.wake_ui()
+        }
+    }
+    let whole: Option<navaja.SpaceTree> = .Some(move tree)
+    std.sync.Shared.with_mutex(board, { mut b: Board =>
+        if b.ticket == ticket { std.mem.swap(mut b.done, mut whole) }
+    })
+    Win32Bridge.wake_ui()
+}
+
+/// Nace la primera vez que se abre un mapa y espera bloqueado en el canal: en reposo no despierta
+/// nunca. Termina cuando el canal se cierra.
+priv fn scanner(board: std.sync.Shared<std.sync.Mutex<Board>>, bell: std.sync.Channel<bool>) needs { Win32Bridge, navaja.Win32FastFs, std.tasks.Tasks, std.sys.Clock } {
+    let served: u64 = 0u64
+    while true {
+        let _ = bell.recv() catch { std.sync.ChannelClosed {} => return }
+        // El timbre solo avisa: de lo que se haya acumulado cuenta la ultima peticion
+        let (ticket, want) = std.sync.Shared.with_mutex(board, { mut b: Board => (b.ticket, b.want.clone()) })
+        if ticket == served || want.is_empty() { continue }
+        served = ticket
+        scan_tree(want, ticket, board)
+    }
+}
+
+/// Lo que hay que pedirle al hilo: `.Some(carpeta)` para medir y `.Some("")` para dejarlo.
+priv fn next_scan(mut s: State) -> Option<str> {
+    if s.active_tab < s.tabs.len() && s.tabs[s.active_tab].space is .Some(sp) && sp.scanning && (!s.space_busy || sp.ticket != s.space_ticket) {
+        let dir = sp.tree.path.clone()
+        s.space_ticket += 1u64
+        s.space_busy = true
+        set_ticket(mut s, s.space_ticket)
+        return .Some(dir)
+    }
+    if !s.space_busy { return .None }
+    for tab in s.tabs {
+        if tab.space is .Some(sp) && sp.scanning && sp.ticket == s.space_ticket { return .None }
+    }
+    // Nadie espera ya lo que se esta midiendo
+    s.space_ticket += 1u64
+    s.space_busy = false
+    .Some("")
+}
+
+priv fn set_ticket(mut s: State, ticket: u64) {
+    let .Some(sp) = std.mem.replace(mut s.tabs[s.active_tab].space, .None) else { return }
+    sp.ticket = ticket
+    s.tabs[s.active_tab].space = .Some(move sp)
+}
+
+/// Entrega lo recogido del tablon a la pestana que lo pidio; `true` si hay algo nuevo que pintar.
+priv fn take_scan(mut s: State, move page: Option<navaja.SpacePage>, move tree: Option<navaja.SpaceTree>) -> bool {
+    if page is .None && tree is .None { return false }
+    for i in 0..s.tabs.len() {
+        let .Some(sp) = std.mem.replace(mut s.tabs[i].space, .None) else { continue }
+        let mine = sp.scanning && sp.ticket == s.space_ticket
+        if mine {
+            if move tree is .Some(whole) {
+                sp.land(move whole)
+                s.space_busy = false
+            } else if move page is .Some(p) {
+                sp.progress(move p)
+            }
+            s.tabs[i].space = .Some(move sp)
+            return true
+        }
+        s.tabs[i].space = .Some(move sp)
+    }
+    false
+}

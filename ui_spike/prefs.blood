@@ -1,0 +1,40 @@
+/// `ajustes.txt`: lo que se elige una vez en Ajustes y se conserva entre sesiones.
+namespace navaja.ui_spike
+
+@derive(Copy, Eq)
+priv struct Prefs {
+    theme: u64 = THEME_NEGRO
+    disc_mode: u64 = DISC_VINYL
+    tray_mode: bool = false
+}
+
+/// Ajustes guardados. Lo ilegible o fuera de rango se queda como de fabrica.
+priv fn load_prefs(state: str) -> Prefs needs { std.sys.Fs } {
+    let out = Prefs {}
+    if state.is_empty() { return out }
+    let text: str = try { std.sys.Fs.read_text(std.path.join(state, "ajustes.txt"))? } catch { std.sys.IoError { .. } => return out, std.Malformed { .. } => return out }
+    for raw in text.split("\n") {
+        match raw.trim() {
+            "tema=0" => out.theme = THEME_NEGRO
+            "tema=1" => out.theme = THEME_GRAFITO
+            "tema=2" => out.theme = THEME_CLARO
+            "tema=3" => out.theme = THEME_CREMA
+            "reproductor=0" => out.disc_mode = DISC_VINYL
+            "reproductor=1" => out.disc_mode = DISC_CD
+            "reproductor=2" => out.disc_mode = DISC_SIMPLE
+            "bandeja=0" => out.tray_mode = false
+            "bandeja=1" => out.tray_mode = true
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Escribe a un temporal y lo cambia de golpe, como `navaja.save_views`.
+priv fn save_prefs(state: str, prefs: Prefs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state.is_empty() { return }
+    std.sys.Fs.make_dir_all(state)?
+    let tmp = std.path.join(state, "ajustes.tmp")
+    std.sys.write_text(tmp, "tema=${prefs.theme}\nreproductor=${prefs.disc_mode}\nbandeja=${if prefs.tray_mode { 1u64 } else { 0u64 }}\n")?
+    std.sys.Fs.rename(tmp, std.path.join(state, "ajustes.txt"))?
+}

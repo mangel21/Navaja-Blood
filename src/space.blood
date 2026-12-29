@@ -1,0 +1,371 @@
+/// Mapa de espacio: arbol de tamanos y geometria radial. Sin interfaz, todo se prueba sin ventana.
+namespace navaja
+
+pub const NO_NODE: u32 = 0xffffffffu32
+/// Los archivos menores se suman en un solo nodo por carpeta: el arbol no crece con cada icono.
+pub const BIG_FILE: u64 = 1_048_576u64
+/// Carpetas por tanda; entre tandas se publica el avance y se atiende la cancelacion.
+pub const WAVE: u64 = 256u64
+pub const LEVELS: u64 = 3u64
+pub const MAX_ARCS: u64 = 360u64
+pub const TAU: f32 = 6.2831855
+
+@derive(Copy, Eq)
+pub enum SpaceKind { Dir, File, Small }
+
+pub struct SpaceNode {
+    name: str
+    kind: SpaceKind
+    parent: u32
+    /// Los hijos de una carpeta van seguidos: `first..first + count`.
+    first: u32 = 0u32
+    count: u32 = 0u32
+    local: u64 = 0u64
+    cloud: u64 = 0u64
+    files: u64 = 0u64
+    done: bool = false
+}
+
+pub struct SpaceTree { path: str, nodes: Vec<SpaceNode>, skipped: u64 = 0u64 }
+
+pub struct BigFile { name: str, size: u64, cloud: bool }
+/// Lo que un hilo de lectura devuelve de una carpeta.
+pub struct SpaceListing {
+    node: u32
+    ok: bool
+    dirs: Vec<str>
+    big: Vec<BigFile>
+    small_n: u64 = 0u64
+    small_local: u64 = 0u64
+    small_cloud: u64 = 0u64
+}
+
+pub fn SpaceTree.new(path: str, label: str) -> SpaceTree {
+    SpaceTree { path: path.clone(), nodes: [SpaceNode { name: label.clone(), kind: .Dir, parent: NO_NODE }] }
+}
+
+/// Ruta de un nodo. En el monton de archivos pequenos, la de su carpeta.
+pub fn SpaceTree.path_of(t: SpaceTree, ix: u32) -> str {
+    if ix == 0u32 { return t.path.clone() }
+    let n = t.nodes[ix.to_u64()]
+    if n.kind == .Small { return t.path_of(n.parent) }
+    join_like(t.path_of(n.parent), n.name)
+}
+
+/// Suma a la carpeta y a todas las que la contienen: el total esta siempre al dia.
+priv fn SpaceTree.lift(mut t: SpaceTree, from: u32, local: u64, cloud: u64, files: u64) {
+    let at = from
+    while at != NO_NODE {
+        let i = at.to_u64()
+        t.nodes[i].local += local
+        t.nodes[i].cloud += cloud
+        t.nodes[i].files += files
+        at = t.nodes[i].parent
+    }
+}
+
+/// Cuelga del arbol lo leido y anota en `front` las carpetas que faltan.
+pub fn SpaceTree.merge(mut t: SpaceTree, l: SpaceListing, mut front: Vec<u32>) {
+    let i = l.node.to_u64()
+    t.nodes[i].done = true
+    if !l.ok { t.skipped += 1u64; return }
+    let first = t.nodes.len().to_u32()
+    let local = l.small_local
+    let cloud = l.small_cloud
+    for d in l.dirs {
+        front.push(t.nodes.len().to_u32())
+        t.nodes.push(SpaceNode { name: d.clone(), kind: .Dir, parent: l.node })
+    }
+    for f in l.big {
+        if f.cloud { cloud += f.size } else { local += f.size }
+        t.nodes.push(SpaceNode { name: f.name.clone(), kind: .File, parent: l.node, local: if f.cloud { 0u64 } else { f.size }, cloud: if f.cloud { f.size } else { 0u64 }, files: 1u64, done: true })
+    }
+    if l.small_n > 0u64 {
+        t.nodes.push(SpaceNode { name: "", kind: .Small, parent: l.node, local: l.small_local, cloud: l.small_cloud, files: l.small_n, done: true })
+    }
+    t.nodes[i].first = first
+    t.nodes[i].count = t.nodes.len().to_u32() - first
+    t.lift(l.node, local, cloud, l.small_n + l.big.len())
+}
+
+/// Quita un archivo que ya no esta: con cero bytes deja de salir en la lista y en el mapa.
+pub fn SpaceTree.forget(mut t: SpaceTree, ix: u32) {
+    let i = ix.to_u64()
+    if t.nodes[i].kind != .File { return }
+    let (local, cloud) = (t.nodes[i].local, t.nodes[i].cloud)
+    let at = ix
+    while at != NO_NODE {
+        let k = at.to_u64()
+        t.nodes[k].local -= local
+        t.nodes[k].cloud -= cloud
+        t.nodes[k].files -= 1u64
+        at = t.nodes[k].parent
+    }
+}
+
+priv fn u64_at(b: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    for k in 0..8u64 { v = v | (b[off + k].to_u64() << (8u64 * k)) }
+    v
+}
+
+/// Una carpeta: solo metadatos (`FindFirstFileExW`), sin abrir ni descargar nada.
+/// No entra en enlaces ni uniones, y una carpeta que solo esta en la nube no se recorre.
+pub fn read_listing(node: u32, path: str) -> SpaceListing needs { Win32FastFs } {
+    let out = SpaceListing { node, ok: false, dirs: [], big: [] }
+    let buf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+    let pb: [u8] = path
+    let n = Win32FastFs.list_dir_raw(pb, mut buf)
+    if n < -1i64 {
+        buf = Vec.filled<u8>((0i64 - n).to_u64() + 4096u64, 0u8)
+        n = Win32FastFs.list_dir_raw(pb, mut buf)
+    }
+    if n < 0i64 { return out }
+    out.ok = true
+    let used = n.to_u64()
+    let pos: u64 = 0u64
+    while pos + 19u64 <= used {
+        let flags = buf[pos]
+        let len = buf[pos + 1u64].to_u64() | (buf[pos + 2u64].to_u64() << 8u64)
+        let size = u64_at(buf, pos + 3u64)
+        let from = pos + 19u64
+        if from + len > used { break }
+        let cloud = (flags & 4u8) != 0u8
+        if (flags & 1u8) != 0u8 {
+            if (flags & 12u8) == 0u8 { out.dirs.push(std.text.from_utf8_lossy(buf[from..from + len])) }
+        } else if size >= BIG_FILE {
+            out.big.push(BigFile { name: std.text.from_utf8_lossy(buf[from..from + len]), size, cloud })
+        } else {
+            out.small_n += 1u64
+            if cloud { out.small_cloud += size } else { out.small_local += size }
+        }
+        pos = from + len
+    }
+    out
+}
+
+// --- Pagina: lo que se ve de una carpeta -----------------------------------
+
+pub struct SpaceRow { node: u32, name: str, kind: SpaceKind, bytes: u64, files: u64, hue: u64 }
+
+@derive(Copy)
+pub struct SpaceArc { node: u32 = 0u32, row: u32 = 0u32, level: u8 = 0u8, odd: bool = false, start: f32 = 0.0, end: f32 = 0.0 }
+
+pub struct SpacePage {
+    node: u32 = 0u32
+    cloud: bool = false
+    total: u64 = 0u64
+    other: u64 = 0u64
+    files: u64 = 0u64
+    rows: Vec<SpaceRow> = []
+    arcs: Vec<SpaceArc> = []
+}
+
+pub fn node_bytes(n: SpaceNode, cloud: bool) -> u64 { if cloud { n.cloud } else { n.local } }
+
+/// Hijos con algo dentro, de mayor a menor.
+priv fn ranked(t: SpaceTree, ix: u32, cloud: bool) -> Vec<u32> {
+    let n = t.nodes[ix.to_u64()]
+    let keys: Vec<(u64, u32)> = Vec.with_capacity(n.count.to_u64())
+    for k in n.first..n.first + n.count {
+        let b = node_bytes(t.nodes[k.to_u64()], cloud)
+        if b > 0u64 { keys.push((std.u64.MAX - b, k)) }
+    }
+    keys.sort()
+    let out: Vec<u32> = Vec.with_capacity(keys.len())
+    for k in keys { out.push(k.1) }
+    out
+}
+
+/// Por debajo de unos 3 puntos de arco un sector no se distingue ni se acierta.
+priv fn min_span(level: u8) -> f32 { if level == 1u8 { 0.0060 } else if level == 2u8 { 0.0042 } else { 0.0036 } }
+
+priv fn push_arcs(t: SpaceTree, parent: u32, row: u32, level: u8, from: f32, total: f32, cloud: bool, mut arcs: Vec<SpaceArc>) {
+    if level.to_u64() > LEVELS { return }
+    let at = from
+    let j: u64 = 0u64
+    for k in ranked(t, parent, cloud) {
+        let span = node_bytes(t.nodes[k.to_u64()], cloud).to_f32() / total
+        // El resto de la lista es aun menor: queda como hueco, no como astillas
+        if span < min_span(level) || arcs.len() >= MAX_ARCS { return }
+        let r = if level == 1u8 { j.to_u32() } else { row }
+        arcs.push(SpaceArc { node: k, row: r, level, odd: j % 2u64 == 1u64, start: at, end: at + span })
+        if t.nodes[k.to_u64()].kind == .Dir { push_arcs(t, k, r, level + 1u8, at, total, cloud, mut arcs) }
+        at += span
+        j += 1u64
+    }
+}
+
+/// `before` conserva el color de cada carpeta aunque cambie de puesto mientras se mide.
+pub fn SpaceTree.page(t: SpaceTree, ix: u32, cloud: bool, before: SpacePage) -> SpacePage {
+    let n = t.nodes[ix.to_u64()]
+    let p = SpacePage { node: ix, cloud, total: node_bytes(n, cloud), other: node_bytes(n, !cloud), files: n.files }
+    let used: [bool; 7] = [false; 7]
+    for k in ranked(t, ix, cloud) {
+        let c = t.nodes[k.to_u64()]
+        let hue: u64 = 99u64
+        if before.node == ix && before.cloud == cloud && p.rows.len() < 7u64 {
+            for b in before.rows { if b.node == k { hue = b.hue; break } }
+            if hue < 7u64 { if used[hue] { hue = 99u64 } else { used[hue] = true } }
+        }
+        p.rows.push(SpaceRow { node: k, name: c.name.clone(), kind: c.kind, bytes: node_bytes(c, cloud), files: c.files, hue })
+    }
+    let free: u64 = 0u64
+    for i in 0..p.rows.len() {
+        if p.rows[i].hue < 7u64 { continue }
+        while free < 7u64 && used[free] { free += 1u64 }
+        // Del octavo en adelante, y el monton de archivos pequenos, van en neutro
+        if p.rows[i].kind == .Small || free >= 7u64 { p.rows[i].hue = 7u64 } else { p.rows[i].hue = free; used[free] = true }
+    }
+    if p.total > 0u64 { push_arcs(t, ix, 0u32, 1u8, 0.0, p.total.to_f32(), cloud, mut p.arcs) }
+    p
+}
+
+// --- Geometria --------------------------------------------------------------
+
+/// Radios de los anillos: hueco central, tres anillos cada vez mas finos y el borde.
+@derive(Copy)
+pub struct SpaceRing { cx: f32, cy: f32, r: [f32; 5] }
+
+pub fn SpaceRing.new(size: f32) -> SpaceRing {
+    let h = size * 0.5
+    SpaceRing { cx: h, cy: h, r: [h * 0.44, h * 0.70, h * 0.87, h * 0.985, h * 0.985] }
+}
+
+/// Entrar en un sector abre su abanico hasta la vuelta entera; volver lo cierra. Un solo muelle.
+@derive(Copy)
+pub struct SpaceZoom { a: f32 = 0.0, b: f32 = 1.0, back: bool = false, e: f32 = 1.0 }
+
+priv fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@budget(max_heap_allocs: 0)
+pub fn SpaceZoom.turn(z: SpaceZoom, s: f32) -> f32 {
+    if z.e >= 1.0 { return s }
+    let from = if z.back { std.num.min(std.num.max((s - z.a) / std.num.max(z.b - z.a, 0.0001), 0.0), 1.0) } else { z.a + s * (z.b - z.a) }
+    mixf(from, s, z.e)
+}
+
+/// Bordes interior y exterior del anillo `level` (1..3).
+@budget(max_heap_allocs: 0)
+pub fn SpaceZoom.radii(z: SpaceZoom, g: SpaceRing, level: u8) -> (f32, f32) {
+    let l = level.to_u64()
+    let a = g.r[l - 1u64]
+    let b = g.r[l]
+    if z.e >= 1.0 { return (a, b) }
+    let (a0, b0) = if z.back { (g.r[if l >= 2u64 { l - 2u64 } else { 0u64 }], g.r[l - 1u64]) } else { (g.r[l], g.r[l + 1u64]) }
+    (mixf(a0, a, z.e), mixf(b0, b, z.e))
+}
+
+/// Sector bajo el punto, en polares: radio -> anillo, `atan2` -> vuelta desde las doce.
+/// Las rayas de separacion pertenecen al sector de su lado: no hay zonas muertas ni parpadeo.
+@budget(max_heap_allocs: 0)
+pub fn hit_arc(arcs: [SpaceArc], g: SpaceRing, x: f32, y: f32) -> Option<u64> {
+    let dx = x - g.cx
+    let dy = y - g.cy
+    let r = (dx * dx + dy * dy).sqrt()
+    if r < g.r[0] || r > g.r[LEVELS] { return .None }
+    let level: u8 = if r < g.r[1] { 1u8 } else if r < g.r[2] { 2u8 } else { 3u8 }
+    let t = std.f32.atan2(dx, 0.0 - dy) / TAU
+    if t < 0.0 { t += 1.0 }
+    for i in 0..arcs.len() {
+        if arcs[i].level == level && t >= arcs[i].start && t < arcs[i].end { return .Some(i) }
+    }
+    .None
+}
+
+pub fn in_hub(g: SpaceRing, x: f32, y: f32) -> bool {
+    let dx = x - g.cx
+    let dy = y - g.cy
+    dx * dx + dy * dy < g.r[0] * g.r[0]
+}
+
+// ---------------------------------------------------------------------------
+// Pruebas del arbol y de la geometria, sin disco ni ventana
+// ---------------------------------------------------------------------------
+
+priv fn test_listing(node: u32, dirs: Vec<str>, move big: Vec<BigFile>, small_n: u64, small: u64) -> SpaceListing {
+    SpaceListing { node, ok: true, dirs: dirs.clone(), big: move big, small_n, small_local: small }
+}
+
+priv fn sample_space() -> SpaceTree {
+    let t = SpaceTree.new("C:\\x", "x")
+    let front: Vec<u32> = []
+    t.merge(test_listing(0u32, ["a", "b"], [BigFile { name: "peli.mp4", size: 400_000_000u64, cloud: false }, BigFile { name: "nube.zip", size: 900_000_000u64, cloud: true }], 3u64, 1000u64), mut front)
+    assert front.len() == 2u64
+    t.merge(test_listing(1u32, ["c"], [], 0u64, 0u64), mut front)
+    t.merge(SpaceListing { node: 2u32, ok: false, dirs: [], big: [] }, mut front)
+    t.merge(test_listing(front[2], [], [BigFile { name: "d.iso", size: 600_000_000u64, cloud: false }], 0u64, 0u64), mut front)
+    t
+}
+
+test "los totales suben a todas las carpetas y la nube va aparte" {
+    let t = sample_space()
+    assert t.nodes[0].local == 1_000_001_000u64 && t.nodes[0].cloud == 900_000_000u64
+    assert t.nodes[0].files == 6u64 && t.skipped == 1u64
+    let p = t.page(0u32, false, SpacePage {})
+    assert p.total == 1_000_001_000u64 && p.other == 900_000_000u64
+    assert p.rows.len() == 3u64 && p.rows[0].name == "a" && p.rows[1].name == "peli.mp4" && p.rows[2].kind == .Small
+    let q = t.page(0u32, true, SpacePage {})
+    assert q.rows.len() == 1u64 && q.rows[0].name == "nube.zip"
+    assert path_key(t.path_of(p.arcs[1].node)) == path_key("C:\\x\\a\\c")
+    // El monton de pequenos lleva a su carpeta, y una unidad no dobla la barra
+    assert t.path_of(p.rows[2].node) == "C:\\x"
+    let u = SpaceTree.new("C:\\", "C:")
+    let front: Vec<u32> = []
+    u.merge(test_listing(0u32, ["Users"], [], 0u64, 0u64), mut front)
+    assert path_key(u.path_of(1u32)) == path_key("C:\\Users")
+}
+
+test "los hijos no se salen de su sector y los hermanos comparten borde" {
+    let t = sample_space()
+    let p = t.page(0u32, false, SpacePage {})
+    assert p.arcs.len() == 4u64
+    assert p.arcs[0].level == 1u8 && p.arcs[1].level == 2u8 && p.arcs[2].level == 3u8 && p.arcs[3].level == 1u8
+    assert p.arcs[1].start == p.arcs[0].start && p.arcs[1].end <= p.arcs[0].end + 0.0001
+    assert p.arcs[3].start == p.arcs[0].end
+}
+
+test "el acierto polar coincide con lo dibujado en todos los anillos y a las doce" {
+    let p = sample_space().page(0u32, false, SpacePage {})
+    let g = SpaceRing.new(360.0)
+    for i in 0..p.arcs.len() {
+        let a = p.arcs[i]
+        let l = a.level.to_u64()
+        for k in 1..20u64 {
+            let t = a.start + (a.end - a.start) * k.to_f32() / 20.0
+            let r = (g.r[l - 1u64] + g.r[l]) * 0.5
+            let x = g.cx + r * std.f32.sin(t * TAU)
+            let y = g.cy - r * std.f32.cos(t * TAU)
+            assert hit_arc(p.arcs, g, x, y) == .Some(i)
+        }
+    }
+    assert hit_arc(p.arcs, g, g.cx, g.cy) is .None
+    assert hit_arc(p.arcs, g, 1.0, 1.0) is .None
+    assert hit_arc(p.arcs, g, g.cx + 0.01, g.cy - g.r[0] - 2.0) == .Some(0u64)
+}
+
+test "el zoom de entrada empieza en el sector pulsado y el de vuelta lo deshace" {
+    let z = SpaceZoom { a: 0.25, b: 0.5, e: 0.0 }
+    assert z.turn(0.0) == 0.25 && z.turn(1.0) == 0.5
+    let g = SpaceRing.new(360.0)
+    assert z.radii(g, 1u8) == (g.r[1], g.r[2])
+    let y = SpaceZoom { a: 0.25, b: 0.5, back: true, e: 0.0 }
+    assert y.turn(0.25) == 0.0 && y.turn(0.5) == 1.0 && y.turn(0.9) == 1.0
+    assert SpaceZoom { e: 1.0 }.turn(0.3) == 0.3
+}
+
+test "olvidar un archivo descuenta en todas sus carpetas y solo de su sitio" {
+    let t = sample_space()
+    let cloud = t.page(0u32, true, SpacePage {}).rows[0].node
+    t.forget(cloud)
+    assert t.nodes[0].cloud == 0u64 && t.nodes[0].local == 1_000_001_000u64 && t.nodes[0].files == 5u64
+    let deep = t.page(0u32, false, SpacePage {}).arcs[2].node
+    assert t.nodes[deep.to_u64()].name == "d.iso"
+    t.forget(deep)
+    assert t.nodes[0].local == 400_001_000u64 && t.nodes[1].local == 0u64
+    let p = t.page(0u32, false, SpacePage {})
+    assert p.rows.len() == 2u64 && p.rows[0].name == "peli.mp4"
+    // Una carpeta no se olvida: de ella no se manda nada a la Papelera
+    t.forget(0u32)
+    assert t.nodes[0].files == 4u64
+}

@@ -1,0 +1,557 @@
+/// Visor: fotos y SVG, video, audio y paginas de PDF.
+namespace navaja.ui_spike
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn clamp_zoom(z: f32) -> f32 {
+    if z < 1.0 { 1.0 } else if z > ZOOM_MAX { ZOOM_MAX } else { z }
+}
+
+/// Ancla del zoom en un eje, limitada para que la foto ampliada nunca deje hueco a un lado.
+priv fn clamp_anchor(anchor: f32, zoom: f32, base: f32, stage: f32) -> f32 {
+    if zoom * base <= stage || zoom <= 1.0 { return 0.5 }
+    let margin = (stage - base) / 2.0 / ((zoom - 1.0) * base)
+    if margin >= 0.5 { return 0.5 }
+    if anchor < margin { margin } else if anchor > 1.0 - margin { 1.0 - margin } else { anchor }
+}
+
+/// Nueva ancla para pasar de `z0` a `z1` sin mover el punto de la foto que esta en `cursor`
+/// (fraccion de la caja sin ampliar).
+priv fn zoom_anchor(anchor: f32, z0: f32, z1: f32, cursor: f32) -> f32 {
+    if z1 <= 1.0 { return 0.5 }
+    let point = anchor + (cursor - anchor) / z0
+    (point * z1 - cursor) / (z1 - 1.0)
+}
+
+/// Escenario de la foto o la pagina: el hueco del visor menos los controles y la ruta.
+priv fn photo_stage(area: ui.Size) -> ui.Size {
+    ui.Size { w: area.w, h: area.h - 28.0 - 24.0 - 16.0 }
+}
+
+priv fn fit_scale(w: f32, h: f32, stage: ui.Size) -> f32 {
+    let sw = stage.w / w
+    let sh = stage.h / h
+    if sw < sh { sw } else { sh }
+}
+
+/// Pixeles que necesita la pagina para verse nitida con el zoom y la escala de pantalla actuales.
+priv fn pdf_box(v: ViewerState, stage: ui.Size, dpi: f32) -> PdfBox {
+    let w = stage.w * v.zoom * dpi
+    let h = stage.h * v.zoom * dpi
+    // De una pagina ya dibujada se conoce la forma: su tamano justo, sin los margenes
+    if v.pdf_drawn_page == .Some(v.pdf_page) && v.width > 0u32 && v.height > 0u32 {
+        let iw = v.width.to_f32()
+        let ih = v.height.to_f32()
+        let k = fit_scale(iw, ih, stage) * v.zoom * dpi
+        w = iw * k
+        h = ih * k
+    }
+    let k: f32 = 1.0
+    if w * h > PDF_MAX_PIXELS { k = (PDF_MAX_PIXELS / (w * h)).sqrt() }
+    if w * k > PDF_MAX_SIDE { k = PDF_MAX_SIDE / w }
+    if h * k > PDF_MAX_SIDE { k = PDF_MAX_SIDE / h }
+    PdfBox { w: (w * k + 0.5).to_u32(), h: (h * k + 0.5).to_u32() }
+}
+
+/// Iguales salvo el redondeo de un par de pixeles.
+priv fn same_box(a: PdfBox, b: PdfBox) -> bool {
+    a.w <= b.w + 2u32 && b.w <= a.w + 2u32 && a.h <= b.h + 2u32 && b.h <= a.h + 2u32
+}
+
+/// Si toca redibujar la pagina: al instante si cambia ella o el modo; tras una pausa si solo
+/// cambia el tamano (zoom o ventana), que mientras tanto escala la GPU.
+priv fn pdf_due(mut v: ViewerState, stage: ui.Size, dpi: f32, dark: bool, now_ns: u64) -> bool {
+    if v.pdf_pages == 0u64 { return false }
+    if v.pdf_drawn_page != .Some(v.pdf_page) || v.pdf_drawn_dark != dark { return true }
+    let want = pdf_box(v, stage, dpi)
+    if same_box(want, v.pdf_drawn_box) {
+        v.pdf_want_box = PdfBox {}
+        return false
+    }
+    if !same_box(want, v.pdf_want_box) {
+        v.pdf_want_box = want
+        v.pdf_want_ns = now_ns
+        return false
+    }
+    now_ns - v.pdf_want_ns >= PDF_SETTLE_NS
+}
+
+priv fn seek_target(frac: f32, dur_ms: u64) -> u64 {
+    (clamp01(frac) * dur_ms.to_f32()).to_u64()
+}
+
+/// `m:ss`, o `h:mm:ss` a partir de una hora.
+priv fn fmt_clock(ms: u64) -> str {
+    let total = ms / 1000u64
+    let sec = total % 60u64
+    let min = (total / 60u64) % 60u64
+    let hours = total / 3600u64
+    let ss = if sec < 10u64 { "0${sec}" } else { "${sec}" }
+    if hours == 0u64 { return "${min}:${ss}" }
+    let mm = if min < 10u64 { "0${min}" } else { "${min}" }
+    "${hours}:${mm}:${ss}"
+}
+
+/// Donde empieza la columna central: la barra lateral y su linea, o nada en ventana de solo visor.
+priv fn viewer_left(s: State) -> f32 {
+    if s.viewer_only { 0.0 } else { rail_width(s) + 1.0 }
+}
+
+/// Hueco util del visor: ventana menos rail, barra fija de 34 pt y margenes de `center`.
+priv fn viewer_area(s: State, vw: f32, vh: f32) -> ui.Size {
+    let w = vw - viewer_left(s) - CENTER_PAD_X * 2.0
+    let h = vh - TOPBAR_H - 1.0 - 28.0
+    ui.Size { w: if w < 160.0 { 160.0 } else { w }, h: if h < 160.0 { 160.0 } else { h } }
+}
+
+priv fn draw_viewer_center(s: State, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    let area = viewer_area(s, v.width(), v.height())
+    v.col("viewer_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        if s.viewer.cloud_only {
+            v.space()
+            v.text("cloud_hdr", "Solo en OneDrive", st.group)
+            v.text("cloud_msg", s.viewer.error, st.sub)
+            v.space()
+            draw_step_controls(s, st, mut v)
+        } else if !s.viewer.error.is_empty() {
+            v.space()
+            v.text("v_err", s.viewer.error, st.err)
+            v.space()
+            if !s.viewer.path.is_empty() { draw_step_controls(s, st, mut v) }
+        } else if s.viewer.is_audio {
+            draw_audio_player(s, p, st, area, mut v)
+        } else if s.viewer.is_video {
+            draw_video_player(s, p, st, area, mut v)
+        } else if s.viewer.pdf_pages > 0u64 {
+            draw_pdf_page(s, st, area, mut v)
+        } else if !s.viewer.image_id.is_none() && s.viewer.width > 0u32 && s.viewer.height > 0u32 {
+            draw_photo(s, st, area, mut v)
+        } else {
+            v.space()
+            v.text("loading", "Cargando vista previa…", st.sub)
+            v.space()
+        }
+        // El aviso ocupa la linea de la ruta para no mover el resto
+        if s.toast.is_empty() {
+            v.text("v_path", fit_path(s.viewer.path, area.w, ui.Font.sized(12.0, ui.FACE_REGULAR), mut v), st.meta)
+        } else {
+            v.text("v_toast", s.toast, if s.toast_error { st.err } else { st.sub })
+        }
+    }
+}
+
+priv fn sibling_label(s: State) -> str {
+    match s.viewer.sibling_ix {
+        .Some(ix) => "${ix + 1u64} de ${s.viewer.siblings.len()}"
+        .None => ""
+    }
+}
+
+/// Anterior y siguiente, con la cuenta en medio.
+priv fn draw_steps(s: State, st: Styles, mut v: ui.View<Msg>) {
+    icon_button("prev", "chevron.left", "Anterior", 28.0, st, mut v, .StepSibling(false))
+    v.text("count", sibling_label(s), st.meta)
+    icon_button("next", "chevron.right", "Siguiente", 28.0, st, mut v, .StepSibling(true))
+}
+
+priv fn draw_step_controls(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.row("step_row", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v => draw_steps(s, st, mut v) }
+}
+
+priv fn draw_zoom_controls(pct: u64, st: Styles, mut v: ui.View<Msg>) {
+    v.rect("zoom_div", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: st.line })
+    icon_button("zout", "minus", "Alejar", 28.0, st, mut v, .ZoomOut)
+    v.button_box("zfit", "${pct} %", .Fixed(60.0), .Fixed(28.0), st.btn_ghost, .ZoomReset)
+    icon_button("zin", "plus", "Acercar", 28.0, st, mut v, .ZoomIn)
+    v.rect("tool_div", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: st.line })
+}
+
+/// Desplaza `offset` lo justo para que caiga en un pixel entero de la pantalla (texto sin borrosidad).
+priv fn snap_px(origin: f32, offset: f32, dpi: f32) -> f32 {
+    ((origin + offset) * dpi + 0.5).floor() / dpi - origin
+}
+
+/// Tono del dibujo de un SVG; `None` si lo abierto no es un SVG.
+@derive(Copy, Eq)
+priv enum SvgTone { None, Opaque, Dark, Light }
+
+/// Mira una muestra de los pixeles pintados: si el fondo es transparente, dice si la tinta es clara u oscura.
+priv fn svg_tone_of(rgba: [u8]) -> SvgTone {
+    let n = rgba.len() / 4u64
+    let step = if n > 4096u64 { n / 4096u64 } else { 1u64 }
+    let inked: u64 = 0u64
+    let seen: u64 = 0u64
+    let luma: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let at = i * 4u64
+        seen += 1u64
+        if rgba[at + 3u64] >= 128u8 {
+            inked += 1u64
+            luma += (rgba[at].to_u64() * 3u64 + rgba[at + 1u64].to_u64() * 6u64 + rgba[at + 2u64].to_u64()) / 10u64
+        }
+        i += step
+    }
+    if inked == 0u64 || inked * 100u64 > seen * 97u64 { return .Opaque }
+    if luma / inked < 128u64 { .Dark } else { .Light }
+}
+
+/// Papel detras de un SVG transparente cuya tinta se perderia en el fondo del tema.
+priv fn svg_backing(s: State) -> Option<ui.Color> {
+    let light = is_light(s.theme)
+    if s.viewer.svg_tone == .Dark && !light { return .Some(ui.Color.from_rgb(0xf3efe6u32, 1.0)) }
+    if s.viewer.svg_tone == .Light && light { return .Some(ui.Color.from_rgb(0x26231fu32, 1.0)) }
+    .None
+}
+
+/// Foto o pagina con zoom y arrastre; `eff` es la escala con la que cabe entera.
+priv fn draw_zoom_stage(s: State, stage: ui.Size, eff: f32, left: f32, top: f32, mut v: ui.View<Msg>) {
+    let is_pdf = s.viewer.pdf_pages > 0u64
+    let stage_w = stage.w
+    let stage_h = stage.h
+    let bw = s.viewer.width.to_f32() * eff
+    let bh = s.viewer.height.to_f32() * eff
+    let z = s.viewer.zoom
+    let ax = clamp_anchor(s.viewer.anchor_x, z, bw, stage_w)
+    let ay = clamp_anchor(s.viewer.anchor_y, z, bh, stage_h)
+    let panning = s.viewer.panning
+    let from_x = s.viewer.pan_x
+    let from_y = s.viewer.pan_y
+
+    let clip = v.style(ui.Style { clip_children: true })
+    let photo_st = v.style(ui.Style { scale: z, anchor_x: ax, anchor_y: ay })
+    v.stack("photo_stage", ui.Box {
+        w: .Fixed(stage_w),
+        h: .Fixed(stage_h),
+        pad: ui.Insets { left, top },
+        style: clip,
+    }) { mut v =>
+        if svg_backing(s) is .Some(paper) {
+            v.rect("paper", ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: v.style(ui.Style { scale: z, anchor_x: ax, anchor_y: ay, bg: .Some(paper), radius: 6.0 }) })
+        }
+        v.image_styled("photo", ui.Size { w: bw, h: bh }, s.viewer.image_id, photo_st)
+        v.describe_image(s.viewer.name)
+    }
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            // En un PDF la rueda recorre la pagina o el documento; con Ctrl amplia, como en las fotos
+            .Wheel { dy, .. } if is_pdf && !e.mods.cmd => {
+                if z * bh > stage_h && z > 1.0 {
+                    .Send(.SetZoom(z, ax, clamp_anchor(ay + dy / (bh * (z - 1.0)), z, bh, stage_h)))
+                } else {
+                    .Send(.PdfWheel(dy))
+                }
+            }
+            .Wheel { dy, .. } => {
+                let mag = if dy < 0.0 { 0.0 - dy } else { dy }
+                let step = 1.0 + 0.25 * clamp01(mag / 40.0)
+                let z1 = clamp_zoom(if dy < 0.0 { z * step } else { z / step })
+                let nx = zoom_anchor(ax, z, z1, (e.x - left) / bw)
+                let ny = zoom_anchor(ay, z, z1, (e.y - top) / bh)
+                .Send(.SetZoom(z1, clamp_anchor(nx, z1, bw, stage_w), clamp_anchor(ny, z1, bh, stage_h)))
+            }
+            .Down { button, clicks } => {
+                if button != .Left {
+                    .Pass
+                } else if clicks == 2u32 {
+                    .Send(.ZoomReset)
+                } else if z > 1.0 {
+                    .Send(.PanStart(e.x, e.y))
+                } else {
+                    .Pass
+                }
+            }
+            .Move => {
+                if panning && z > 1.0 {
+                    let nx = clamp_anchor(ax - (e.x - from_x) / (bw * (z - 1.0)), z, bw, stage_w)
+                    let ny = clamp_anchor(ay - (e.y - from_y) / (bh * (z - 1.0)), z, bh, stage_h)
+                    .Send(.PanTo(nx, ny, e.x, e.y))
+                } else {
+                    .Pass
+                }
+            }
+            .Up { .. } | .Cancel => if panning { .Send(.PanEnd) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_photo(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let stage = photo_stage(area)
+    let iw = s.viewer.width.to_f32()
+    let ih = s.viewer.height.to_f32()
+    let fit = fit_scale(iw, ih, stage)
+    let eff = if fit > 1.0 { 1.0 } else { fit }
+    draw_zoom_stage(s, stage, eff, (stage.w - iw * eff) / 2.0, (stage.h - ih * eff) / 2.0, mut v)
+
+    // Un SVG no tiene tamano propio en pixeles: 100 % es verlo entero
+    let base: f32 = if s.viewer.svg_tone == .None { eff } else { 1.0 }
+    let pct = (base * s.viewer.zoom * 100.0 + 0.5).to_u64()
+    v.row("photo_bar", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        draw_steps(s, st, mut v)
+        draw_zoom_controls(pct, st, mut v)
+        v.button_box("rot", "Girar", .Hug, .Fixed(28.0), st.btn_ghost, .RotatePhoto)
+        v.button_box("trash", "Enviar a la Papelera", .Hug, .Fixed(28.0), st.btn_ghost, .TrashPhoto)
+    }
+}
+
+priv fn page_label(s: State) -> str {
+    "Página ${s.viewer.pdf_page + 1u64} / ${s.viewer.pdf_pages}"
+}
+
+priv fn draw_pdf_page(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let stage = photo_stage(area)
+    if s.viewer.image_id.is_none() || s.viewer.width == 0u32 || s.viewer.height == 0u32 {
+        v.col("page_wait", ui.Box { w: .Fixed(stage.w), h: .Fixed(stage.h), align: .Center }) { mut v =>
+            v.space()
+            if s.viewer.pdf_page_error.is_empty() {
+                v.text("loading", "Cargando página…", st.sub)
+            } else {
+                v.text("page_err", s.viewer.pdf_page_error, st.err)
+            }
+            v.space()
+        }
+    } else {
+        let iw = s.viewer.width.to_f32()
+        let ih = s.viewer.height.to_f32()
+        let fit = fit_scale(iw, ih, stage)
+        // Dibujada a su tamano, un pixel de la pagina es uno de la pantalla
+        let exact = 1.0 / (s.viewer.zoom * s.dpi)
+        let ratio = exact / fit
+        let eff = if ratio > 0.99 && ratio < 1.01 { exact } else { fit }
+        let left = snap_px(viewer_left(s) + CENTER_PAD_X, (stage.w - iw * eff) / 2.0, s.dpi)
+        let top = snap_px(TOPBAR_H + 15.0, (stage.h - ih * eff) / 2.0, s.dpi)
+        draw_zoom_stage(s, stage, eff, left, top, mut v)
+    }
+    let pct = (s.viewer.zoom * 100.0 + 0.5).to_u64()
+    v.row("pdf_page_bar", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        icon_button("prev", "chevron.left", "Página anterior", 28.0, st, mut v, .StepPage(false))
+        v.text("count", page_label(s), st.meta)
+        icon_button("next", "chevron.right", "Página siguiente", 28.0, st, mut v, .StepPage(true))
+        draw_zoom_controls(pct, st, mut v)
+        v.button_box("dark", "Modo oscuro", .Hug, .Fixed(28.0), if s.pdf_dark { st.btn_on } else { st.btn_ghost }, .TogglePdfDark)
+        v.button_box("edit", "Unir o extraer…", .Hug, .Fixed(28.0), st.btn_ghost, .EditPdfPages)
+    }
+}
+
+priv fn progress_frac(s: State) -> f32 {
+    if s.viewer.dur_ms == 0u64 { 0.0 } else { clamp01(s.viewer.pos_ms.to_f32() / s.viewer.dur_ms.to_f32()) }
+}
+
+/// Pulsar salta; arrastrar recorre. Se engancha al ultimo nodo declarado, de ancho `w`.
+priv fn attach_scrub(s: State, w: f32, mut v: ui.View<Msg>) {
+    let scrubbing = s.viewer.scrubbing
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            .Down { button, .. } => if button == .Left { .Send(.ScrubStart(e.x / w)) } else { .Pass }
+            .Move => if scrubbing { .Send(.ScrubMove(e.x / w)) } else { .Pass }
+            .Up { .. } | .Cancel => if scrubbing { .Send(.ScrubEnd) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_video_player(s: State, p: Palette, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let stage_h = area.h - 16.0 - 28.0 - 24.0 - 24.0
+    if s.viewer.image_id.is_none() || s.viewer.width == 0u32 || s.viewer.height == 0u32 {
+        v.col("video_wait", ui.Box { w: .Fixed(area.w), h: .Fixed(stage_h), align: .Center }) { mut v =>
+            v.space()
+            v.text("loading", "Cargando vista previa…", st.sub)
+            v.space()
+        }
+    } else {
+        let iw = s.viewer.width.to_f32()
+        let ih = s.viewer.height.to_f32()
+        let scale_w = area.w / iw
+        let scale_h = stage_h / ih
+        let sc = if scale_w < scale_h { scale_w } else { scale_h }
+        v.stack("video_stage", ui.Box {
+            w: .Fixed(area.w),
+            h: .Fixed(stage_h),
+            pad: ui.Insets { left: (area.w - iw * sc) / 2.0, top: (stage_h - ih * sc) / 2.0 },
+        }) { mut v =>
+            v.image("photo", ui.Size { w: iw * sc, h: ih * sc }, s.viewer.image_id)
+        }
+    }
+
+    let bar_w = area.w
+    let done = bar_w * progress_frac(s)
+    v.canvas("seek_bar", ui.Size { w: bar_w, h: 16.0 }, { mut c, _t =>
+        c.line(ui.canvas.Pt.new(0.0, 8.0), ui.canvas.Pt.new(bar_w, 8.0), ui.canvas.StrokeStyle { width: 3.0, ink: p.line_2 })
+        if done > 0.5 {
+            c.line(ui.canvas.Pt.new(0.0, 8.0), ui.canvas.Pt.new(done, 8.0), ui.canvas.StrokeStyle { width: 3.0, ink: p.accent })
+        }
+        c.line(ui.canvas.Pt.new(done, 3.0), ui.canvas.Pt.new(done, 13.0), ui.canvas.StrokeStyle { width: 3.0, ink: p.accent })
+    })
+    attach_scrub(s, bar_w, mut v)
+
+    v.row("video_bar", ui.Box { w: .Fixed(area.w), h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("play", if s.viewer.playing { "Pausar" } else { "Reproducir" }, .Fixed(96.0), .Fixed(28.0), st.btn_pri, .TogglePause)
+        v.button_box("back", "−5 s", .Hug, .Fixed(28.0), st.btn_ghost, .SkipBack)
+        v.button_box("fwd", "+5 s", .Hug, .Fixed(28.0), st.btn_ghost, .SkipForward)
+        v.text("time", "${fmt_clock(s.viewer.pos_ms)} / ${fmt_clock(s.viewer.dur_ms)}", st.num)
+        v.space()
+        draw_steps(s, st, mut v)
+        v.button_box("mute", "Silenciar", .Hug, .Fixed(28.0), if s.muted { st.btn_on } else { st.btn_ghost }, .ToggleMute)
+    }
+}
+
+priv fn audio_tech_line(s: State) -> str {
+    let size = navaja.human_size(s.viewer.size_bytes)
+    if s.viewer.sample_rate == 0u64 { return size }
+    let khz = s.viewer.sample_rate / 1000u64
+    let tenths = (s.viewer.sample_rate % 1000u64) / 100u64
+    let rate = if tenths == 0u64 { "${khz} kHz" } else { "${khz},${tenths} kHz" }
+    let ch = if s.viewer.channels == 1u64 { "mono" } else if s.viewer.channels == 2u64 { "estéreo" } else { "${s.viewer.channels} canales" }
+    "${rate} · ${ch} · ${size}"
+}
+
+/// Cuenta de pistas; en vinilo, el disco tiene dos caras.
+priv fn track_label(s: State, vinyl: bool) -> str {
+    let n = s.viewer.siblings.len()
+    let base = sibling_label(s)
+    if vinyl && n > 1u64 && s.viewer.sibling_ix is .Some(ix) {
+        return "Cara ${if ix * 2u64 >= n { "B" } else { "A" }} · ${base}"
+    }
+    base
+}
+
+priv fn draw_audio_names(s: State, room: f32, st: Styles, mut v: ui.View<Msg>) {
+    v.text("a_name", fit_name(s.viewer.name, room, ui.Font.sized(20.0, FACE_DISPLAY), mut v), st.title)
+    v.text("a_dir", fit_name(leaf_name(navaja.parent_dir_of(s.viewer.path)), room, ui.Font.sized(12.5, ui.FACE_REGULAR), mut v), st.sub)
+    v.text("a_tech", "${ascii_upper(navaja.ext_of(s.viewer.path))} · ${audio_tech_line(s)}", st.meta)
+}
+
+/// Disco de diametro `d` que se puede pulsar (pausa) y girar con la mano (recorre la pista).
+priv fn draw_disc(s: State, p: Palette, d: f32, mut v: ui.View<Msg>) {
+    let code = ascii_upper(navaja.ext_of(s.viewer.path))
+    v.stack("disc", ui.Box { w: .Fixed(d * DISC_SPAN), h: .Fixed(d) }) { mut v =>
+        if s.disc_mode == DISC_VINYL {
+            let down = v.spring("arm", if s.viewer.playing || s.viewer.scrubbing { 1.0 } else { 0.0 }, motion.DRIFT)
+            let single = s.viewer.siblings_ready && s.viewer.siblings.len() == 1u64
+            draw_vinyl(s.theme, p, d, s.viewer.pos_ms, progress_frac(s), down, code, single, mut v)
+        } else {
+            draw_cd(s.theme, p, d, s.viewer.pos_ms, code, fmt_clock(s.viewer.dur_ms), mut v)
+        }
+    }
+    let held = s.viewer.disc_held
+    v.on_input({ move e: ui.InputEvent =>
+        let x = e.x - d / 2.0
+        let y = e.y - d / 2.0
+        match e.kind {
+            .Down { button, .. } => if button == .Left && x * x + y * y <= d * d / 4.0 { .Send(.DiscDown(x, y)) } else { .Pass }
+            .Move => if held { .Send(.DiscMove(x, y)) } else { .Pass }
+            .Up { .. } => if held { .Send(.DiscUp(true)) } else { .Pass }
+            .Cancel => if held { .Send(.DiscUp(false)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_audio_player(s: State, p: Palette, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let wave_w = wave_width(area)
+    let wave_h: f32 = 120.0
+    let d = if s.disc_mode == DISC_SIMPLE { 0.0 } else { disc_size(area) }
+    v.space()
+    if d > 0.0 {
+        v.row("deck", ui.Box { w: .Fixed(wave_w), h: .Fixed(d), align: .Center, gap: 28.0 }) { mut v =>
+            draw_disc(s, p, d, mut v)
+            v.col("names", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st.clip }) { mut v => draw_audio_names(s, wave_w - d * DISC_SPAN - 28.0, st, mut v) }
+        }
+        v.spacer("wave_gap", .Fill, .Fixed(12.0))
+    } else {
+        draw_audio_names(s, wave_w, st, mut v)
+        v.spacer("wave_gap", .Fill, .Fixed(16.0))
+    }
+
+    let playhead = wave_w * progress_frac(s)
+    let step = wave_w / WAVE_BARS.to_f32()
+    let peaks = s.viewer.peaks
+    // En silencio, la onda se agacha
+    let hush = v.spring("hush", if s.muted { 0.12 } else { 1.0 }, motion.SETTLE)
+    v.canvas("wave", ui.Size { w: wave_w, h: wave_h }, { mut c, _t =>
+        let mid = wave_h / 2.0
+        for i in 0..WAVE_BARS {
+            let x = (i.to_f32() + 0.5) * step
+            let known = i < peaks.len()
+            let level: f32 = if known { peaks[i].to_u64().to_f32() / 255.0 } else { 0.0 }
+            let half = 1.0 + level * (mid - 4.0) * hush
+            let ink = if !known { p.line_2 } else if x <= playhead { p.fg } else { p.fg_3.with_alpha(0.55) }
+            c.line(ui.canvas.Pt.new(x, mid - half), ui.canvas.Pt.new(x, mid + half), ui.canvas.StrokeStyle { width: step * 0.5, ink })
+        }
+        c.line(ui.canvas.Pt.new(playhead, 0.0), ui.canvas.Pt.new(playhead, wave_h), ui.canvas.StrokeStyle { width: 2.0, ink: p.accent })
+    })
+    attach_scrub(s, wave_w, mut v)
+
+    v.row("a_time", ui.Box { w: .Fixed(wave_w), h: .Fixed(18.0), align: .Center }) { mut v =>
+        v.text("pos", fmt_clock(s.viewer.pos_ms), st.num)
+        v.space()
+        v.text("count", track_label(s, d > 0.0 && s.disc_mode == DISC_VINYL), st.meta)
+        v.space()
+        v.text("dur", fmt_clock(s.viewer.dur_ms), st.num)
+    }
+    v.row("a_transport", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 6.0 }) { mut v =>
+        icon_button("prev", "chevron.left", "Anterior", 28.0, st, mut v, .StepSibling(false))
+        v.button_box("back", "−5 s", .Hug, .Fixed(28.0), st.btn_ghost, .SkipBack)
+        v.button_box("play", if s.viewer.playing { "Pausar" } else { "Reproducir" }, .Fixed(112.0), .Fixed(34.0), st.btn_pri, .TogglePause)
+        v.button_box("fwd", "+5 s", .Hug, .Fixed(28.0), st.btn_ghost, .SkipForward)
+        icon_button("next", "chevron.right", "Siguiente", 28.0, st, mut v, .StepSibling(true))
+    }
+    v.row("a_volume", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        icon_button("vdn", "minus", "Bajar el volumen", 28.0, st, mut v, .VolumeDown)
+        v.text("vol", if s.muted { "En silencio" } else { "Volumen ${s.volume} %" }, st.meta)
+        icon_button("vup", "plus", "Subir el volumen", 28.0, st, mut v, .VolumeUp)
+        v.button_box("mute", "Silenciar", .Hug, .Fixed(28.0), if s.muted { st.btn_on } else { st.btn_ghost }, .ToggleMute)
+    }
+    v.space()
+}
+
+priv fn bind_viewer_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(ui.KeyIn.Char { ch: 'p' }, none, .TogglePin)
+    v.key(ui.KeyIn.Char { ch: 'P' }, shift, .TogglePin)
+    if s.viewer.pdf_pages > 0u64 {
+        for key in [ui.KeyIn.Left, ui.KeyIn.PageUp] { v.key(key, none, .StepPage(false)) }
+        for key in [ui.KeyIn.Right, ui.KeyIn.PageDown] { v.key(key, none, .StepPage(true)) }
+        for mods in [none, shift] { v.key(ui.KeyIn.Char { ch: '+' }, mods, .ZoomIn) }
+        v.key(ui.KeyIn.Char { ch: '-' }, none, .ZoomOut)
+        v.key(ui.KeyIn.Char { ch: '0' }, none, .ZoomReset)
+        v.key(ui.KeyIn.Char { ch: 't' }, none, .TogglePdfDark)
+        v.key(ui.KeyIn.Char { ch: 'T' }, shift, .TogglePdfDark)
+        return
+    }
+    v.key(ui.KeyIn.PageUp, none, .StepSibling(false))
+    v.key(ui.KeyIn.PageDown, none, .StepSibling(true))
+    if s.viewer.is_video || s.viewer.is_audio {
+        v.key(ui.KeyIn.Space, none, .TogglePause)
+        v.key(ui.KeyIn.Char { ch: ' ' }, none, .TogglePause)
+        v.key(ui.KeyIn.Char { ch: 'm' }, none, .ToggleMute)
+        v.key(ui.KeyIn.Char { ch: 'M' }, shift, .ToggleMute)
+        if s.viewer.is_audio {
+            v.key(ui.KeyIn.Char { ch: 'd' }, none, .NextDisc)
+            v.key(ui.KeyIn.Char { ch: 'D' }, shift, .NextDisc)
+        }
+        // En video las flechas saltan 5 s; en audio cambian de pista y saltan con Mayus
+        let skip = if s.viewer.is_video { none } else { shift }
+        v.key(ui.KeyIn.Left, skip, .SkipBack)
+        v.key(ui.KeyIn.Right, skip, .SkipForward)
+    }
+    if !s.viewer.is_video {
+        v.key(ui.KeyIn.Left, none, .StepSibling(false))
+        v.key(ui.KeyIn.Right, none, .StepSibling(true))
+        // `+` va sin Mayus en el teclado espanol y con Mayus en otros
+        for mods in [none, shift] {
+            v.key(ui.KeyIn.Char { ch: '+' }, mods, if s.viewer.is_audio { .VolumeUp } else { .ZoomIn })
+        }
+        v.key(ui.KeyIn.Char { ch: '-' }, none, if s.viewer.is_audio { .VolumeDown } else { .ZoomOut })
+        if !s.viewer.is_audio {
+            v.key(ui.KeyIn.Char { ch: '0' }, none, .ZoomReset)
+            v.key(ui.KeyIn.Char { ch: 'r' }, none, .RotatePhoto)
+            v.key(ui.KeyIn.Char { ch: 'R' }, shift, .RotatePhoto)
+            v.key(ui.KeyIn.Delete, none, .TrashPhoto)
+        }
+    }
+}

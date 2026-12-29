@@ -1,0 +1,646 @@
+/// Arrastre dentro de Navaja: destino bajo el puntero, barra de carga que abre carpetas sin soltar,
+/// onda de micropuntos detras del texto y aterrizaje al soltar.
+namespace navaja.ui_spike
+
+/// Respiro antes de llenar la barra, para no parpadear al pasar de largo.
+priv const DWELL_QUIET_NS: u64 = 80_000_000u64
+priv const DWELL_FILL_NS: u64 = 520_000_000u64
+priv const LAND_NS: u64 = 250_000_000u64
+/// Lo que tarda en apagarse la malla despues de soltar.
+priv const WAVE_FADE_NS: u64 = 450_000_000u64
+/// Tras abrir un destino, lo que hay que mover el puntero para poder abrir otro.
+priv const REARM_SLOP: f32 = 8.0
+/// Alto de la barra de titulo de Windows: pasar por ella no es salir de la ventana.
+priv const CAPTION_H: f32 = 36.0
+priv const PILL_NAME_W: f32 = 230.0
+/// Del borde de la fila al centro de su icono: margen, casilla, hueco y medio icono.
+priv const ROW_ICON_X: f32 = 45.0
+
+priv const RIPPLES: u64 = 8u64
+priv const RIPPLE_NS: u64 = 900_000_000u64
+/// Lo que avanza el puntero entre una onda y la siguiente.
+priv const RIPPLE_STEP: f32 = 58.0
+priv const RING_R0: f32 = 8.0
+priv const RING_R1: f32 = 116.0
+priv const GRID_PITCH: f32 = 12.0
+priv const GRID_R: f32 = 100.0
+
+/// Sobre que esta el puntero. `Here` es la carpeta abierta: un hueco de la lista o su pestana.
+@derive(Copy, Eq)
+priv enum DropSpot { None, Here, Entry(u64), Tab(u64), Place(u64), Up }
+
+/// Una pestana tal como estaba antes de navegar por ella con el raton pulsado.
+priv struct KeptTab {
+    ix: u64
+    tab: FolderTab
+}
+
+priv struct Drag {
+    paths: Vec<str>
+    label: str
+    symbol: str
+    from_dir: str
+    from_tab: u64
+    x: f32
+    y: f32
+    spot: DropSpot = .None
+    spot_rect: ui.Rect = ui.Rect.zero()
+    /// Desde cuando esta sobre `spot`.
+    since: u64 = 0u64
+    /// `false` recien abierto un destino, hasta mover el puntero `REARM_SLOP`.
+    armed: bool = true
+    armed_x: f32 = 0.0
+    armed_y: f32 = 0.0
+    kept: Vec<KeptTab> = []
+}
+
+/// La pildora se recoge desde `x, y` hasta el icono en `to_x, to_y`.
+priv struct Landing {
+    t0: u64
+    x: f32
+    y: f32
+    to_x: f32
+    to_y: f32
+    /// Fila que recibe; vacia si el destino no es una fila.
+    path: str
+    label: str
+    symbol: str
+    count: u64
+}
+
+@derive(Copy)
+priv struct Ripple {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    t0: u64 = 0u64
+}
+
+priv struct Pond {
+    on: bool = false
+    /// Cuando se solto; 0 mientras se arrastra.
+    off_ns: u64 = 0u64
+    x: f32 = 0.0
+    y: f32 = 0.0
+    last_x: f32 = -9999.0
+    last_y: f32 = -9999.0
+    next: u64 = 0u64
+    r: [Ripple; 8] = [Ripple {}; 8]
+}
+
+/// Tenido de un destino: `level` es la carga (negativo si no lo es) y `bump`, el latido del icono.
+@derive(Copy)
+priv struct Glow {
+    level: f32 = -1.0
+    fade: f32 = 1.0
+    bump: f32 = 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Curvas y tiempos
+// ---------------------------------------------------------------------------
+
+priv fn smooth(x: f32) -> f32 {
+    let t = clamp01(x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn ease_out(x: f32) -> f32 {
+    let u = 1.0 - clamp01(x)
+    1.0 - u * u * u
+}
+
+/// Parte de `span` transcurrida desde `t0`, en 0..1.
+priv fn progress(t0: u64, span: u64, now: u64) -> f32 {
+    if now <= t0 { 0.0 } else { clamp01((now - t0).to_f32() / span.to_f32()) }
+}
+
+priv fn dwell_level(since: u64, now: u64) -> f32 { progress(since + DWELL_QUIET_NS, DWELL_FILL_NS, now) }
+
+/// Suelta una onda cada `RIPPLE_STEP` puntos de recorrido.
+@budget(max_heap_allocs: 0)
+priv fn pond_move(mut p: Pond, x: f32, y: f32, now: u64) {
+    p.x = x
+    p.y = y
+    let dx = x - p.last_x
+    let dy = y - p.last_y
+    if dx * dx + dy * dy < RIPPLE_STEP * RIPPLE_STEP { return }
+    p.last_x = x
+    p.last_y = y
+    p.r[p.next % RIPPLES] = Ripple { x, y, t0: now }
+    p.next += 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pond_busy(p: Pond, now: u64) -> bool {
+    if !p.on { return false }
+    if p.off_ns > 0u64 { return true }
+    let n = if p.next < RIPPLES { p.next } else { RIPPLES }
+    for i in 0..n {
+        if progress(p.r[i].t0, RIPPLE_NS, now) < 1.0 { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Destino bajo el puntero
+// ---------------------------------------------------------------------------
+
+/// `path_key` sin la barra final, para comparar carpetas.
+priv fn dir_key(dir: str) -> str {
+    let key = navaja.path_key(dir)
+    if key.len() > 1u64 && key.ends_with("/") { "${key[0u64..(key.len() - 1u64)]}" } else { key }
+}
+
+/// Si `dir` es `path` o esta dentro.
+priv fn is_inside(dir: str, path: str) -> bool {
+    let d = dir_key(dir)
+    let p = dir_key(path)
+    d == p || d.starts_with("${p}/")
+}
+
+priv fn holds(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+priv fn rect_at(w: ui.Scene<Msg>, id: ui.Id, x: f32, y: f32) -> Option<ui.Rect> {
+    match w.rect_of(id) {
+        .Some(r) if holds(r, x, y) => .Some(r)
+        _ => .None
+    }
+}
+
+/// Hueco de la lista, tambien con la carpeta vacia.
+priv fn list_area(w: ui.Scene<Msg>) -> ui.Rect {
+    let center = path_id(["app", "root", "body", "center"])
+    match w.rect_of(center.child("files_vlist")) {
+        .Some(r) => r
+        .None => w.rect_of(center.child("empty")).unwrap_or(ui.Rect.zero())
+    }
+}
+
+/// Destino en `x, y` segun lo ultimo presentado, con su rectangulo.
+priv fn spot_at(s: State, d: Drag, w: ui.Scene<Msg>, x: f32, y: f32) -> (DropSpot, ui.Rect) {
+    let body = path_id(["app", "root", "body"])
+    let center = body.child("center")
+    let tab = s.tabs[s.active_tab]
+    for i in 0..s.tabs.len() {
+        if rect_at(w, center.child("tab_bar").index(i), x, y) is .Some(r) {
+            return (if i == s.active_tab { .Here } else { .Tab(i) }, r)
+        }
+    }
+    let places = body.child("rail").child("places")
+    if rect_at(w, places, x, y) is .Some(_) {
+        for i in 0..s.places.len() {
+            if rect_at(w, places.child("list").child("place").index(i), x, y) is .Some(r) {
+                return (if dir_key(s.places[i].path) == dir_key(tab.dir) { .Here } else { .Place(i) }, r)
+            }
+        }
+    }
+    for bar in ["search_bar", "files_bar"] {
+        if rect_at(w, center.child(bar).child("up"), x, y) is .Some(r) {
+            return (if dir_key(navaja.parent_dir_of(tab.dir)) == dir_key(tab.dir) { .None } else { .Up }, r)
+        }
+    }
+    let area = list_area(w)
+    if !holds(area, x, y) { return (.None, ui.Rect.zero()) }
+    let shown = ((y - area.y + tab.scroll_y) / FILE_ROW_H).to_u64()
+    if shown < tab.filtered_ix.len() + tab.heads.len() {
+        let (is_head, row) = item_at(tab.heads, shown)
+        if !is_head && row < tab.filtered_ix.len() {
+            let ix = tab.filtered_ix[row]
+            if tab.entries[ix].kind is .Dir && !d.paths.contains(tab.entries[ix].path) {
+                return (.Entry(ix), ui.Rect { x: area.x, y: area.y + shown.to_f32() * FILE_ROW_H - tab.scroll_y, w: area.w, h: FILE_ROW_H })
+            }
+        }
+    }
+    (.Here, area)
+}
+
+priv fn spot_dir(s: State, spot: DropSpot) -> Option<str> {
+    let tab = s.tabs[s.active_tab]
+    match spot {
+        .None => .None
+        // Los resultados de una busqueda no son una carpeta en la que soltar
+        .Here => if tab.search_mode { .None } else { .Some(tab.dir.clone()) }
+        .Entry(ix) => if ix < tab.entries.len() { .Some(tab.entries[ix].path.clone()) } else { .None }
+        .Tab(i) => if i < s.tabs.len() { .Some(s.tabs[i].dir.clone()) } else { .None }
+        .Place(i) => if i < s.places.len() { .Some(s.places[i].path.clone()) } else { .None }
+        .Up => .Some(navaja.parent_dir_of(tab.dir))
+    }
+}
+
+/// Si es un destino que se abre al mantener el puntero encima.
+priv fn opens(spot: DropSpot) -> bool { spot != .None && spot != .Here }
+
+// ---------------------------------------------------------------------------
+// Ciclo del arrastre
+// ---------------------------------------------------------------------------
+
+priv fn begin_drag(mut s: State, x: f32, y: f32) {
+    let tab = s.tabs[s.active_tab]
+    let picked = selection_ix(tab)
+    if picked.is_empty() { return }
+    let first = tab.entries[picked[0]]
+    let drag = Drag {
+        paths: selection_paths(tab),
+        label: first.name.clone(),
+        symbol: entry_symbol(first),
+        from_dir: tab.dir.clone(),
+        from_tab: s.active_tab,
+        x,
+        y,
+    }
+    s.drag = .Some(move drag)
+    s.landing = .None
+    s.pond = Pond { on: true, x, y }
+}
+
+/// Deja de arrastrar y devuelve cada pestana a donde estaba.
+priv fn cancel_drag(mut s: State, now: u64) needs { std.sys.Fs } {
+    let .Some(d) = std.mem.replace(mut s.drag, .None) else { return }
+    s.pond.off_ns = now
+    s.active_tab = d.from_tab
+    if d.kept.is_empty() { return }
+    for k in move d.kept { let _ = std.mem.replace(mut s.tabs[k.ix], move k.tab) }
+    // Lo guardado es de hace un momento: que se vuelva a leer
+    s.files_stale = true
+    sync_inspector_from_selection(mut s)
+}
+
+/// Abre `spot` sin soltar lo arrastrado.
+priv fn open_spot(mut s: State, mut d: Drag, now: u64) needs { navaja.FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if d.spot is .Tab(i) {
+        s.active_tab = i
+        sync_inspector_from_selection(mut s)
+    } else if spot_dir(s, d.spot) is .Some(dir) {
+        let t = s.active_tab
+        let fresh = FolderTab { title: s.tabs[t].title.clone(), dir: s.tabs[t].dir.clone(), include_hidden: s.tabs[t].include_hidden }
+        let old = std.mem.replace(mut s.tabs[t], move fresh)
+        if load_dir_in_tab(mut s, t, dir) {
+            // Solo cuenta la primera: es a la que hay que volver
+            if !d.kept.any({ k => k.ix == t }) { d.kept.push(KeptTab { ix: t, tab: move old }) }
+        } else {
+            let why = s.tabs[t].error.clone()
+            let _ = std.mem.replace(mut s.tabs[t], move old)
+            set_toast(mut s, why, true)
+        }
+    }
+    d.spot = .None
+    d.since = now
+    d.armed = false
+    d.armed_x = d.x
+    d.armed_y = d.y
+}
+
+/// Mueve `paths` a `dest` y lo apunta para Ctrl+Z; `.None` si no se pudo, con el motivo en el aviso.
+priv fn move_to(mut s: State, paths: [str], dest: str) -> Option<Vec<navaja.MovePair>> needs { navaja.FileOps } {
+    let done: Option<Vec<navaja.MovePair>> = try { .Some(navaja.move_into(paths, dest)?) } catch {
+        navaja.FileOpError.Io { kind: std.sys.IoKind.Other { code: 17i32 }, .. } => {
+            set_toast(mut s, "Está en otra unidad y no se ha movido nada: cópialo y pégalo allí", true)
+            .None
+        }
+        e => {
+            set_toast(mut s, format_file_op_error(e), true)
+            .None
+        }
+    }
+    let .Some(pairs) = move done else { return .None }
+    follow_moves(mut s, pairs)
+    s.undo.record(.Move(pairs.clone()))
+    set_toast(mut s, "${navaja.count_of(pairs.len(), "elemento", "elementos")} en «${leaf_name(dest)}» · Ctrl+Z lo deshace", false)
+    .Some(move pairs)
+}
+
+/// Relee las demas pestanas que muestran una carpeta de la que ha salido o a la que ha llegado algo.
+priv fn reload_other_tabs(mut s: State, pairs: [navaja.MovePair]) needs { navaja.FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let touched: Set<str> = Set.new()
+    for p in pairs {
+        let _ = touched.insert(dir_key(navaja.parent_dir_of(p.src)))
+        let _ = touched.insert(dir_key(navaja.parent_dir_of(p.dst)))
+    }
+    for i in 0..s.tabs.len() {
+        if i == s.active_tab || !touched.contains(dir_key(s.tabs[i].dir)) { continue }
+        let kept = if s.tabs[i].row_picked { selection_paths(s.tabs[i]) } else { [] }
+        reload_and_select(mut s, i, kept)
+    }
+}
+
+/// Suelta lo arrastrado en `d.spot`.
+priv fn drop_drag(mut s: State, area: ui.Rect, now: u64) needs { navaja.FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let spot: DropSpot = match s.drag {
+        .Some(d) => d.spot
+        .None => return
+    }
+    let .Some(dest) = spot_dir(s, spot) else {
+        // Ni carpeta ni lista: como si no se hubiera arrastrado
+        cancel_drag(mut s, now)
+        return
+    }
+    let .Some(d) = std.mem.replace(mut s.drag, .None) else { return }
+    s.pond.off_ns = now
+    if spot == .Here && dir_key(dest) == dir_key(d.from_dir) { return }
+    for p in d.paths {
+        if is_inside(dest, p) {
+            set_toast(mut s, "«${leaf_name(p)}» no se puede mover dentro de sí misma", true)
+            return
+        }
+    }
+    let paths = [p.clone() for p in d.paths if dir_key(navaja.parent_dir_of(p)) != dir_key(dest)]
+    if paths.is_empty() {
+        set_toast(mut s, "Ya está en «${leaf_name(dest)}»", false)
+        return
+    }
+    let .Some(pairs) = move_to(mut s, paths, dest) else { return }
+    reload_other_tabs(mut s, pairs)
+    let t = s.active_tab
+    let arrived = [p.dst.clone() for p in pairs if spot == .Here]
+    reload_and_select(mut s, t, arrived)
+
+    let r = d.spot_rect
+    let land = Landing {
+        t0: now,
+        x: d.x + 12.0,
+        y: d.y + 8.0,
+        to_x: r.x + r.w / 2.0,
+        to_y: r.y + r.h / 2.0,
+        path: "",
+        label: d.label.clone(),
+        symbol: d.symbol.clone(),
+        count: d.paths.len(),
+    }
+    if spot is .Entry(_) || spot == .Here {
+        land.path = if spot == .Here { pairs[0].dst.clone() } else { dest }
+        land.to_x = area.x + ROW_ICON_X
+        // La lista se ha releido: la fila puede haber cambiado de sitio
+        let tab = s.tabs[t]
+        for row in 0..tab.filtered_ix.len() {
+            if tab.entries[tab.filtered_ix[row]].path != land.path { continue }
+            let y = area.y + (shown_at(tab.heads, row).to_f32() + 0.5) * FILE_ROW_H - tab.scroll_y
+            land.to_y = if y < area.y { area.y } else if y > area.y + area.h { area.y + area.h } else { y }
+            break
+        }
+    } else if spot is .Place(_) {
+        land.to_x = r.x + 16.0
+    }
+    s.landing = .Some(move land)
+}
+
+/// Rutas que se lleva Windows: las del arrastre en curso, que termina aqui, o lo elegido.
+priv fn take_out_paths(mut s: State, now: u64) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = match s.drag {
+        .Some(d) => d.paths.clone()
+        .None => selection_paths(s.tabs[s.active_tab])
+    }
+    cancel_drag(mut s, now)
+    move paths
+}
+
+/// Lo que ha hecho el raton en una vuelta del bucle, en coordenadas de ventana.
+@derive(Copy)
+priv struct Pointer {
+    moved: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+    up: bool = false
+    /// La ventana ha perdido el foco.
+    blur: bool = false
+}
+
+priv fn read_pointer(ev: [ui.engine.HostEvent]) -> Pointer {
+    let out = Pointer {}
+    for e in ev {
+        if e.kind == ui.engine.EV_BLUR { out.blur = true }
+        // Un final anterior a esta pulsacion no es el de este arrastre
+        if e.kind == ui.engine.EV_DOWN { out.up = false }
+        if e.kind != ui.engine.EV_MOVE && e.kind != ui.engine.EV_UP { continue }
+        // (-1, -1) no es un sitio: es el aviso de Windows de que el raton salio sin captura
+        if e.kind == ui.engine.EV_MOVE && e.a == -16 && e.b == -16 { continue }
+        // Un movimiento posterior al soltar en la misma tanda no puede cambiar donde cayo el archivo
+        if e.kind == ui.engine.EV_MOVE && out.up { continue }
+        out.x = e.a.to_f32() / 16.0
+        out.y = e.b.to_f32() / 16.0
+        out.moved = true
+        if e.kind == ui.engine.EV_UP { out.up = true }
+    }
+    out
+}
+
+/// Un paso por vuelta del bucle, con los eventos de la ventana y no los de la fila: asi no se pierde
+/// el final aunque la fila de origen ya no exista. `ours` es `false` si bajo el puntero se ve otra
+/// ventana. Devuelve `true` si hay que volver a dibujar.
+priv fn drag_step(mut s: State, w: ui.Scene<Msg>, ptr: Pointer, ours: bool, now: u64) -> bool needs { navaja.FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    s.fx_now = now
+    let live = false
+    if s.landing is .Some(l) {
+        live = true
+        if progress(l.t0, LAND_NS, now) >= 1.0 { s.landing = .None }
+    }
+    if s.pond.on && s.pond.off_ns > 0u64 {
+        live = true
+        if progress(s.pond.off_ns, WAVE_FADE_NS, now) >= 1.0 { s.pond = Pond {} }
+    }
+    let .Some(d) = std.mem.replace(mut s.drag, .None) else { return live }
+
+    if ptr.moved {
+        d.x = ptr.x
+        d.y = ptr.y
+    }
+    if ptr.blur || s.view != VIEW_FILES || s.overlay != .None {
+        s.drag = .Some(move d)
+        cancel_drag(mut s, now)
+        return true
+    }
+    let vp = w.vp()
+    if d.x < 0.0 || d.x > vp.w || d.y < 0.0 - CAPTION_H || d.y > vp.h || !ours {
+        s.drag = .Some(move d)
+        s.want_drag_out = true
+        return true
+    }
+    if ptr.moved { pond_move(mut s.pond, d.x, d.y, now) }
+
+    if !d.armed {
+        let dx = d.x - d.armed_x
+        let dy = d.y - d.armed_y
+        if dx * dx + dy * dy >= REARM_SLOP * REARM_SLOP { d.armed = true }
+    }
+    // Recien abierta una carpeta, soltar sin moverse es soltar en ella y no en la fila que quede debajo
+    let (spot, rect) = if d.armed { spot_at(s, d, w, d.x, d.y) } else { (DropSpot.Here, list_area(w)) }
+    if spot != d.spot {
+        d.spot = spot
+        d.since = now
+        live = true
+    }
+    d.spot_rect = rect
+    if ptr.up {
+        s.drag = .Some(move d)
+        drop_drag(mut s, list_area(w), now)
+        return true
+    }
+    if opens(d.spot) {
+        live = true
+        if dwell_level(d.since, now) >= 1.0 { open_spot(mut s, mut d, now) }
+    }
+    s.drag = .Some(move d)
+    live || ptr.moved || pond_busy(s.pond, now)
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+priv fn glow_of(s: State, spot: DropSpot) -> Glow {
+    if s.drag is .Some(d) && d.spot == spot { Glow { level: dwell_level(d.since, s.fx_now) } } else { Glow {} }
+}
+
+/// La fila puede ser el destino bajo el puntero o la que acaba de recibir.
+priv fn row_glow(s: State, entry_ix: u64, path: str) -> Glow {
+    if s.landing is .Some(l) && l.path == path {
+        let t = progress(l.t0, LAND_NS, s.fx_now)
+        return Glow { level: 1.0, fade: 1.0 - smooth((t - 0.35) / 0.65), bump: 1.0 + 0.16 * std.f32.sin(std.f32.PI * clamp01((t - 0.52) / 0.48)) }
+    }
+    glow_of(s, .Entry(entry_ix))
+}
+
+/// La propia fila o pestana hace de barra. Va antes de sus hijos: no ocupa sitio ni recibe clics.
+priv fn paint_load(g: Glow, w: f32, h: f32, p: LoadInks, mut v: ui.View<Msg>) {
+    if g.level < 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: ui.Color.mix_srgb(p.bg, p.accent, 0.08 * g.fade), radius: 6.0 })
+    let filled = w * g.level
+    if filled <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, filled, h), fill: ui.Color.mix_srgb(p.bg, p.accent, 0.24 * g.fade), radius: 6.0 })
+    // Linea guia del avance; en lo estrecho cruzaria el texto
+    if w > 240.0 && g.level < 1.0 && filled > 12.0 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(filled - 2.0, 8.0, 2.0, h - 16.0), fill: ui.Color.mix_srgb(p.bg, p.accent, 0.75), radius: 1.0 })
+    }
+}
+
+/// Fondo y acento sobre los que se tine la barra de carga.
+@derive(Copy)
+priv struct LoadInks {
+    bg: ui.Color
+    accent: ui.Color
+}
+
+priv fn paint_spot(s: State, spot: DropSpot, inks: LoadInks, mut v: ui.View<Msg>) {
+    let g = glow_of(s, spot)
+    if s.drag is .Some(d) { paint_load(g, d.spot_rect.w, d.spot_rect.h, inks, mut v) }
+}
+
+/// Malla fija detras de la lista. Cada punto se aparta y se enciende cuando le pasa la cresta de una
+/// onda: un trazo por punto, 256 como mucho.
+@budget(max_heap_allocs: 0)
+priv fn draw_dots(mut c: ui.canvas.Ctx, pond: Pond, now: u64, inks: [ui.Color; 33], gain: f32) {
+    let live: [(f32, f32, f32, f32); 8] = [(0.0, 0.0, 0.0, 0.0); 8]
+    let n: u64 = 0u64
+    let dropped = if pond.next < RIPPLES { pond.next } else { RIPPLES }
+    for i in 0..dropped {
+        let age = progress(pond.r[i].t0, RIPPLE_NS, now)
+        if age >= 1.0 { continue }
+        live[n] = (pond.r[i].x, pond.r[i].y, RING_R0 + (RING_R1 - RING_R0) * ease_out(age * 0.82), (1.0 - age) * smooth(age / 0.10))
+        n += 1u64
+    }
+    let gx0 = std.f32.floor((pond.x - GRID_R) / GRID_PITCH) * GRID_PITCH
+    let gy0 = std.f32.floor((pond.y - GRID_R) / GRID_PITCH) * GRID_PITCH
+    let side = (GRID_R * 2.0 / GRID_PITCH).to_u64() + 2u64
+    for iy in 0..side {
+        let py = gy0 + iy.to_f32() * GRID_PITCH
+        for ix in 0..side {
+            let px = gx0 + ix.to_f32() * GRID_PITCH
+            let ex = px - pond.x
+            let ey = py - pond.y
+            let far = (ex * ex + ey * ey) / (GRID_R * GRID_R)
+            if far >= 1.0 { continue }
+            let lift: f32 = 0.0
+            let ox: f32 = 0.0
+            let oy: f32 = 0.0
+            for k in 0..n {
+                let (rx, ry, radius, strength) = live[k]
+                let qx = px - rx
+                let qy = py - ry
+                let dist = std.f32.sqrt(qx * qx + qy * qy) + 0.001
+                let off = (dist - radius) / 17.0
+                let u = 1.0 - off * off
+                if u <= 0.0 { continue }
+                let e = u * u * strength
+                lift += e
+                ox += qx / dist * e
+                oy += qy / dist * e
+            }
+            lift = clamp01(lift)
+            let tone = smooth((1.0 - far) * 1.6) * (0.16 + 0.84 * lift) * gain
+            if tone < 0.02 { continue }
+            let half = 0.55 + 0.35 * lift
+            let cx = px + ox * 3.4
+            let cy = py + oy * 3.4
+            // Tinta opaca ya mezclada: la GPU mezcla en lineal y con alfa no se veria igual en los cuatro temas
+            c.line(ui.canvas.Pt.new(cx - half, cy), ui.canvas.Pt.new(cx + half, cy), ui.canvas.StrokeStyle { width: half * 2.0, ink: inks[(clamp01(tone * 2.0) * 32.0).to_u64()] })
+        }
+    }
+}
+
+/// Primer hijo de la ventana: el texto queda siempre por encima.
+priv fn draw_wave(s: State, p: Palette, mut v: ui.View<Msg>) {
+    if !s.pond.on || s.view != VIEW_FILES { return }
+    let inks: [ui.Color; 33] = [p.bg; 33]
+    for i in 1..33u64 { inks[i] = ui.Color.mix_srgb(p.bg, p.fg, i.to_f32() / 64.0) }
+    let fade = if s.pond.off_ns == 0u64 { 1.0 } else { 1.0 - smooth(progress(s.pond.off_ns, WAVE_FADE_NS, s.fx_now)) }
+    let gain = fade * if is_light(s.theme) { 0.34 } else { 0.38 }
+    v.canvas("wave", v.vp(), { mut c, _t => draw_dots(mut c, s.pond, s.fx_now, inks, gain) })
+}
+
+/// Lo que se arrastra. `fold` 0..1 la recoge hasta dejar solo el icono.
+priv fn draw_pill(label: str, symbol: str, count: u64, x: f32, y: f32, fold: f32, alpha: f32, p: Palette, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    let name = fit_name(label, PILL_NAME_W, font, mut v)
+    let name_w = v.measure_text(name, font)
+    let badge_w: f32 = if count > 1u64 { 32.0 } else { 0.0 }
+    let full = 46.0 + name_w + badge_w
+    // Sin sitio a la derecha, pasa al otro lado del puntero
+    let left = if fold == 0.0 && x + full > v.width() { x - 24.0 - full } else { x }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card = v.style(ui.Style {
+        bg: .Some(p.float),
+        border_w: 1.0,
+        border: .Some(p.line_2),
+        radius: 9.0,
+        pad: ui.Insets { left: 9.0 - 3.0 * fold },
+        shadow_blur: 18.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.30,
+        opacity: alpha,
+        clip_children: true,
+    })
+    v.col("drag_pill", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top: y }, style: layer }) { mut v =>
+        v.row("card", ui.Box { w: .Fixed(full + (28.0 - full) * fold), h: .Fixed(32.0 - 4.0 * fold), align: .Center, gap: 8.0, style: card }) { mut v =>
+            glyph("ico", symbol, 16.0, 14.0, p.accent, mut v)
+            if fold < 0.85 { v.text_box("name", name, .Fixed(name_w + 2.0), .Hug, v.style(ui.Style { font, color: .Some(p.fg) })) }
+            if count > 1u64 && fold < 0.1 {
+                let badge = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center), color: .Some(p.accent), bg: .Some(ui.Color.mix_srgb(p.float, p.accent, 0.18)), radius: 9.0, pad: ui.Insets.zero() })
+                v.text_box("count", "${count}", .Fixed(24.0), .Fixed(18.0), badge)
+            }
+        }
+    }
+}
+
+/// Pildora y aterrizaje, por encima de todo y sin recibir clics.
+priv fn draw_drag(s: State, p: Palette, mut v: ui.View<Msg>) {
+    if s.drag is .Some(d) {
+        draw_pill(d.label, d.symbol, d.paths.len(), d.x + 12.0, d.y + 8.0, 0.0, 1.0, p, mut v)
+        return
+    }
+    let .Some(l) = s.landing else { return }
+    let t = progress(l.t0, LAND_NS, s.fx_now)
+    let settle = clamp01((t - 0.52) / 0.48)
+    if settle > 0.0 {
+        let above = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.canvas_styled("land_ring", ui.Size { w: 1.0, h: 1.0 }, above, { mut c, _t =>
+            let ink = p.accent.with_alpha(0.45 * (1.0 - settle))
+            c.arc(ui.canvas.Pt.new(l.to_x, l.to_y), 10.0 + 9.0 * ease_out(settle), 0.0, 2.0 * std.f32.PI, ui.canvas.StrokeStyle { width: 1.2, ink })
+        })
+    }
+    let gone = smooth((t - 0.44) / 0.24)
+    if gone >= 1.0 { return }
+    let e = ease_out(t / 0.72)
+    let x = l.x + (l.to_x - 14.0 - l.x) * e
+    let y = l.y + (l.to_y - 14.0 - l.y) * e
+    // El primer fotograma ya viaja: `fold` nunca vale 0 y la pildora no salta de lado
+    draw_pill(l.label, l.symbol, l.count, x, y, 0.001 + 0.999 * ease_out(t / 0.42), 1.0 - gone, p, mut v)
+}

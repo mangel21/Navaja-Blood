@@ -4,11 +4,16 @@
 /// el nucleo testable de forma 100 % determinista sobre `MemFs`.
 Package {
     name: "navaja"
-    version: "1.1.0"
+    version: "1.2.0"
     src: "src"
     entry: "navaja.main"
-    caps: [.Env, .Fs, .Scheduler, .Stdio]
-    test_caps: [.Env, .Fs, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    windows: Windows {
+        icon: "src/navaja.ico"
+        product: "Navaja (Blood)"
+        description: "CLI nativa de Navaja para explorar, inspeccionar y convertir archivos en local"
+    }
     ffi: Ffi {
         symbols: ["navaja_fs_*"]
         windows: Link {
@@ -17,8 +22,14 @@ Package {
         }
     }
     deps: [
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
         Dep { name: "image", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "md", source: .Blood }
         Dep { name: "pdf", source: .Blood }
+        Dep { name: "svg", source: .Blood }
         Dep { name: "zip", source: .Blood }
     ]
 }

@@ -7,7 +7,7 @@ description: Ultra-fast local CLI toolkit in Blood (single-pass Win32 FindFirstF
 
 Use `navaja-blood` when an agent needs blazing-fast local folder inspection (without hydrating OneDrive `CLOUD_ONLY` files), parallel file search, exact BLAKE3 duplicate detection, dry-run file moves, or pure-native image, PDF, table, document and ZIP transformations.
 
-Pass `--json` anywhere on any command, including between a subcommand and its arguments. Read one JSON value from stdout. On failure it is `{"ok":false,"error":"..."}`. Check the exit code before reading results. Lists, searches, formats, file info and batch operations return arrays. Hashes, maps, duplicate reports and document operations return objects. Pages are one-based integers.
+Pass `--json` anywhere on any command, including between a subcommand and its arguments. Read one JSON value from stdout. On failure it is `{"ok":false,"error":"..."}`. For conversion errors, the same object includes `items` with each input, output and outcome. Check the exit code and retry only failed items. Lists, searches, formats, file info and batch operations return arrays. Hashes, maps, duplicate reports and document operations return objects. Pages are one-based integers.
 
 Exit code `0` = success, `1` = runtime error, `2` = invalid usage.
 
@@ -41,12 +41,18 @@ navaja-blood mover "a.pdf" "b.pdf" -d "C:\Archivo" --json
 navaja-blood renombrar "foto.png" "portada.png" --simular --json
 navaja-blood papelera "copia.txt" --simular --json
 
-# Native parallel image batch conversion (jpg, png, webp, bmp, qoi, gif)
+# Native parallel image batch conversion (jpg, png, webp, bmp, qoi, gif, tiff, tga, pdf)
 navaja-blood convertir "foto1.png" "foto2.png" -a jpg -o "C:\Salida" --calidad 85
+
+# Native stdio MCP server (exposes navaja_mapa, navaja_buscar, navaja_duplicados, navaja_info, navaja_hash, navaja_pdf_info, navaja_convertir, navaja_mover)
+navaja-blood mcp
 
 # EXIF orientation, crop (x,y,width,height), horizontal/vertical flips, clockwise rotation, resize.
 # Coordinates start at zero. A zero width or height disables cropping. Angles: 0, 90, 180, 270.
 navaja-blood convertir foto.png -a png --recortar 0,0,320,240 --voltear-h --rotar 90 --max-lado 200 -o salida --json
+
+# Convert multiple tables to one target format. JSONL input expects one object per nonempty line.
+navaja-blood --json convertir "medidas.csv" "registro.jsonl" -a tsv -o "salida"
 
 # Tables between csv, json, tsv, md and html; Markdown -> HTML; HTML -> plain text
 navaja-blood datos "notas.csv" -a json -o "notas.json"

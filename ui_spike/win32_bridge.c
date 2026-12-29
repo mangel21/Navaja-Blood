@@ -29,6 +29,7 @@
 #define MAX_PATH_UTF8 2048
 #define WM_NAVAJA_TRAY (WM_APP + 42)
 #define WM_NAVAJA_RESTORE (WM_APP + 43)
+#define WM_NAVAJA_WAKE (WM_APP + 44)
 #define NAVAJA_CLOUD_ONLY (0x00001000u | 0x00040000u | 0x00400000u)
 
 static HWND g_hwnd = NULL;
@@ -109,6 +110,17 @@ static void restore_window_ui(HWND hwnd) {
     g_hidden_in_tray = 0;
     ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(hwnd);
+}
+
+/* Despierta el bucle MsgWaitForMultipleObjectsEx desde hilos de fondo (video, audio, iconos). */
+static void wake_ui(void) {
+    HWND h = g_hwnd;
+    if (h && IsWindow(h)) PostMessageW(h, WM_NAVAJA_WAKE, 0, 0);
+}
+
+/* Lo mismo para los hilos de Blood: el del Mapa de espacio avisa asi de que ha publicado. */
+void navaja_win32_wake_ui(void) {
+    wake_ui();
 }
 
 static BOOL CALLBACK find_thread_window_cb(HWND hwnd, LPARAM lparam) {
@@ -206,6 +218,20 @@ static LRESULT CALLBACK navaja_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
     if (msg == WM_NAVAJA_RESTORE) {
         restore_window_ui(hwnd);
         return 0;
+    }
+    if (msg == WM_NAVAJA_WAKE) {
+        return 0;
+    }
+    if (msg == WM_GETMINMAXINFO && !g_fullscreen) {
+        LRESULT res = g_orig_proc ? CallWindowProcW(g_orig_proc, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+        MINMAXINFO *mm = (MINMAXINFO *)lp;
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi < 96u) dpi = 96u;
+        LONG min_w = (LONG)((640u * dpi) / 96u);
+        LONG min_h = (LONG)((480u * dpi) / 96u);
+        if (mm->ptMinTrackSize.x < min_w) mm->ptMinTrackSize.x = min_w;
+        if (mm->ptMinTrackSize.y < min_h) mm->ptMinTrackSize.y = min_h;
+        return res;
     }
     if (msg == WM_DESTROY) {
         tray_remove();
@@ -1257,6 +1283,7 @@ static void audio_play_loop(AudioSession *a, PcmReader *p, WasapiOut *o) {
             wasapi_pause(o);
             audio_clock_set(a, base + wasapi_played_100ns(o), 0);
             InterlockedExchange(&a->eof, 1);
+            wake_ui();
         } else if (pend_n > 0 || src_eof) {
             WaitForSingleObject(a->wake_ev, 10);
         }
@@ -1276,6 +1303,7 @@ static DWORD WINAPI audio_thread(LPVOID param) {
             InterlockedExchange64(&a->duration_ms, p.duration / 10000LL);
             if (!a->stop && wasapi_open(&o, &p)) {
                 InterlockedExchange(&a->state, AUDIO_READY);
+                wake_ui();
                 audio_play_loop(a, &p, &o);
             }
         }
@@ -1284,6 +1312,7 @@ static DWORD WINAPI audio_thread(LPVOID param) {
         MFShutdown();
     }
     InterlockedExchange(&a->state, AUDIO_FAILED);
+    wake_ui();
     if (SUCCEEDED(co_hr)) CoUninitialize();
     audio_release(a);
     InterlockedDecrement(&g_media_threads);
@@ -1325,6 +1354,7 @@ static DWORD WINAPI audio_peaks_thread(LPVOID param) {
                         got += (size_t)n;
                     }
                     InterlockedExchange(&a->peaks_ready, i + 1);
+                    if ((i & 7) == 7) wake_ui();
                 }
             } else {
                 while (!a->stop) {
@@ -1346,7 +1376,10 @@ static DWORD WINAPI audio_peaks_thread(LPVOID param) {
                     }
                 }
             }
-            if (!a->stop) InterlockedExchange(&a->peaks_ready, AUDIO_PEAKS);
+            if (!a->stop) {
+                InterlockedExchange(&a->peaks_ready, AUDIO_PEAKS);
+                wake_ui();
+            }
         }
         pcm_close(&p);
         MFShutdown();
@@ -1581,6 +1614,7 @@ static void publish_rgba_frame(VideoSession *s, const uint8_t *rgba, uint32_t w,
         if (non_blank) g_vid_non_blank = 1;
     }
     LeaveCriticalSection(&g_media_lock);
+    wake_ui();
 }
 
 /* Reloj del hilo de video: sigue al audio y, si no hay, avanza con QPC desde el ultimo ancla. */
@@ -1668,9 +1702,14 @@ static void session_wait_after_end(VideoSession *s, LONG gen) {
         int sounding = a && audio_drives_clock(a);
         if (a) audio_release(a);
         if (!sounding) {
+            int notify = 0;
             EnterCriticalSection(&g_media_lock);
-            if (g_active_session == s && s->seek_gen == gen) g_vid_eof = 1;
+            if (g_active_session == s && s->seek_gen == gen && !g_vid_eof) {
+                g_vid_eof = 1;
+                notify = 1;
+            }
             LeaveCriticalSection(&g_media_lock);
+            if (notify) wake_ui();
         }
         WaitForSingleObject(s->wake_ev, 100);
     }
@@ -2189,6 +2228,7 @@ static void run_ffmpeg_fallback_loop(VideoSession *s) {
         EnterCriticalSection(&g_media_lock);
         if (g_active_session == s) g_vid_eof = 1;
         LeaveCriticalSection(&g_media_lock);
+        wake_ui();
         return;
     }
     uint32_t out_w = s->max_w, out_h = s->max_h;
@@ -2800,9 +2840,11 @@ static void pdf_shutdown(void) {
 }
 
 static void icon_shutdown(void);
+static void watch_shutdown(void);
 
 /* Al salir (ventana ya cerrada): cierra todo y da un margen acotado a los hilos para soltar MF/WASAPI. */
 int32_t navaja_win32_media_shutdown(void) {
+    watch_shutdown();
     icon_shutdown();
     pdf_shutdown();
     navaja_win32_video_close();
@@ -2927,6 +2969,13 @@ static int shell_path(const uint8_t *path_utf8, size_t len, wchar_t *out, DWORD 
     if (!copy_utf8_path(path_utf8, len, raw, 2048)) return 0;
     DWORD n = GetFullPathNameW(raw, cap, out, NULL);
     return n > 0 && n < cap;
+}
+
+/* 1 si en ese punto del area cliente (pixeles) se ve esta ventana, barra de titulo incluida, y no otra encima. */
+int32_t navaja_win32_is_ours_at(int32_t x, int32_t y) {
+    POINT pt = {x, y};
+    if (!g_hwnd || !ClientToScreen(g_hwnd, &pt)) return 1;
+    return GetAncestor(WindowFromPoint(pt), GA_ROOT) == g_hwnd;
 }
 
 /* `paths` lleva `count` rutas UTF-8 separadas por un byte 0. Bloquea hasta soltar o cancelar.
@@ -3071,6 +3120,7 @@ static DWORD WINAPI icon_worker(LPVOID param) {
                 slot->state = ok ? ICON_READY : ICON_FAILED;
             }
             LeaveCriticalSection(&g_lock);
+            wake_ui();
             free(path);
             continue;
         }
@@ -3131,4 +3181,119 @@ static void icon_shutdown(void) {
     WaitForSingleObject(g_icon_thread, 1000);
     CloseHandle(g_icon_thread);
     g_icon_thread = NULL;
+}
+
+/* Muestra un aviso grafico nativo si D3D12 no pudo abrir la ventana (en SUBSYSTEM:WINDOWS no hay consola). */
+int32_t navaja_win32_alert_error(const uint8_t *msg_utf8, size_t len) {
+    wchar_t wmsg[1024];
+    if (!msg_utf8 || len == 0) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)msg_utf8, (int)len, wmsg, 1023);
+    if (n <= 0) return 0;
+    wmsg[n] = L'\0';
+    MessageBoxW(NULL, wmsg, L"Navaja (Blood)", MB_OK | MB_ICONERROR);
+    return 1;
+}
+
+/* =========================================================================
+ * Vigilancia de carpeta activa en Explorador (0 % CPU en reposo)
+ * ========================================================================= */
+
+static wchar_t g_watch_dir[2048];
+static volatile LONG g_watch_dirty = 0;
+static volatile LONG g_watch_stop = 0;
+static HANDLE g_watch_retarget = NULL;
+static HANDLE g_watch_thread = NULL;
+
+static DWORD WINAPI watch_worker(LPVOID param) {
+    (void)param;
+    wchar_t active[2048];
+    active[0] = L'\0';
+    HANDLE hchg = INVALID_HANDLE_VALUE;
+
+    while (!g_watch_stop) {
+        wchar_t want[2048];
+        EnterCriticalSection(&g_lock);
+        lstrcpynW(want, g_watch_dir, 2048);
+        LeaveCriticalSection(&g_lock);
+
+        if (wcscmp(want, active) != 0) {
+            if (hchg != INVALID_HANDLE_VALUE) {
+                FindCloseChangeNotification(hchg);
+                hchg = INVALID_HANDLE_VALUE;
+            }
+            lstrcpynW(active, want, 2048);
+            if (active[0] != L'\0') {
+                hchg = FindFirstChangeNotificationW(
+                    active,
+                    FALSE,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                    FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE
+                );
+            }
+        }
+
+        if (hchg == INVALID_HANDLE_VALUE) {
+            WaitForSingleObject(g_watch_retarget, INFINITE);
+            continue;
+        }
+
+        HANDLE handles[2] = { g_watch_retarget, hchg };
+        DWORD w = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        if (w == WAIT_OBJECT_0 + 1) {
+            /* Agrupar rafagas de cambios durante 150 ms antes de refrescar la lista. */
+            Sleep(150);
+            if (!g_watch_stop) {
+                InterlockedExchange(&g_watch_dirty, 1);
+                wake_ui();
+                if (!FindNextChangeNotification(hchg)) {
+                    FindCloseChangeNotification(hchg);
+                    hchg = INVALID_HANDLE_VALUE;
+                }
+            }
+        }
+    }
+    if (hchg != INVALID_HANDLE_VALUE) FindCloseChangeNotification(hchg);
+    return 0;
+}
+
+int32_t navaja_win32_watch_dir(const uint8_t *dir_utf8, size_t len) {
+    ensure_lock();
+    wchar_t next[2048];
+    next[0] = L'\0';
+    if (dir_utf8 && len > 0) {
+        if (!copy_utf8_path(dir_utf8, len, next, 2048)) next[0] = L'\0';
+    }
+    EnterCriticalSection(&g_lock);
+    int same = (wcscmp(g_watch_dir, next) == 0);
+    if (!same) {
+        lstrcpynW(g_watch_dir, next, 2048);
+        InterlockedExchange(&g_watch_dirty, 0);
+    }
+    if (!g_watch_thread && next[0] != L'\0') {
+        g_watch_stop = 0;
+        g_watch_retarget = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (g_watch_retarget) {
+            g_watch_thread = CreateThread(NULL, 0, watch_worker, NULL, 0, NULL);
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    if (!same && g_watch_retarget) SetEvent(g_watch_retarget);
+    return 1;
+}
+
+int32_t navaja_win32_take_watch_dirty(void) {
+    return (int32_t)InterlockedExchange(&g_watch_dirty, 0);
+}
+
+static void watch_shutdown(void) {
+    if (!g_watch_thread) return;
+    InterlockedExchange(&g_watch_stop, 1);
+    if (g_watch_retarget) SetEvent(g_watch_retarget);
+    WaitForSingleObject(g_watch_thread, 1000);
+    CloseHandle(g_watch_thread);
+    g_watch_thread = NULL;
+    if (g_watch_retarget) {
+        CloseHandle(g_watch_retarget);
+        g_watch_retarget = NULL;
+    }
 }

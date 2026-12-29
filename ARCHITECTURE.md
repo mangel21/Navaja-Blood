@@ -1,6 +1,6 @@
-# Arquitectura de Navaja-Blood (v1.0)
+# Arquitectura de Navaja-Blood (v1.2)
 
-**Navaja-Blood** es una implementación nativa en **Blood (`v0.0.25`)** sobre **Direct3D 12 + DirectWrite** (cero WebView2, cero navegador Chromium embebido, cero DLLs externas de terceros).
+**Navaja-Blood** es una implementación nativa en **Blood (`v0.0.26`)** sobre **Direct3D 12 + DirectWrite** (cero WebView2, cero navegador Chromium embebido, cero DLLs externas de terceros; el ZIP portable incluye `vcruntime140.dll` junto a los binarios y se audita con `scripts/audit-imports.ps1`).
 
 ## Principios de diseño
 
@@ -22,10 +22,13 @@
 | `src/registry.blood` | Familias de archivo (`Kind`), `ext_of`, `kind_of`, `viewer_kind`, `parse_pages` y pruebas de propiedades (`std.Tape`). |
 | `src/jobs.blood` | `human_size`, `size_change` y reserva atómica `unique_path`. |
 | `src/explorer.blood` | Listado, orden natural, búsqueda recursiva paralela (`par_map_dynamic`), renombrado en lote atómico, deshacer seguro y operaciones sobre `std.sys.Fs`. |
-| `src/image_engine.blood` | Conversión paralela en 6 formatos (`pkg/image`) y orientación EXIF pura en Blood (1..8). |
-| `src/pdf_engine.blood` | Motor PDF puro (`pkg/pdf`): `pdf_info`, `pdf_merge`, `pdf_extract`. |
-| `src/convert_engine.blood` | Motor puro de datos (`CSV ⇄ JSON ⇄ TSV ⇄ Markdown ⇄ HTML`), documentos (`MD → HTML`, `HTML → TXT`) y `ZIP` con protección *anti zip-slip*. |
-| `src/agent.blood` + `src/win32_fs.c` | Toolkit para agentes (`mapa`, `duplicados` BLAKE3, `mover --simular`) en un pase Win32 con guardia OneDrive `CLOUD_ONLY`. |
-| `src/main.blood` | CLI nativa `navaja-blood.exe`. |
-| `ui_spike/main.blood` + `ui_spike/win32_bridge.c` | App GPU Direct3D 12 + DirectWrite (`navaja-blood-ui.exe`) y pruebas deterministas sobre `ui.Scene` + `FakeShell`. |
+| `src/image_engine.blood` | Conversión paralela en 8 formatos (`pkg/image`: JPG/PNG/WebP/BMP/QOI/GIF/TIFF/TGA) + lectura/rasterizado **SVG** (`pkg/svg`) + Foto → PDF (`/DCTDecode` passthrough), lectura rápida de dimensiones (`image.probe`/`svg.probe_svg_viewport`), IDCT escalado (`jpeg_decode_with`) y orientación EXIF pura (`@overflow(wrap)`). |
+| `src/pdf_engine.blood` | Motor PDF puro (`pkg/pdf`): `pdf_info` (incluidos PDFs con `/DCTDecode`), `pdf_merge`, `pdf_extract`. |
+| `src/convert_engine.blood` | Motor puro de datos (`CSV ⇄ JSON ⇄ TSV ⇄ Markdown ⇄ HTML` con `pkg/csv` SIMD y ruta streaming directa CSV→JSON), documentos (`MD → HTML` vía `pkg/md` CommonMark/GFM SIMD seguro, `HTML → TXT`) y `ZIP` con protección *anti zip-slip*. |
+| `src/agent.blood` + `src/win32_fs.c` | Toolkit para agentes (`mapa`, `duplicados` y `hash` con BLAKE3 en streaming de 256 KiB, `mover --simular`) en un pase Win32 con guardia OneDrive `CLOUD_ONLY`. |
+| `src/mcp_server.blood` | Servidor MCP nativo por stdio (`navaja-blood mcp`) sobre `pkg/mcp` y `pkg/mcp.stdio` (8 herramientas tipadas). |
+| `src/space.blood` | Mapa de espacio: árbol de tamaños (local y solo en OneDrive), sectores de los tres anillos, acierto polar y zoom. Sin interfaz ni hilos. `ui_spike/space_scan.blood` lo llena desde otro hilo y `ui_spike/views_space.blood` lo dibuja. |
+| `src/places.blood` | Lugares, recientes, vistas fijadas por carpeta y ranking `Ctrl+P` con `pkg/fuzzy`. |
+| `src/main.blood` | CLI nativa `navaja-blood.exe` (con icono y `VERSIONINFO`). |
+| `ui_spike/` (`main`, `theme`, `styles`, `views_*`, `main_tests`, `win32_bridge.c`) | App GPU Direct3D 12 + DirectWrite (`navaja-blood-ui.exe`) separada por vistas (`views_chrome`, `views_files`, `views_convert`, `views_pdf`, `views_viewer`, `views_overlays`) con tipografía sans-serif `Segoe UI Variable`, `replace_image`, reposo real (0 % CPU en bandeja + `PostMessageW`), vigilancia automática de carpetas, `WM_GETMINMAXINFO` y 85 pruebas deterministas sobre `ui.Scene` + `FakeShell`. |
 | `scripts/instalar.ps1` | Instalador portable sin administrador (`PATH`, accesos directos, menú contextual e Inicio rápido opcional). |

@@ -3,5 +3,5 @@
 ///   - `ui_spike`: app de escritorio nativa GPU (Direct3D 12 + DirectWrite + ui.desktop)
 Workspace {
     members: [".", "ui_spike"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
 }

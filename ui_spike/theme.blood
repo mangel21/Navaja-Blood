@@ -1,0 +1,206 @@
+/// Paleta, constantes de diseno, objetivos de conversion y tablas de atajos de Navaja-Blood.
+namespace navaja.ui_spike
+
+// ---------------------------------------------------------------------------
+// Paleta y 4 temas oficiales de DESIGN.md (Negro, Grafito, Claro, Crema)
+// ---------------------------------------------------------------------------
+
+priv const THEME_NEGRO: u64 = 0u64
+priv const THEME_GRAFITO: u64 = 1u64
+priv const THEME_CLARO: u64 = 2u64
+priv const THEME_CREMA: u64 = 3u64
+const THEME_NAMES: [str; 4] = ["Negro", "Grafito", "Claro", "Crema"]
+/// Barra de titulo de Windows 11 para cada tema: el mismo tono que la barra superior y la lateral.
+const CAPTION_RGB: [u32; 4] = [0x0c0b0au32, 0x17191cu32, 0xf7f7f5u32, 0xf4efe1u32]
+/// Color de cada familia (en el orden de `ALL_KINDS`) sobre fondo oscuro y claro.
+const FAMILY_DARK: [u32; 7] = [0xd48fabu32, 0xa99bd4u32, 0x7fb8a4u32, 0xd68f83u32, 0x8ba8d6u32, 0x8fbb98u32, 0xbcb77cu32]
+const FAMILY_LIGHT: [u32; 7] = [0xc2477cu32, 0x7257c9u32, 0x2f8a6fu32, 0xc2493au32, 0x3b6fd0u32, 0x2f8a4au32, 0x7a8a1cu32]
+
+priv fn is_light(theme: u64) -> bool { theme == THEME_CLARO || theme == THEME_CREMA }
+
+/// Papel calido, tinta hueso y un unico acento ambar, reservado a la accion principal y a lo activo.
+priv struct Palette {
+    bg: ui.Color
+    rail: ui.Color
+    raise: ui.Color
+    raise_2: ui.Color
+    float: ui.Color
+    line: ui.Color
+    line_2: ui.Color
+    fg: ui.Color
+    fg_2: ui.Color
+    fg_3: ui.Color
+    accent: ui.Color
+    accent_ink: ui.Color
+    ok: ui.Color
+    err: ui.Color
+}
+
+priv fn palette_for(theme: u64) -> Palette {
+    if theme == THEME_GRAFITO {
+        return Palette {
+            bg: ui.Color.from_rgb(0x1b1d20u32, 1.0),
+            rail: ui.Color.from_rgb(0x17191cu32, 1.0),
+            raise: ui.Color.from_rgb(0x26292du32, 1.0),
+            raise_2: ui.Color.from_rgb(0x31353au32, 1.0),
+            float: ui.Color.from_rgb(0x202326u32, 1.0),
+            line: ui.Color.from_rgb(0x282b2fu32, 1.0),
+            line_2: ui.Color.from_rgb(0x434850u32, 1.0),
+            fg: ui.Color.from_rgb(0xe2e5e9u32, 1.0),
+            fg_2: ui.Color.from_rgb(0xb0b6beu32, 1.0),
+            fg_3: ui.Color.from_rgb(0x929aa4u32, 1.0),
+            accent: ui.Color.from_rgb(0xe3b56fu32, 1.0),
+            accent_ink: ui.Color.from_rgb(0x1b1509u32, 1.0),
+            ok: ui.Color.from_rgb(0x86bd92u32, 1.0),
+            err: ui.Color.from_rgb(0xf0928au32, 1.0),
+        }
+    }
+    if theme == THEME_CLARO {
+        return Palette {
+            bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+            rail: ui.Color.from_rgb(0xf7f7f5u32, 1.0),
+            raise: ui.Color.from_rgb(0xf1f1eeu32, 1.0),
+            raise_2: ui.Color.from_rgb(0xe7e7e3u32, 1.0),
+            float: ui.Color.from_rgb(0xffffffu32, 1.0),
+            line: ui.Color.from_rgb(0xececeau32, 1.0),
+            line_2: ui.Color.from_rgb(0xd2d2cdu32, 1.0),
+            fg: ui.Color.from_rgb(0x1f1e1cu32, 1.0),
+            fg_2: ui.Color.from_rgb(0x4a4844u32, 1.0),
+            fg_3: ui.Color.from_rgb(0x6b6862u32, 1.0),
+            accent: ui.Color.from_rgb(0x8d5a10u32, 1.0),
+            accent_ink: ui.Color.from_rgb(0xffffffu32, 1.0),
+            ok: ui.Color.from_rgb(0x1f7040u32, 1.0),
+            err: ui.Color.from_rgb(0xb93328u32, 1.0),
+        }
+    }
+    if theme == THEME_CREMA {
+        return Palette {
+            bg: ui.Color.from_rgb(0xfbf7ecu32, 1.0),
+            rail: ui.Color.from_rgb(0xf4efe1u32, 1.0),
+            raise: ui.Color.from_rgb(0xefe8d7u32, 1.0),
+            raise_2: ui.Color.from_rgb(0xe5dcc6u32, 1.0),
+            float: ui.Color.from_rgb(0xfdfaf2u32, 1.0),
+            line: ui.Color.from_rgb(0xe9e1ceu32, 1.0),
+            line_2: ui.Color.from_rgb(0xcfc6afu32, 1.0),
+            fg: ui.Color.from_rgb(0x1f1c17u32, 1.0),
+            fg_2: ui.Color.from_rgb(0x4a4539u32, 1.0),
+            fg_3: ui.Color.from_rgb(0x686150u32, 1.0),
+            accent: ui.Color.from_rgb(0x865410u32, 1.0),
+            accent_ink: ui.Color.from_rgb(0xfffaf0u32, 1.0),
+            ok: ui.Color.from_rgb(0x566a10u32, 1.0),
+            err: ui.Color.from_rgb(0xa8352bu32, 1.0),
+        }
+    }
+    Palette {
+        bg: ui.Color.from_rgb(0x100f0eu32, 1.0),
+        rail: ui.Color.from_rgb(0x0c0b0au32, 1.0),
+        raise: ui.Color.from_rgb(0x1c1a18u32, 1.0),
+        raise_2: ui.Color.from_rgb(0x272421u32, 1.0),
+        float: ui.Color.from_rgb(0x161513u32, 1.0),
+        line: ui.Color.from_rgb(0x1f1d1bu32, 1.0),
+        line_2: ui.Color.from_rgb(0x38352fu32, 1.0),
+        fg: ui.Color.from_rgb(0xedeae1u32, 1.0),
+        fg_2: ui.Color.from_rgb(0xb4b0a8u32, 1.0),
+        fg_3: ui.Color.from_rgb(0x8d8981u32, 1.0),
+        accent: ui.Color.from_rgb(0xe5b567u32, 1.0),
+        accent_ink: ui.Color.from_rgb(0x1a1408u32, 1.0),
+        ok: ui.Color.from_rgb(0x86bd92u32, 1.0),
+        err: ui.Color.from_rgb(0xf08a7du32, 1.0),
+    }
+}
+
+const TARGETS: [str; 15] = ["jpg", "png", "webp", "bmp", "qoi", "gif", "tiff", "tga", "pdf", "csv", "json", "tsv", "md", "html", "txt"]
+const TARGET_LABELS: [str; 15] = ["JPG", "PNG", "WEBP", "BMP", "QOI", "GIF", "TIFF", "TGA", "PDF", "CSV", "JSON", "TSV", "MD", "HTML", "TXT"]
+/// Los primeros destinos son de imagen; el resto, de datos y documentos.
+priv const IMAGE_TARGETS: u64 = 9u64
+const QUALITIES: [u32; 3] = [70u32, 85u32, 95u32]
+const QUALITY_LABELS: [str; 3] = ["70%", "85%", "95%"]
+const MAX_SIDES: [u32; 3] = [0u32, 1920u32, 1280u32]
+const MAX_SIDE_LABELS: [str; 3] = ["Original", "1920 px", "1280 px"]
+
+priv const VIEW_FILES: u64 = 0u64
+priv const VIEW_CONVERT: u64 = 1u64
+priv const VIEW_PDF: u64 = 2u64
+priv const VIEW_VIEWER: u64 = 3u64
+priv const VIEW_SETTINGS: u64 = 4u64
+/// Altura fija de la barra superior reservada desde el primer fotograma (34 px logicos).
+pub const TOPBAR_H: f32 = 34.0
+priv const FILE_ROW_H: f32 = 38.0
+priv const VLIST_WINDOW_ROWS: u64 = 36u64
+/// Todo lo que no es lista en Archivos: barras, margenes y el aviso inferior.
+priv const FILES_CHROME_H: f32 = 220.0
+/// Con menos ancho, la busqueda pasa a su propia linea y se ocultan tipo y fecha.
+priv const NARROW_W: f32 = 1080.0
+priv const FILES_NARROW_EXTRA_H: f32 = 42.0
+priv const RAIL_W: f32 = 208.0
+priv const RAIL_SLIM_W: f32 = 62.0
+priv const INSPECTOR_W: f32 = 284.0
+priv const CENTER_PAD_X: f32 = 20.0
+/// Segoe UI Variable Display, para la marca y los titulos.
+priv const FACE_DISPLAY: u8 = ui.FACE_USER
+/// Lo que hay que mover el raton con el boton pulsado para que sea un arrastre y no un clic.
+priv const DRAG_SLOP: f32 = 6.0
+priv const ICON_PX: u64 = 48u64
+priv const GO_LIMIT: u64 = 12u64
+priv const BATCH_PREVIEW: u64 = 40u64
+priv const CLOSED_TABS_LIMIT: u64 = 20u64
+/// Nombres para `known_folder`, en su orden.
+const PLACE_NAMES: [str; 7] = ["Escritorio", "Descargas", "Documentos", "Imágenes", "Vídeos", "Música", "Inicio"]
+const SORT_NAMES: [str; 4] = ["Nombre", "Fecha", "Tamaño", "Tipo"]
+const SORT_KEYS: [navaja.SortKey; 4] = [navaja.SortKey.Name, navaja.SortKey.Date, navaja.SortKey.Size, navaja.SortKey.Type]
+const BATCH_TOKENS: [str; 6] = ["{nombre}", "{n}", "{n:03}", "{n+10}", "{carpeta}", "{ext}"]
+const HELP_FILES: [(str, str); 22] = [
+    ("Ctrl+P", "Ir a una carpeta"),
+    ("Intro · doble clic", "Abrir"),
+    ("Retroceso", "Subir una carpeta"),
+    ("↑ ↓ · Inicio · Fin", "Moverse por la lista"),
+    ("Ctrl+clic · Mayús+clic", "Sumar uno o un tramo"),
+    ("Ctrl+A · Esc", "Elegir todo o nada"),
+    ("Arrastrar el nombre", "Mover o sacar de Navaja"),
+    ("F2", "Renombrar (varios: en lote)"),
+    ("Ctrl+D", "Duplicar"),
+    ("Ctrl+E", "Ver qué ocupa espacio"),
+    ("Ctrl+Z", "Deshacer"),
+    ("Supr", "Enviar a la Papelera"),
+    ("F5", "Recargar"),
+    ("Ctrl+F", "Filtrar la carpeta"),
+    ("Ctrl+Mayús+F", "Buscar en subcarpetas"),
+    ("Ctrl+T · Ctrl+W", "Abrir o cerrar pestaña"),
+    ("Ctrl+Mayús+T", "Recuperar pestaña cerrada"),
+    ("Ctrl+1 · 2 · 3", "Archivos, Convertir, PDF"),
+    ("Ctrl+,", "Ajustes"),
+    ("F11", "Pantalla completa"),
+    ("F1", "Esta hoja"),
+    ("Esc", "Cerrar un panel"),
+]
+const HELP_VIEWER: [(str, str); 14] = [
+    ("P", "Fijar la ventana delante"),
+    ("← →", "Anterior y siguiente"),
+    ("+ − 0", "Zoom y ajustar"),
+    ("Rueda · doble clic", "Zoom y ajustar en fotos"),
+    ("R", "Girar la foto en pantalla"),
+    ("Supr", "Foto a la Papelera"),
+    ("Espacio", "Reproducir o pausar"),
+    ("← → en vídeo", "Saltar 5 segundos"),
+    ("Mayús+← → en audio", "Saltar 5 segundos"),
+    ("+ − · M", "Volumen y silencio"),
+    ("D", "Vinilo, CD o sencillo"),
+    ("AvPág · RePág", "Página del PDF"),
+    ("Ctrl+rueda", "Zoom en el PDF"),
+    ("T", "PDF en modo oscuro"),
+]
+/// Barras de la forma de onda (`AUDIO_PEAKS` en `win32_bridge.c`; un lienzo admite 256 trazos).
+priv const WAVE_BARS: u64 = 240u64
+priv const SKIP_MS: u64 = 5000u64
+/// Separacion minima entre saltos de audio seguidos.
+priv const SEEK_GAP_NS: u64 = 70_000_000u64
+priv const ZOOM_STEP: f32 = 1.25
+priv const ZOOM_MAX: f32 = 32.0
+/// Tope de una pagina de PDF dibujada (64 MB en RGBA); con mas zoom se amplia en la GPU.
+priv const PDF_MAX_PIXELS: f32 = 16_000_000.0
+priv const PDF_MAX_SIDE: f32 = 8192.0
+/// Pausa sin cambios de tamano antes de redibujar la pagina nitida.
+priv const PDF_SETTLE_NS: u64 = 120_000_000u64
+/// Rueda acumulada que pasa de pagina: un paso de raton, no cada roce del panel tactil.
+priv const PDF_WHEEL_STEP: f32 = 24.0
+

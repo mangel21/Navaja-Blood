@@ -30,7 +30,7 @@ jobs:
         run: |
           python -c "from pathlib import Path; bad = [str(p) for p in Path('.').rglob('*') if p.suffix in ('.blood', '.c') and b'\r\n' in p.read_bytes()]; assert not bad, f'CRLF found: {bad}'; print('LF OK')"
 
-      - name: Select Windows SDK <= 10.0.22621.0 for Blood v0.0.25 C verifier
+      - name: Select Windows SDK <= 10.0.22621.0 for Blood v0.0.26 C verifier
         shell: pwsh
         run: |
           $incRoot = "C:\Program Files (x86)\Windows Kits\10\Include"
@@ -50,10 +50,10 @@ jobs:
           }
           Write-Host "Active Windows SDKs: $((Get-ChildItem $incRoot -Directory | Select-Object -ExpandProperty Name) -join ', ')"
 
-      - name: Install Blood v0.0.25 toolchain
+      - name: Install Blood v0.0.26 toolchain
         shell: pwsh
         run: |
-          pwsh -File scripts/setup-blood-windows.ps1 -Version 0.0.25 -NoPathUpdate
+          pwsh -File scripts/setup-blood-windows.ps1 -Version 0.0.26 -NoPathUpdate
 
       - name: Fetch Blood packages and check, lint and test workspace
         shell: pwsh
@@ -85,6 +85,9 @@ jobs:
           blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test CLI on real files
+        run: python scripts/test_cli_diario.py
+
       - name: Verify PE SUBSYSTEM:WINDOWS (no console window)
         shell: pwsh
         run: |
@@ -98,6 +101,18 @@ jobs:
           Copy-Item ui_spike\navaja-blood-ui.exe dist\
           Copy-Item scripts\instalar.ps1, scripts\instalar.cmd dist\
           Copy-Item README.md, LICENSE, CHANGELOG.md dist\
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcrt = $null
+          if (Test-Path -LiteralPath $vswhere) {
+            $vcrt = & $vswhere -latest -products * -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' | Sort-Object -Descending | Select-Object -First 1
+          }
+          if (-not $vcrt -and (Test-Path -LiteralPath "C:\Windows\System32\vcruntime140.dll")) {
+            $vcrt = "C:\Windows\System32\vcruntime140.dll"
+          }
+          if (-not $vcrt) { throw "No se encontro vcruntime140.dll (x64) para el ZIP portable." }
+          Copy-Item -LiteralPath $vcrt -Destination dist\vcruntime140.dll -Force
+          pwsh -File scripts/audit-imports.ps1 -Path dist -AllowAppLocalVcruntime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path dist\* -DestinationPath Navaja-Blood-win64-portable.zip -Force
 
       - name: Upload portable artifact

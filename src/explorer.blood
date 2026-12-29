@@ -333,6 +333,17 @@ pub fn list_dir(dir: str, include_hidden: bool) -> Vec<ListedEntry> needs { std.
     dirs
 }
 
+/// Une carpeta y nombre con el separador que ya usa la carpeta.
+pub fn join_like(dir: str, name: str) -> str {
+    let bytes: [u8] = dir
+    let n = bytes.len()
+    if n > 0u64 && (bytes[n - 1u64] == '\\' || bytes[n - 1u64] == '/') { return "${dir}${name}" }
+    for i in 0..n {
+        if bytes[i] == '\\' { return "${dir}\\${name}" }
+    }
+    "${dir}/${name}"
+}
+
 /// Devuelve la carpeta padre de `path`, o el propio `path` si ya esta en la raiz.
 pub fn parent_dir_of(path: str) -> str {
     let bytes: [u8] = path

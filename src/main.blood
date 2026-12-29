@@ -1,12 +1,20 @@
 /// CLI de Navaja-Blood. Codigos: 0 correcto, 1 fallo de ejecucion, 2 uso incorrecto.
 namespace navaja
 
-priv const HELP: str = "Navaja-Blood v1.1\nUso: navaja-blood [--json] <orden> ...\n  formatos [familia]\n  paginas <especificacion> <total>\n  ls [ruta] [--ocultos] [--orden nombre|tamano|fecha] [--limite N] [--offset N] [--solo-local]\n  buscar <ruta> <consulta> [--ocultos] [--limite 500] [--ext pdf,csv] [--min-kb N] [--max-kb N] [--solo-local]\n  info <rutas...>\n  hash <archivo>\n  mapa [carpeta] [--top 15]\n  duplicados [carpeta] [--min-kb 1] [--limite 200]\n  mover <rutas...> -d <destino> [--simular] [--reemplazar]\n  renombrar <ruta> <nuevo_nombre> [--simular]\n  papelera <archivos...> [--simular]\n  convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif> [-o carpeta] [--calidad 85] [--max-lado 0] [--recortar x,y,w,h] [--voltear-h] [--voltear-v] [--rotar 0|90|180|270] [--reemplazar]\n  datos <entrada> -a <csv|json|tsv|md|html> [-o salida] [--reemplazar]\n  doc <entrada> -a <html|txt> [-o salida] [--reemplazar]\n  zip crear <rutas...> -o <salida.zip> [--reemplazar]\n  zip extraer <archivo.zip> [-o carpeta]\n  pdf info <archivo.pdf>\n  pdf unir <archivos...> -o <salida.pdf> [--reemplazar]\n  pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]\n  visor <ruta...>\n  reservar <ruta> [--reemplazar]\n  cambio <antes_bytes> <despues_bytes>\n"
+priv const HELP: str = "Navaja-Blood v1.2\nUso: navaja-blood [--json] <orden> ...\n  formatos [familia]\n  paginas <especificacion> <total>\n  ls [ruta] [--ocultos] [--orden nombre|tamano|fecha] [--limite N] [--offset N] [--solo-local]\n  buscar <ruta> <consulta> [--ocultos] [--limite 500] [--ext pdf,csv] [--min-kb N] [--max-kb N] [--solo-local]\n  info <rutas...>\n  hash <archivo>\n  mapa [carpeta] [--top 15]\n  duplicados [carpeta] [--min-kb 1] [--limite 200]\n  mover <rutas...> -d <destino> [--simular] [--reemplazar]\n  renombrar <ruta> <nuevo_nombre> [--simular]\n  papelera <archivos...> [--simular]\n  convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif|tiff|tga|pdf|csv|json|tsv|md|html|txt> [-o carpeta] [--calidad 85] [--max-lado 0] [--recortar x,y,w,h] [--voltear-h] [--voltear-v] [--rotar 0|90|180|270] [--reemplazar]\n  datos <entrada> -a <csv|json|tsv|md|html> [-o salida] [--reemplazar]\n  doc <entrada> -a <html|txt> [-o salida] [--reemplazar]\n  zip crear <rutas...> -o <salida.zip> [--reemplazar]\n  zip extraer <archivo.zip> [-o carpeta]\n  pdf info <archivo.pdf>\n  pdf unir <archivos...> -o <salida.pdf> [--reemplazar]\n  pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]\n  mcp\n  visor <ruta...>\n  reservar <ruta> [--reemplazar]\n  cambio <antes_bytes> <despues_bytes>\n"
 
 @derive(Show)
 priv struct CliError {
     msg: str
     code: u8 = 2
+    reported: bool = false
+}
+
+@derive(std.Json)
+priv struct BatchFailure {
+    ok: bool = false
+    error: str
+    items: Vec<ConvertOutcome>
 }
 
 @derive(std.Json)
@@ -84,7 +92,7 @@ priv fn parse_options(args: [str], json: bool) -> Options fails { CliError } {
             "--reemplazar" | "--overwrite" if transform || cmd == "mover" || cmd == "reservar" => opt.image_opts.overwrite = true
             "--ocultos" | "-a" if listing || search => opt.filters.include_hidden = true
             "--solo-local" | "--local-only" if listing || search => opt.filters.local_only = true
-            "--portable" if dupes || cmd == "mapa" => opt.portable = true
+            "--portable" if dupes || cmd == "mapa" || cmd == "mcp" => opt.portable = true
             "--voltear-h" | "--flip-h" if images => opt.image_opts.flip_h = true
             "--voltear-v" | "--flip-v" if images => opt.image_opts.flip_v = true
             _ => {
@@ -233,13 +241,13 @@ priv fn inspect_files(opt: Options) needs { FileOps, std.sys.Fs, std.sys.Stdio }
         if row.cloud_only {
             extra = " CLOUD_ONLY"
         } else if row.family == "image" {
-            let raw = std.sys.Fs.read(p)?
-            let (img, _) = try { decode_oriented(raw)? } catch {
+            let (w, h) = try { probe_oriented_dims(p)? } catch {
+                std.sys.IoError { kind, path: ep } => fail CliError { msg: "Error de E/S en ${ep}: ${kind}", code: 1 }
                 e => fail CliError { msg: "Imagen invalida o no compatible: ${p} (${e})", code: 1 }
             }
-            row.width = .Some(img.w)
-            row.height = .Some(img.h)
-            extra = " ${img.w}x${img.h}"
+            row.width = .Some(w)
+            row.height = .Some(h)
+            extra = " ${w}x${h}"
         } else if row.family == "pdf" {
             let pdf = try { pdf_info(p)? } catch { e => fail CliError { msg: format_pdf_engine_error(e), code: 1 } }
             row.pages = .Some(pdf.pages)
@@ -376,7 +384,7 @@ priv fn documents(opt: Options) needs { FileOps, std.sys.Fs, std.sys.Stdio } fai
     if opt.json { emit(std.json.encode(row))? } else { emit("OK  ${row.dst}  ${extra}${size_change(row.before, row.after)}")? }
 }
 
-priv fn parallel(opt: Options) needs { std.tasks.Tasks, FileOps, Win32FastFs, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
+priv fn parallel(opt: Options) needs { std.tasks.Tasks, FileOps, Win32FastFs, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
     let paths = opt.paths
     if opt.cmd == "buscar" {
         if paths.len() < 2 { fail CliError { msg: "Uso: buscar <ruta> <consulta>" } }
@@ -394,17 +402,22 @@ priv fn parallel(opt: Options) needs { std.tasks.Tasks, FileOps, Win32FastFs, st
                 if !opt.json { emit("ERR ${r.src}  ${r.error}")? }
             } else if !opt.json { emit("OK  ${r.dst}  ${size_change(r.before, r.after)}")? }
         }
-        if !error.is_empty() { fail CliError { msg: error, code: 1 } }
+        if !error.is_empty() {
+            if opt.json {
+                emit(std.json.encode(BatchFailure { error: error.clone(), items: move results }))?
+            }
+            fail CliError { msg: error, code: 1, reported: true }
+        }
         if opt.json { emit(std.json.encode(results))? }
         return
     }
     if paths.len() > 1 { fail CliError { msg: "Uso: ${opt.cmd} [carpeta]" } }
     let dir = if paths.is_empty() { "." } else { paths[0].clone() }
     if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail CliError { msg: "No es una carpeta: ${dir}", code: 1 } }
-    let t0 = std.perf.now_ns()
+    let t0 = std.sys.Clock.now()
     if opt.cmd == "mapa" {
         let r = if opt.portable { map_folder_par(dir, opt.top)? } else { map_folder_fast(dir, opt.top) }
-        r.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        r.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
         if opt.json { emit(std.json.encode(r))? } else {
             emit("${r.root}  [${r.files} archivos · ${r.dirs} carpetas · ${r.total_human} · nube ${r.cloud_only_files}]")?
             for b in r.by_kind { emit("  ${b.kind}: ${b.count} archivos (${b.human})")? }
@@ -412,7 +425,7 @@ priv fn parallel(opt: Options) needs { std.tasks.Tasks, FileOps, Win32FastFs, st
     } else {
         let min_bytes = opt.filters.min_bytes
         let r = if opt.portable { find_duplicates_par(dir, min_bytes, opt.limit)? } else { find_duplicates_fast(dir, min_bytes, opt.limit) }
-        r.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        r.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
         if opt.json { emit(std.json.encode(r))? } else {
             emit("${r.total_groups} grupo(s) · ${r.total_wasted_human} recuperables · ${r.scanned_files} archivos (nube omitidos: ${r.skipped_cloud_only})")?
         }
@@ -430,7 +443,7 @@ priv fn dispatch(opt: Options) needs { FileOps, std.sys.Fs, std.sys.Stdio } fail
             let p = paths[0]
             if FileOps.is_cloud_only(p) { fail CliError { msg: "CLOUD_ONLY: ${cloud_only_message(p)}", code: 1 } }
             if !(std.sys.Fs.stat(p)?.kind is .File) { fail CliError { msg: "No es un archivo: ${p}", code: 1 } }
-            let digest = hex_32(std.hash.blake3(std.sys.Fs.read(p)?))
+            let digest = hash_file_blake3(p)?
             if opt.json { emit(std.json.encode(HashRow { path: p.clone(), blake3: digest }))? } else { emit(digest)? }
         }
         "paginas" => {
@@ -500,10 +513,12 @@ pub fn main() -> u8 {
             let opt = parse_options(args, json)?
             if opt.cmd == "buscar" || opt.cmd == "convertir" || opt.cmd == "mapa" || opt.cmd == "duplicados" {
                 provide { std.tasks.PoolTasks } { parallel(opt)? }
+            } else if opt.cmd == "mcp" {
+                return provide { std.tasks.PoolTasks } { serve_mcp(opt.portable) }
             } else { dispatch(opt)? }
             0
         } catch {
-            CliError { msg, code } => report_error(json, msg, code)
+            CliError { msg, code, reported } => if reported { code } else { report_error(json, msg, code) }
             std.sys.IoError { kind, path } => report_error(json, "Error de E/S (${path}): ${kind}", 1)
         }
     }

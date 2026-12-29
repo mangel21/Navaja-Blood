@@ -838,11 +838,32 @@ priv fn hash_prefix_one(item: SizedPath) -> HashedPath needs { std.sys.Fs } {
     HashedPath { size: item.size, digest: hex_32(std.hash.blake3(raw)), path: item.path.clone(), ok: true }
 }
 
+priv const HASH_CHUNK_BYTES: u64 = 262_144u64
+
+/// Calcula el hash BLAKE3 de un archivo en bloques de 256 KiB (memoria acotada O(1)
+/// incluso con videos de varios GB, conservando compatibilidad 100 % con `MemFs`).
+pub fn hash_file_blake3(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    let off: u64 = 0u64
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, off, HASH_CHUNK_BYTES, mut buf)?
+        if n == 0u64 { break }
+        std.hash.Blake3.update(mut hasher, buf.view_of())
+        off += n
+        if n < HASH_CHUNK_BYTES { break }
+    }
+    hex_32(std.hash.Blake3.finish(hasher))
+}
+
 priv fn hash_full_one(item: SizedPath) -> HashedPath needs { std.sys.Fs } {
-    let raw: Vec<u8> = try { std.sys.Fs.read(item.path)? } catch {
+    let digest: str = try { hash_file_blake3(item.path)? } catch {
         std.sys.IoError { .. } => return HashedPath { size: item.size, digest: "", path: item.path.clone(), ok: false }
     }
-    HashedPath { size: item.size, digest: hex_32(std.hash.blake3(raw)), path: item.path.clone(), ok: true }
+    HashedPath { size: item.size, digest, path: item.path.clone(), ok: true }
 }
 
 /// Detector exacto de duplicados en 3 fases: tamano -> prefijo 4 KB -> BLAKE3 completo en paralelo.
@@ -1028,35 +1049,78 @@ priv fn move_entries_safe(paths: [str], dest_dir: str, opts: MoveOptions) -> Vec
     provide { FileOps.Portable } { move_entries_with_ops(paths, dest_dir, opts)? }
 }
 
-pub fn move_entries_with_ops(paths: [str], dest_dir: str, opts: MoveOptions) -> Vec<AgentMoveStep> needs { FileOps, std.sys.Fs } fails { std.sys.IoError } {
-    if !opts.dry_run {
-        std.sys.Fs.make_dir_all(dest_dir)?
+priv fn trim_key_slashes(k: str) -> str {
+    let b: [u8] = k
+    let end = b.len()
+    while end > 1u64 && b[end - 1u64] == '/' {
+        if end == 3u64 && b[1] == ':' { break }
+        end -= 1u64
     }
-    let steps: Vec<AgentMoveStep> = []
-    let planned: Set<str> = Set.new()
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+priv fn key_inside(child: str, parent: str) -> bool {
+    let c = trim_key_slashes(child)
+    let p = trim_key_slashes(parent)
+    if c == p { return true }
+    if p == "/" { return c.starts_with("/") }
+    if p.ends_with("/") { return c.starts_with(p) }
+    c.starts_with("${p}/")
+}
+
+pub fn move_entries_with_ops(paths: [str], dest_dir: str, opts: MoveOptions) -> Vec<AgentMoveStep> needs { FileOps, std.sys.Fs } fails { std.sys.IoError } {
+    if paths.is_empty() || dest_dir.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: dest_dir.clone() }
+    }
+    let dest_key = path_key(dest_dir)
+    let seen_src: Set<str> = Set.new()
+    let src_keys: Vec<str> = []
+    let dir_keys: Vec<str> = []
     for src in paths {
-        if !std.sys.Fs.exists(src)? {
-            fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: src.clone() }
-        }
+        let info = std.sys.Fs.stat(src)?
         let name = leaf_of(src)
         if name.is_empty() || name == "." || name == ".." {
             fail std.sys.IoError { kind: .Invalid, path: src.clone() }
         }
-        let (target, renamed) = preview_unique(dest_dir, name, opts.overwrite, planned)?
-        if !planned.insert(path_key(target)) { fail std.sys.IoError { kind: .Exists, path: target } }
-        if !opts.dry_run {
-            if opts.overwrite && std.sys.Fs.exists(target)? {
-                std.sys.Fs.rename(src, target)?
-            } else {
-                FileOps.move_new(src, target)?
+        let k = path_key(src)
+        if info.kind is .Dir && key_inside(dest_key, k) {
+            fail std.sys.IoError { kind: .Invalid, path: src.clone() }
+        }
+        if !seen_src.insert(k.clone()) {
+            fail std.sys.IoError { kind: .Exists, path: src.clone() }
+        }
+        if info.kind is .Dir { dir_keys.push(k.clone()) }
+        src_keys.push(move k)
+    }
+    for i in 0..paths.len() {
+        for dk in dir_keys {
+            if trim_key_slashes(src_keys[i]) != trim_key_slashes(dk) && key_inside(src_keys[i], dk) {
+                fail std.sys.IoError { kind: .Invalid, path: paths[i].clone() }
             }
         }
+    }
+    let steps: Vec<AgentMoveStep> = []
+    let planned: Set<str> = Set.new()
+    for src in paths {
+        let name = leaf_of(src)
+        let (target, renamed) = preview_unique(dest_dir, name, opts.overwrite, planned)?
+        if !planned.insert(path_key(target)) { fail std.sys.IoError { kind: .Exists, path: target } }
         steps.push(AgentMoveStep {
             from: src.clone(),
             to: move target,
             collision_renamed: renamed,
             dry_run: opts.dry_run,
         })
+    }
+    if !opts.dry_run {
+        std.sys.Fs.make_dir_all(dest_dir)?
+        for st in steps {
+            if opts.overwrite && !st.collision_renamed && std.sys.Fs.exists(st.to)? {
+                std.sys.Fs.rename(st.from, st.to)?
+            } else {
+                FileOps.move_new(st.from, st.to)?
+            }
+        }
     }
     steps
 }
@@ -1120,5 +1184,36 @@ test "simular y mover dan el mismo destino para dos archivos con igual nombre" {
         assert plan[0].to != plan[1].to && plan[1].collision_renamed
         let actual = move_entries_with_ops(paths, "/out", MoveOptions {})?
         assert plan[1].to == actual[1].to && std.sys.Fs.read_text(actual[0].to)? == "1"
+    }
+}
+
+test "hash_file_blake3 coincide con blake3 en archivos vacios, pequenos y mayores de 256 KiB" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/vacio.bin", [])?
+        assert hash_file_blake3("/vacio.bin")? == hex_32(std.hash.blake3([]))
+
+        let small = std.bytes.of_str("navaja-blood-streaming-blake3")
+        std.sys.Fs.write("/pequeno.bin", small)?
+        assert hash_file_blake3("/pequeno.bin")? == hex_32(std.hash.blake3(small))
+
+        let big = Vec.zeroed_u8(300_000u64)
+        for i in 0..300_000u64 {
+            big[i] = ((i * 31u64 + 7u64) & 255u64).to_u8()
+        }
+        std.sys.Fs.write("/grande.bin", big)?
+        assert hash_file_blake3("/grande.bin")? == hex_32(std.hash.blake3(big))
+    }
+}
+
+test "mover rechaza carpeta junto a un archivo que contiene en simular y en real sin mover nada" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/caja/sub")?
+        std.sys.write_text("/caja/sub/a.txt", "hola")?
+        let paths: Vec<str> = ["/caja", "/caja/sub/a.txt"]
+        let sim_err = try { let _ = move_entries_with_ops(paths, "/out", MoveOptions { dry_run: true })?; false } catch { std.sys.IoError { .. } => true }
+        assert sim_err
+        let real_err = try { let _ = move_entries_with_ops(paths, "/out", MoveOptions {})?; false } catch { std.sys.IoError { .. } => true }
+        assert real_err
+        assert std.sys.Fs.exists("/caja/sub/a.txt")? && !std.sys.Fs.exists("/out/caja")?
     }
 }

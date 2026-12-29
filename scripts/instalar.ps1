@@ -56,13 +56,43 @@ function Update-UserPath([bool]$Remove) {
     [void][NavajaBlood.EnvironmentChange]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, "Environment", 2, 2000, [ref]$result)
 }
 
-function Stop-InstalledGui {
-    foreach ($proc in Get-Process -Name "navaja-blood-ui" -ErrorAction SilentlyContinue) {
-        if ($proc.Path -ine $guiDst) { continue }
-        [void]$proc.CloseMainWindow()
-        if (-not $proc.WaitForExit(3000)) {
-            $proc.Kill()
-            $proc.WaitForExit()
+# Las dos variantes pueden compartir un destino. Solo gestionamos la copia de
+# vcruntime que pusimos alli y que nadie ha cambiado desde entonces.
+$RuntimePath = Join-Path $Destino "vcruntime140.dll"
+$RuntimeReceipt = Join-Path $Destino ".navaja-vcruntime140.sha256"
+
+function Test-NavajaRuntime {
+    if (-not (Test-Path -LiteralPath $RuntimeReceipt -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $RuntimePath -PathType Leaf)) { return $false }
+    $hash = (Get-FileHash -LiteralPath $RuntimePath -Algorithm SHA256).Hash
+    return $hash -eq [IO.File]::ReadAllText($RuntimeReceipt).Trim()
+}
+
+function Install-NavajaRuntime([string]$Source) {
+    if (-not $Source -or -not (Test-Path -LiteralPath $Source -PathType Leaf)) { return }
+    if ($Source -ieq $RuntimePath) { return }
+    if (Test-Path -LiteralPath $RuntimePath) {
+        if (-not (Test-NavajaRuntime)) { return }
+        if ((Get-Item -LiteralPath $RuntimePath).VersionInfo.FileVersionRaw -ge (Get-Item -LiteralPath $Source).VersionInfo.FileVersionRaw) { return }
+    }
+    Copy-Item -LiteralPath $Source -Destination $RuntimePath -Force
+    [IO.File]::WriteAllText($RuntimeReceipt, (Get-FileHash -LiteralPath $RuntimePath -Algorithm SHA256).Hash)
+}
+
+function Remove-NavajaRuntime {
+    foreach ($name in "navaja.exe", "navaja-desktop.exe", "navaja-blood.exe", "navaja-blood-ui.exe") {
+        if (Test-Path -LiteralPath (Join-Path $Destino $name)) { return }
+    }
+    if (Test-NavajaRuntime) {
+        Remove-Item -LiteralPath $RuntimePath -Force
+        Remove-Item -LiteralPath $RuntimeReceipt -Force
+    }
+}
+
+function Assert-NavajaIdle {
+    foreach ($proc in Get-Process -Name "navaja-blood", "navaja-blood-ui" -ErrorAction SilentlyContinue) {
+        if ($proc.Path -and ($proc.Path -ieq $cliDst -or $proc.Path -ieq $guiDst)) {
+            throw (Get-Message "Navaja-Blood sigue en uso. Espera a que termine el trabajo, sal desde la bandeja y vuelve a intentarlo." "Navaja-Blood is running. Wait for work to finish, quit the app from the tray and try again.")
         }
     }
 }
@@ -88,7 +118,7 @@ function New-Shortcut([string]$LnkPath, [string]$Target, [string]$Argumentos, [s
 }
 
 if ($Desinstalar) {
-    Stop-InstalledGui
+    Assert-NavajaIdle
     if (-not $SoloCarpeta) {
         Update-UserPath $true
         Remove-OwnShortcut (Join-Path $StartMenuDir "Navaja (Blood).lnk")
@@ -104,6 +134,7 @@ if ($Desinstalar) {
     foreach ($file in @($cliDst, $guiDst)) {
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
     }
+    Remove-NavajaRuntime
     if ((Test-Path -LiteralPath $Destino -PathType Container) -and
         -not (Get-ChildItem -LiteralPath $Destino -Force | Select-Object -First 1)) {
         [IO.Directory]::Delete($Destino, $false)
@@ -146,9 +177,15 @@ if (-not $cliSrc -or -not $guiSrc) {
 }
 
 [void][IO.Directory]::CreateDirectory($Destino)
-Stop-InstalledGui
+if ($cliSrc -ine $cliDst -or $guiSrc -ine $guiDst) { Assert-NavajaIdle }
 if ($cliSrc -ine $cliDst) { Copy-Item -LiteralPath $cliSrc -Destination $cliDst -Force }
 if ($guiSrc -ine $guiDst) { Copy-Item -LiteralPath $guiSrc -Destination $guiDst -Force }
+$vcrtSrc = @(
+    (Join-Path $PSScriptRoot "vcruntime140.dll"),
+    (Join-Path (Split-Path -Parent $cliSrc) "vcruntime140.dll"),
+    (Join-Path $RepoRoot "dist\vcruntime140.dll")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+Install-NavajaRuntime $vcrtSrc
 
 if (-not $SoloCarpeta) {
     Update-UserPath $false

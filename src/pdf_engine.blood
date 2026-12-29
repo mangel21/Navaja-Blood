@@ -56,17 +56,6 @@ priv fn format_page_error(e: PageError) -> str {
     }
 }
 
-priv fn ensure_parent_dir(out_path: str) needs { std.sys.Fs } fails { PdfEngineError } {
-    if has_path_sep(out_path) {
-        let dir = parent_dir_of(out_path)
-        if !dir.is_empty() && dir != out_path {
-            try { std.sys.Fs.make_dir_all(dir)? } catch {
-                std.sys.IoError { kind, path } => fail .Io { kind, path }
-            }
-        }
-    }
-}
-
 priv fn read_pdf(path: str) -> Vec<u8> needs { FileOps, std.sys.Fs } fails { PdfEngineError } {
     if FileOps.is_cloud_only(path) { fail .CloudOnly { path: path.clone() } }
     try { std.sys.Fs.read(path)? } catch {
@@ -81,18 +70,34 @@ pub fn pdf_info(path: str) -> PdfInfo needs { FileOps, std.sys.Fs } fails { PdfE
     let doc = try { pdf.parse_doc(raw)? } catch {
         e => fail .Pdf { path: path.clone(), msg: pdf.format_pdf_error(e) }
     }
-    let summary = try { pdf.check_doc(raw, mut doc)? } catch {
-        e => fail .Pdf { path: path.clone(), msg: pdf.format_pdf_error(e) }
-    }
-    PdfInfo {
-        path: path.clone(),
-        pages: summary.pages,
-        bytes,
-        version_major: summary.version.major,
-        version_minor: summary.version.minor,
-        objects: summary.objects,
-        streams: summary.streams,
-        valid: true,
+    match try pdf.check_doc(raw, mut doc) {
+        .Ok(summary) => PdfInfo {
+            path: path.clone(),
+            pages: summary.pages,
+            bytes,
+            version_major: summary.version.major,
+            version_minor: summary.version.minor,
+            objects: summary.objects,
+            streams: summary.streams,
+            valid: true,
+        }
+        // `check_doc` intenta descomprimir todos los streams y devuelve Unsupported en filtros como /DCTDecode (JPEG).
+        .Err(pdf.Error.Unsupported { .. }) => {
+            let pages = try { pdf.collect_pages(raw, mut doc)? } catch {
+                e => fail .Pdf { path: path.clone(), msg: pdf.format_pdf_error(e) }
+            }
+            PdfInfo {
+                path: path.clone(),
+                pages: pages.len(),
+                bytes,
+                version_major: doc.version.major,
+                version_minor: doc.version.minor,
+                objects: 0u64,
+                streams: 0u64,
+                valid: true,
+            }
+        }
+        .Err(e) => fail .Pdf { path: path.clone(), msg: pdf.format_pdf_error(e) }
     }
 }
 
@@ -129,13 +134,9 @@ pub fn pdf_merge(paths: [str], out_path: str, overwrite: bool) -> PdfOutcome nee
         e => fail .Pdf { path: out_path.clone(), msg: pdf.format_pdf_error(e) }
     }
 
-    ensure_parent_dir(out_path)?
-    let dst: str = try { unique_path(out_path, overwrite)? } catch {
-        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
-    }
     let out_bytes = w.out.into_vec()
     let after = out_bytes.len()
-    try { std.sys.Fs.write(dst, out_bytes)? } catch {
+    let dst = try { save_output(out_path, out_bytes, overwrite, paths)? } catch {
         std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
     }
     PdfOutcome { dst, pages: total_pages, before: total_before, after }
@@ -164,13 +165,9 @@ pub fn pdf_extract(src: str, page_spec: str, out_path: str, overwrite: bool) -> 
         e => fail .Pdf { path: out_path.clone(), msg: pdf.format_pdf_error(e) }
     }
 
-    ensure_parent_dir(out_path)?
-    let dst: str = try { unique_path(out_path, overwrite)? } catch {
-        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
-    }
     let out_bytes = w.out.into_vec()
     let after = out_bytes.len()
-    try { std.sys.Fs.write(dst, out_bytes)? } catch {
+    let dst = try { save_output(out_path, out_bytes, overwrite, [src.clone()])? } catch {
         std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
     }
     PdfOutcome { dst, pages: selected.len(), before, after }
@@ -255,6 +252,13 @@ test "pdf_info, pdf_merge y pdf_extract operan sobre PDFs reales en MemFs" {
         assert info_a.pages == 2u64
         assert info_a.bytes > 0u64
         assert info_a.version_major == 1u8 && info_a.version_minor == 7u8
+
+        let safe = pdf_extract("/docs/a.pdf", "1", "/docs/a.pdf", true)?
+        assert safe.dst == "/docs/a (1).pdf"
+        assert pdf_info("/docs/a.pdf")?.pages == 2
+        let separate = pdf_merge(["/docs/a.pdf", "/docs/b.pdf"], "/docs/b.pdf", true)?
+        assert separate.dst == "/docs/b (1).pdf"
+        assert pdf_info("/docs/b.pdf")?.pages == 3
 
         // Unir a.pdf (2) + b.pdf (3) => 5 paginas
         let merged = pdf_merge(["/docs/a.pdf", "/docs/b.pdf"], "/docs/out/unido.pdf", false)?

@@ -1,0 +1,144 @@
+/// Convertir: cola de archivos y ajustes de salida.
+namespace navaja.ui_spike
+
+/// Cabecera de una vista: titulo a la izquierda y como va la cosa a la derecha.
+priv fn draw_view_head(title: str, summary: str, failed: bool, st: Styles, mut v: ui.View<Msg>) {
+    v.row("view_head", ui.Box { h: .Fixed(32.0), align: .Center, gap: 16.0, pad: ui.Insets { left: 10.0 } }) { mut v =>
+        v.text("title", title, st.title)
+        v.row("sum", ui.Box { w: .Fill, h: .Hug, justify: .End, style: st.clip }) { mut v => v.text("summary", summary, if failed { st.err } else { st.meta }) }
+    }
+}
+
+/// Fila de una cola: nombre, detalle y estado, sin marcos.
+priv const QUEUE_ROW_H: f32 = 52.0
+
+priv fn draw_zip_buttons(st: Styles, mut v: ui.View<Msg>) {
+    v.button_box("zip_new", "Crear ZIP", .Hug, .Fixed(30.0), st.btn_ghost, .ZipQueue)
+    v.button_box("zip_out", "Extraer ZIP", .Hug, .Fixed(30.0), st.btn_ghost, .UnzipQueue)
+}
+
+priv fn draw_convert_center(s: State, st: Styles, mut v: ui.View<Msg>) {
+    let narrow = v.width() < NARROW_W
+    draw_view_head("Convertir", if s.queue.is_empty() && !s.batch_error { "" } else { s.batch_summary.clone() }, s.batch_error, st, mut v)
+    if s.batch_running {
+        v.row("conv_bar", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0 } }) { mut v =>
+            v.text_box("current", s.queue[s.batch_cursor].name, .Fill, .Hug, st.sub)
+            // La etiqueta de siempre, que se va llenando con el lote
+            let tag = "${s.queue[s.batch_cursor].ext_upper} → ${TARGET_LABELS[s.target_ix]}"
+            draw_fill_tag(tag, (s.batch_ok_count + s.batch_failed).to_f32() / s.queue.len().to_f32(), palette_for(s.theme), mut v)
+            v.button_box("cancel", "Cancelar · Esc", .Hug, .Fixed(30.0), st.btn_soft, .CancelConvert)
+        }
+    } else {
+        v.row("conv_bar", ui.Box { h: .Fixed(30.0), align: .Center, gap: 2.0 }) { mut v =>
+            v.button_box("add_photos", "Añadir…", .Hug, .Fixed(30.0), st.btn_soft, .PickPhotos)
+            v.button_box("paste", "Pegar", .Hug, .Fixed(30.0), st.btn_ghost, .PasteClipboardFiles)
+            v.button_box("clear", "Vaciar la cola", .Hug, .Fixed(30.0), st.btn_ghost, .ClearQueue)
+            if !narrow {
+                v.space()
+                draw_zip_buttons(st, mut v)
+            }
+        }
+        if narrow {
+            v.row("zip_bar", ui.Box { h: .Fixed(30.0), align: .Center, gap: 2.0 }) { mut v => draw_zip_buttons(st, mut v) }
+        }
+    }
+    hairline("conv_sep", st, mut v)
+
+    if s.queue.is_empty() {
+        draw_empty("Arrastra archivos aquí", "O pégalos con Ctrl+V. Imágenes, tablas y documentos.", st, mut v)
+        return
+    }
+    let name_w = center_room(s, v.width()) - 180.0
+    v.scroll("conv_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("conv_list", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..s.queue.len() {
+                let it = s.queue[i]
+                let done = it.status == 1u8
+                let dst_lbl = if !done {
+                    TARGET_LABELS[s.target_ix]
+                } else if it.ext_upper == "ZIP" { "Carpeta" } else { ascii_upper(navaja.ext_of(it.dst)) }
+                v.row_ix(i, ui.Box { h: .Fixed(QUEUE_ROW_H), align: .Center, gap: 10.0, style: if s.selected_queue == .Some(i) { st.row_sel } else { st.row_idle } }) { mut v =>
+                    v.on_click(.SelectQueueItem(i))
+                    v.col("info", ui.Box { w: .Fill, gap: 2.0, style: st.clip }) { mut v =>
+                        v.text("name", fit_name(it.name, name_w, ui.Font.sized(13.5, ui.FACE_REGULAR), mut v), st.body)
+                        v.text("sum", it.summary, if it.status == 2u8 { st.err } else if done { st.ok } else { st.meta })
+                    }
+                    v.text("code", "${it.ext_upper} → ${dst_lbl}", if it.status == 2u8 { st.err } else { st.sub })
+                    if !s.batch_running { icon_button("rm", "xmark", "Quitar de la cola", 26.0, st, mut v, .RemoveQueueItem(i)) }
+                }
+            }
+        }
+    }
+}
+
+/// Grupo de ajustes con su nombre encima.
+priv fn draw_setting(key: str, name: str, st: Styles, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.row("hdr", ui.Box { h: .Hug, pad: ui.Insets { left: 8.0 } }) { mut v => v.text("t", name, st.label) }
+        body(mut v)
+    }
+}
+
+priv fn draw_convert_settings(s: State, st: Styles, mut v: ui.View<Msg>) {
+    draw_setting("fmt", "Formato", st, mut v) { mut v =>
+        v.col("grid", ui.Box { gap: 2.0 }) { mut v =>
+            for r in 0..4u64 {
+                v.row_ix(r, ui.Box { gap: 2.0 }) { mut v =>
+                    for i in (r * 4u64)..(r * 4u64 + 4u64) {
+                        if i < TARGETS.len() {
+                            chip(i, TARGET_LABELS[i], s.target_ix == i, st, mut v, .SelectTarget(i))
+                        } else {
+                            v.spacer("pad", .Fill, .Fixed(28.0))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if s.target_ix == 0u64 || TARGETS[s.target_ix] == "pdf" {
+        draw_setting("quality", "Calidad", st, mut v) { mut v =>
+            v.row("opts", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..3u64 { chip(i, QUALITY_LABELS[i], s.quality_ix == i, st, mut v, .SelectQuality(i)) }
+            }
+        }
+    }
+    if s.target_ix < IMAGE_TARGETS {
+        draw_setting("side", "Lado máximo", st, mut v) { mut v =>
+            v.row("opts", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..3u64 { chip(i, MAX_SIDE_LABELS[i], s.max_side_ix == i, st, mut v, .SelectMaxSide(i)) }
+            }
+        }
+        draw_setting("turn", "Giro", st, mut v) { mut v =>
+            let turns: [str; 4] = ["0°", "90°", "180°", "270°"]
+            v.row("opts", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..4u64 { chip(i, turns[i], s.rotate_ix == i, st, mut v, .SelectRotate(i)) }
+            }
+            draw_switch_row("flip_h", "Voltear en horizontal", s.flip_h, st, mut v, .ToggleFlipH)
+        }
+    }
+    draw_setting("dest", "Destino", st, mut v) { mut v =>
+        draw_dest_row(s.out_dir, .PickOutDir, .ResetOutDir, st, mut v)
+        draw_switch_row("overwrite", "Reemplazar si ya existe", s.overwrite, st, mut v, .ToggleOverwrite)
+    }
+}
+
+/// Ajuste de si o no; la marca solo aparece cuando esta puesto.
+priv fn draw_switch_row(key: str, label: str, on: bool, st: Styles, mut v: ui.View<Msg>, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, style: st.chip_idle }) { mut v =>
+        v.text("t", label, if on { st.chip_txt_active } else { st.chip_txt_idle })
+        v.space()
+        if on { glyph("on", "checkmark", 14.0, 11.0, st.ink_accent, mut v) } else { v.text("off", "No", st.meta) }
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}
+
+/// Carpeta de salida: la del original mientras no se elija otra.
+priv fn draw_dest_row(dir: str, pick: Msg, reset: Msg, st: Styles, mut v: ui.View<Msg>) {
+    v.row("dest_row", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+        let shown = if dir.is_empty() { "La misma carpeta" } else { fit_path(dir, 130.0, ui.Font.sized(12.5, ui.FACE_REGULAR), mut v) }
+        v.row("val", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v => v.text("t", shown, st.sub) }
+        if !dir.is_empty() { icon_button("reset", "xmark", "Volver a la misma carpeta", 26.0, st, mut v, reset.clone()) }
+        v.button_box("pick", "Elegir…", .Hug, .Fixed(28.0), st.btn_ghost, pick.clone())
+    }
+}

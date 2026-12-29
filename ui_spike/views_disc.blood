@@ -1,0 +1,288 @@
+/// Disco del reproductor: vinilo o CD, solo con trazos y triangulos.
+namespace navaja.ui_spike
+
+priv const DISC_VINYL: u64 = 0u64
+priv const DISC_CD: u64 = 1u64
+priv const DISC_SIMPLE: u64 = 2u64
+const DISC_NAMES: [str; 3] = ["Vinilo", "CD", "Sencillo"]
+/// Una vuelta cada 24 s de audio (DESIGN.md): arrastrar la onda hace rodar el disco, no parpadear.
+priv const DISC_TURN_MS: u64 = 24_000u64
+priv const TAU: f32 = 6.2831853
+priv const DEG: f32 = 0.017453293
+priv const DISC_MAX: f32 = 224.0
+/// Por debajo no se leeria la etiqueta: se ensena Sencillo.
+priv const DISC_MIN: f32 = 132.0
+/// Ancho del conjunto en diametros: el brazo asoma por la derecha.
+priv const DISC_SPAN: f32 = 1.18
+/// Menos giro (o menos recorrido) que esto al soltar es un clic.
+priv const DISC_CLICK_TURN: f32 = 3.0 * DEG
+priv const DISC_CLICK_SLOP: f32 = 3.0
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+/// Punto a `r` del centro en el angulo `a`.
+priv fn polar(c: ui.canvas.Pt, r: f32, a: f32) -> ui.canvas.Pt {
+    pt(c.x + r * std.f32.cos(a), c.y + r * std.f32.sin(a))
+}
+
+priv fn disc_angle(pos_ms: u64) -> f32 {
+    (pos_ms % DISC_TURN_MS).to_f32() / DISC_TURN_MS.to_f32() * TAU
+}
+
+priv fn wave_width(area: ui.Size) -> f32 { if area.w < 960.0 { area.w } else { 960.0 } }
+
+/// Diametro del disco en ese hueco; 0 si no cabe con dignidad.
+priv fn disc_size(area: ui.Size) -> f32 {
+    let by_h = area.h - 332.0
+    let by_w = (wave_width(area) - 208.0) / DISC_SPAN
+    let d = if by_h < by_w { by_h } else { by_w }
+    if d < DISC_MIN { 0.0 } else if d > DISC_MAX { DISC_MAX } else { d }
+}
+
+/// Giro mas corto de `from` a `to`, en -PI..PI.
+priv fn turn_between(from: f32, to: f32) -> f32 {
+    let t = to - from
+    if t > TAU / 2.0 { t - TAU } else if t < 0.0 - TAU / 2.0 { t + TAU } else { t }
+}
+
+/// Posicion de la pista tras girar el disco `turn` radianes desde `pos_ms`, sin salirse de ella.
+priv fn turned_pos(pos_ms: u64, turn: f32, dur_ms: u64) -> u64 {
+    let ms = (std.f32.abs(turn) / TAU * DISC_TURN_MS.to_f32() + 0.5).to_u64()
+    if turn < 0.0 { return if ms > pos_ms { 0u64 } else { pos_ms - ms } }
+    if pos_ms + ms > dur_ms { dur_ms } else { pos_ms + ms }
+}
+
+/// Letra de cuter en rejilla 4x6: cada trazo es 0xXYXY; 0 termina.
+priv fn cut_glyph(ch: u8) -> [u16; 8] {
+    match ch {
+        'A' => [0x0601u16, 0x0110u16, 0x1030u16, 0x3041u16, 0x4146u16, 0x0444u16, 0u16, 0u16]
+        'B' => [0x0600u16, 0x0030u16, 0x3041u16, 0x4133u16, 0x0333u16, 0x3345u16, 0x4536u16, 0x3606u16]
+        'C' => [0x4010u16, 0x1001u16, 0x0105u16, 0x0516u16, 0x1646u16, 0u16, 0u16, 0u16]
+        'E' => [0x4000u16, 0x0600u16, 0x0646u16, 0x0333u16, 0u16, 0u16, 0u16, 0u16]
+        'F' => [0x0600u16, 0x0040u16, 0x0333u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        'G' => [0x4010u16, 0x1001u16, 0x0105u16, 0x0516u16, 0x1646u16, 0x4643u16, 0x4323u16, 0u16]
+        'I' => [0x2026u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        'K' => [0x0600u16, 0x4003u16, 0x1346u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        'L' => [0x0600u16, 0x0646u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        'M' => [0x0600u16, 0x0023u16, 0x2340u16, 0x4046u16, 0u16, 0u16, 0u16, 0u16]
+        'P' => [0x0600u16, 0x0030u16, 0x3041u16, 0x4142u16, 0x4233u16, 0x3303u16, 0u16, 0u16]
+        'S' => [0x4010u16, 0x1001u16, 0x0112u16, 0x1232u16, 0x3243u16, 0x4345u16, 0x4536u16, 0x3606u16]
+        'U' => [0x0005u16, 0x0516u16, 0x1636u16, 0x3645u16, 0x4540u16, 0u16, 0u16, 0u16]
+        'V' => [0x0026u16, 0x2640u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        'W' => [0x0016u16, 0x1622u16, 0x2236u16, 0x3640u16, 0u16, 0u16, 0u16, 0u16]
+        'O' | '0' => [0x1030u16, 0x3041u16, 0x4145u16, 0x4536u16, 0x3616u16, 0x1605u16, 0x0501u16, 0x0110u16]
+        '1' => [0x1120u16, 0x2026u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        '2' => [0x0030u16, 0x3041u16, 0x4142u16, 0x4206u16, 0x0646u16, 0u16, 0u16, 0u16]
+        '3' => [0x0040u16, 0x4022u16, 0x2232u16, 0x3243u16, 0x4345u16, 0x4536u16, 0x3606u16, 0u16]
+        '4' => [0x3630u16, 0x3004u16, 0x0444u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        '5' => [0x4000u16, 0x0002u16, 0x0232u16, 0x3243u16, 0x4345u16, 0x4536u16, 0x3606u16, 0u16]
+        '6' => [0x3010u16, 0x1001u16, 0x0105u16, 0x0516u16, 0x1636u16, 0x3645u16, 0x4543u16, 0x4303u16]
+        '7' => [0x0040u16, 0x4026u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        '8' => [0x0040u16, 0x4046u16, 0x4606u16, 0x0600u16, 0x0343u16, 0u16, 0u16, 0u16]
+        '9' => [0x1636u16, 0x3645u16, 0x4541u16, 0x4130u16, 0x3010u16, 0x1001u16, 0x0103u16, 0x0343u16]
+        ':' => [0x2122u16, 0x2425u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        '/' => [0x0640u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        _ => [0u16; 8]
+    }
+}
+
+/// Texto trazado y girado con el disco: `(x, y)` es su centro antes de girar, `cap` el alto.
+priv fn cut_text(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, x: f32, y: f32, cap: f32, turn: f32, text: str, ink: ui.Color) {
+    let b: [u8] = text
+    let u = cap / 6.0
+    let adv = u * 5.7
+    let left = x - (b.len().to_f32() * adv - u * 1.7) / 2.0
+    let top = y - cap / 2.0
+    let pen = ui.canvas.StrokeStyle { width: cap * 0.135, ink, caps: ui.CAP_ROUND }
+    for i in 0..b.len() {
+        let ox = left + i.to_f32() * adv
+        for g in cut_glyph(b[i]) {
+            if g == 0u16 { break }
+            let ax = ox + (g >> 12u16).to_f32() * u
+            let ay = top + ((g >> 8u16) & 15u16).to_f32() * u
+            let bx = ox + ((g >> 4u16) & 15u16).to_f32() * u
+            let by = top + (g & 15u16).to_f32() * u
+            c.line(ui.canvas.Pt.rotate(pt(center.x + ax, center.y + ay), center, turn), ui.canvas.Pt.rotate(pt(center.x + bx, center.y + by), center, turn), pen)
+        }
+    }
+}
+
+/// Sector de corona de `a0` a `a0 + span` con el color y la fuerza que da `ink(t)`, t en 0..1.
+priv fn fan(mut c: ui.canvas.Ctx, o: ui.canvas.Pt, r0: f32, r1: f32, a0: f32, span: f32, steps: u64, ink: |f32| -> ui.Color) {
+    let n = steps.to_f32()
+    for i in 0..steps {
+        let t0 = i.to_f32() / n
+        let t1 = (i + 1u64).to_f32() / n
+        let k0 = ink(t0)
+        let k1 = ink(t1)
+        let a = polar(o, r0, a0 + span * t0)
+        let b = polar(o, r1, a0 + span * t0)
+        let d = polar(o, r1, a0 + span * t1)
+        let e = polar(o, r0, a0 + span * t1)
+        c.tri(a, b, d, k0, k0, k1, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        c.tri(a, d, e, k0, k1, k1, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC)
+    }
+}
+
+/// Campana 0..1..0 suave.
+priv fn bell(t: f32) -> f32 {
+    let s = std.f32.sin(t * TAU / 2.0)
+    s * s
+}
+
+priv struct DiscInk {
+    body: ui.Color
+    edge: ui.Color
+    groove: ui.Color
+    sheen: f32
+    label: ui.Color
+    label_ink: ui.Color
+    arm: ui.Color
+    shadow: f32
+}
+
+priv fn disc_ink(theme: u64, p: Palette) -> DiscInk {
+    let body = match theme {
+        THEME_GRAFITO => 0x101214u32
+        THEME_CLARO => 0x232220u32
+        THEME_CREMA => 0x2b2620u32
+        _ => 0x1b1917u32
+    }
+    let light = is_light(theme)
+    DiscInk {
+        body: ui.Color.from_rgb(body, 1.0)
+        edge: if light { ui.Color.from_rgb(body, 1.0) } else { p.line_2 }
+        groove: ui.Color.from_rgb(0u32, 0.42)
+        sheen: if light { 0.26 } else { 0.17 }
+        label: if theme == THEME_CLARO { ui.Color.from_rgb(0xefeeeau32, 1.0) } else if theme == THEME_CREMA { ui.Color.from_rgb(0xf0e7d3u32, 1.0) } else { p.fg }
+        label_ink: ui.Color.from_rgb(0x1f1c17u32, 1.0)
+        arm: if light { ui.Color.from_rgb(0x8f8b83u32, 1.0) } else { p.fg_2 }
+        shadow: if light { 0.22 } else { 0.5 }
+    }
+}
+
+/// Angulo del brazo en su pivote para que la aguja caiga a `r` del centro (todo en radios del disco).
+priv const ARM_X: f32 = 1.17
+priv const ARM_Y: f32 = -0.78
+priv const ARM_LEN: f32 = 1.25
+priv fn arm_angle(r: f32) -> f32 {
+    let d2 = ARM_X * ARM_X + ARM_Y * ARM_Y
+    let k = (ARM_LEN * ARM_LEN + d2 - r * r) / (2.0 * ARM_LEN * std.f32.sqrt(d2))
+    std.f32.atan2(0.0 - ARM_Y, 0.0 - ARM_X) - std.f32.acos(k)
+}
+
+/// `down`: 0 brazo en su sitio, 1 aguja en el surco. `frac`: por donde va la pista.
+priv fn draw_vinyl(theme: u64, p: Palette, d: f32, pos_ms: u64, frac: f32, down: f32, code: str, single: bool, mut v: ui.View<Msg>) {
+    let k = disc_ink(theme, p)
+    let r = d / 2.0
+    let turn = disc_angle(pos_ms)
+    let body = v.style(ui.Style { bg: .Some(k.body), corners: ui.CornerShape.Circle, border_w: 1.0, border: .Some(k.edge) })
+    v.rect("body", ui.Box { w: .Fixed(d), h: .Fixed(d), style: body })
+    v.canvas("face", ui.Size { w: d * DISC_SPAN, h: d }, { mut c, _t =>
+        let o = pt(r, r)
+        // Brillo fijo: la luz no gira con el disco
+        for side in 0..2u64 {
+            let base = side.to_f32() * TAU / 2.0
+            fan(mut c, o, r * 0.40, r * 0.965, base - 74.0 * DEG, 46.0 * DEG, 10u64, { t => ui.Color.from_rgb(0xfff6e6u32, k.sheen * bell(t)) })
+            fan(mut c, o, r * 0.40, r * 0.965, base + 28.0 * DEG, 22.0 * DEG, 6u64, { t => ui.Color.from_rgb(0xfff6e6u32, k.sheen * 0.45 * bell(t)) })
+        }
+        // Surcos, con tres silencios entre cortes
+        let lines = (r * 0.21).to_u64()
+        for i in 0..lines {
+            let q = (i.to_f32() + 0.5) / lines.to_f32()
+            let gap = i == lines / 4u64 || i == lines * 11u64 / 20u64 || i == lines * 4u64 / 5u64
+            c.arc(o, r * (0.43 + 0.51 * q), 0.0, TAU, ui.canvas.StrokeStyle { width: if gap { 1.6 } else { 0.8 }, ink: k.groove })
+        }
+        // Etiqueta
+        let lr = r * 0.36
+        c.arc(o, lr / 2.0, 0.0, TAU, ui.canvas.StrokeStyle { width: lr, ink: k.label })
+        c.arc(o, lr - 3.0, 0.0, TAU, ui.canvas.StrokeStyle { width: 0.8, ink: k.label_ink.with_alpha(0.28) })
+        let cap = if code.len() > 3u64 { lr * 0.24 } else { lr * 0.29 }
+        cut_text(mut c, o, 0.0, if single { 0.0 - lr * 0.60 } else { 0.0 - lr * 0.46 }, cap, turn, code, k.label_ink)
+        if lr >= 26.0 && single {
+            cut_text(mut c, o, 0.0, lr * 0.62, lr * 0.20, turn, "45", ui.Color.mix_srgb(k.label, k.label_ink, 0.72))
+        } else if lr >= 26.0 {
+            let small = ui.Color.mix_srgb(k.label, k.label_ink, 0.72)
+            cut_text(mut c, o, 0.0 - lr * 0.12, lr * 0.50, lr * 0.20, turn, "33", small)
+            cut_text(mut c, o, lr * 0.17, lr * 0.45, lr * 0.115, turn, "1", small)
+            cut_text(mut c, o, lr * 0.25, lr * 0.50, lr * 0.20, turn, "/", small)
+            cut_text(mut c, o, lr * 0.36, lr * 0.56, lr * 0.115, turn, "3", small)
+        }
+        let hole = if single { lr * 0.26 } else { 1.6 }
+        c.arc(o, hole / 2.0, 0.0, TAU, ui.canvas.StrokeStyle { width: hole, ink: p.bg })
+        // Brazo
+        let piv = pt(r + ARM_X * r, r + ARM_Y * r)
+        let rest = arm_angle(1.11)
+        let a = rest + (arm_angle(0.92 - 0.48 * frac) - rest) * down
+        let tip = polar(piv, ARM_LEN * r, a)
+        let neck = polar(piv, ARM_LEN * r * 0.88, a)
+        let tail = polar(piv, 0.0 - r * 0.16, a)
+        let lift = 2.0 + (1.0 - down) * 2.0
+        let shade = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(0u32, k.shadow * 0.55), caps: ui.CAP_ROUND }
+        c.line(pt(piv.x + lift * 0.6, piv.y + lift), pt(tip.x + lift * 0.6, tip.y + lift), shade)
+        c.arc(piv, r * 0.085, 0.0, TAU, ui.canvas.StrokeStyle { width: 1.2, ink: k.arm.with_alpha(0.55) })
+        c.line(tail, neck, ui.canvas.StrokeStyle { width: 2.2, ink: k.arm, caps: ui.CAP_ROUND })
+        c.line(tail, polar(piv, 0.0 - r * 0.07, a), ui.canvas.StrokeStyle { width: r * 0.075, ink: k.arm })
+        c.arc(piv, r * 0.02, 0.0, TAU, ui.canvas.StrokeStyle { width: r * 0.04, ink: k.arm })
+        c.line(neck, tip, ui.canvas.StrokeStyle { width: r * 0.062, ink: ui.Color.mix_srgb(k.arm, p.accent, down), caps: ui.CAP_ROUND })
+    })
+}
+
+/// Espectro con los tonos de familia de la propia paleta: violeta, azul, verde azulado, verde, oliva, coral, rosa.
+const PRISM: [u64; 7] = [1u64, 4u64, 2u64, 5u64, 6u64, 3u64, 0u64]
+
+priv fn prism(t: f32) -> ui.Color {
+    let x = t * 5.999
+    let i = x.to_u64()
+    ui.Color.mix_srgb(ui.Color.from_rgb(FAMILY_DARK[PRISM[i]], 1.0), ui.Color.from_rgb(FAMILY_DARK[PRISM[i + 1u64]], 1.0), x - i.to_f32())
+}
+
+priv fn draw_cd(theme: u64, p: Palette, d: f32, pos_ms: u64, code: str, time: str, mut v: ui.View<Msg>) {
+    let light = is_light(theme)
+    let r = d / 2.0
+    let turn = disc_angle(pos_ms)
+    let silver = ui.Color.from_rgb(if light { 0xdcdad5u32 } else { 0xb9b6b0u32 }, 1.0)
+    let ink = ui.Color.from_rgb(0x2a2723u32, 1.0)
+    // La corona es un arco grueso: el agujero queda abierto de verdad
+    v.canvas("plate", ui.Size { w: d, h: d }, { mut c, _t =>
+        let o = pt(r, r)
+        c.arc(o, r * 0.66, 0.0, TAU, ui.canvas.StrokeStyle { width: r * 0.62, ink: silver })
+        c.arc(o, r * 0.245, 0.0, TAU, ui.canvas.StrokeStyle { width: r * 0.21, ink: silver.with_alpha(if light { 0.42 } else { 0.24 }) })
+    })
+    v.canvas("light", ui.Size { w: d, h: d }, { mut c, _t =>
+        let o = pt(r, r)
+        let r0 = r * 0.36
+        let r1 = r * 0.962
+        for side in 0..2u64 {
+            let half = side.to_f32() * TAU / 2.0
+            // Prisma: gira con el disco
+            fan(mut c, o, r0, r1, turn + half - 60.0 * DEG, 78.0 * DEG, 16u64, { t => prism(t).with_alpha(0.80 * bell(t)) })
+            // Metal: la luz se queda quieta
+            fan(mut c, o, r0, r1, half + 100.0 * DEG, 30.0 * DEG, 8u64, { t => ui.Color.from_rgb(0xffffffu32, 0.62 * bell(t)) })
+            fan(mut c, o, r0, r1, half + 140.0 * DEG, 40.0 * DEG, 6u64, { t => ui.Color.from_rgb(0x3a3631u32, 0.30 * bell(t)) })
+        }
+        let rim = ink.with_alpha(0.22)
+        c.arc(o, r * 0.35, 0.0, TAU, ui.canvas.StrokeStyle { width: 1.0, ink: rim })
+        c.arc(o, r * 0.962, 0.0, TAU, ui.canvas.StrokeStyle { width: 0.8, ink: rim })
+        c.arc(o, r - 0.6, 0.0, TAU, ui.canvas.StrokeStyle { width: 1.0, ink: if light { p.fg_3.with_alpha(0.55) } else { ui.Color.from_rgb(0xffffffu32, 0.35) } })
+        c.arc(o, r * 0.14, 0.0, TAU, ui.canvas.StrokeStyle { width: 1.0, ink: if light { p.fg_3.with_alpha(0.5) } else { p.fg_3 } })
+        cut_text(mut c, o, 0.0, 0.0 - r * 0.66, r * 0.105, turn, code, ui.Color.mix_srgb(silver, ink, 0.86))
+        cut_text(mut c, o, 0.0, r * 0.66, r * 0.075, turn, time, ui.Color.mix_srgb(silver, ink, 0.66))
+    })
+}
+
+/// Etiqueta que se rellena: el mismo texto dos veces, y la capa de encima recortada a `frac`.
+priv fn draw_fill_tag(label: str, frac: f32, p: Palette, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let w = v.measure_text(label, font) + 20.0
+    let shell = v.style(ui.Style { border_w: 1.0, border: .Some(p.line_2), radius: 4.0, clip_children: true })
+    let fill = v.style(ui.Style { bg: .Some(p.fg), clip_children: true })
+    let under = v.style(ui.Style { font, color: .Some(p.fg), pad: ui.Insets.xy(10.0, 4.0) })
+    let over = v.style(ui.Style { font, color: .Some(p.bg), pad: ui.Insets.xy(10.0, 4.0) })
+    v.stack("tag", ui.Box { w: .Fixed(w), h: .Fixed(24.0), style: shell }) { mut v =>
+        v.text_box("u", label, .Fixed(w), .Fixed(24.0), under)
+        v.stack("fill", ui.Box { w: .Fixed(w * frac), h: .Fixed(24.0), style: fill }) { mut v =>
+            v.text_box("o", label, .Fixed(w), .Fixed(24.0), over)
+        }
+    }
+}
