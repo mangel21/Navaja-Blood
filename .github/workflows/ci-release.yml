@@ -1,0 +1,79 @@
+name: CI & Portable Windows Release (Blood)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Configure Git LF before checkout
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Verify LF line endings on .blood files
+        shell: pwsh
+        run: |
+          python -c "from pathlib import Path; bad = [str(p) for p in Path('.').rglob('*.blood') if b'\r\n' in p.read_bytes()]; assert not bad, f'CRLF found: {bad}'; print('LF OK')"
+
+      - name: Install Blood v0.0.25 toolchain
+        shell: pwsh
+        run: |
+          pwsh -File scripts/setup-blood-windows.ps1 -Version 0.0.25 -InstallLlvm -NoPathUpdate
+
+      - name: Check, lint and test workspace
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
+          blood check
+          blood lint
+          blood test
+
+      - name: Build release binaries
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
+          blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
+          blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
+
+      - name: Verify PE SUBSYSTEM:WINDOWS (no console window)
+        shell: pwsh
+        run: |
+          python -c "import struct; from pathlib import Path; b = Path('ui_spike/navaja-blood-ui.exe').read_bytes(); pe = struct.unpack_from('<I', b, 0x3C)[0]; sub = struct.unpack_from('<H', b, pe + 24 + 68)[0]; assert sub == 2, f'Expected subsystem 2, got {sub}'; print('SUBSYSTEM:WINDOWS OK')"
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item navaja-blood.exe dist\
+          Copy-Item ui_spike\navaja-blood-ui.exe dist\
+          Copy-Item scripts\instalar.ps1 dist\
+          Copy-Item README.md, LICENSE, CHANGELOG.md dist\
+          Compress-Archive -Path dist\* -DestinationPath Navaja-Blood-win64-portable.zip -Force
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Navaja-Blood-win64-portable
+          path: Navaja-Blood-win64-portable.zip
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Navaja-Blood-win64-portable.zip
+          generate_release_notes: true

@@ -1,4 +1,4 @@
-/// Aplicacion de escritorio nativa de Navaja v0.9 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
+/// Aplicacion de escritorio nativa de Navaja v1.0 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
 /// - Sin consola adjunta (`-Wl,/SUBSYSTEM:WINDOWS` en `package.blood`).
 /// - Primer `Present` real inmediato antes de escanear la carpeta inicial (`entrada disponible`).
 /// - Barra superior fija de 34 pt logicos reservada desde el primer fotograma (0 salto a 150 % DPI).
@@ -3376,7 +3376,7 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("engine_tag", "Navaja v0.9 · D3D12", st.meta)
+            v.text("engine_tag", "Navaja v1.0 · D3D12", st.meta)
         }
     }
 }

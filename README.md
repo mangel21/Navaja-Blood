@@ -4,7 +4,36 @@ Exploración y reescritura nativa de **Navaja** (explora, busca, convierte imág
 
 Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades explícitas mínimas y pruebas deterministas sobre `std.sys.MemFs`, `std.tasks.Tasks.Deterministic` y `std.Tape`) con una aplicación de escritorio nativa GPU (`ui_spike/navaja-blood-ui.exe`) sobre **Direct3D 12 + DirectWrite** y **cero WebView2**.
 
-Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería completo, las capacidades verificadas de Blood `v0.0.25`, las brechas reales en Windows y la hoja de ruta por fases.
+Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el diseño completo, [CHANGELOG.md](CHANGELOG.md) para el historial por versión y [`skills/navaja/SKILL.md`](skills/navaja/SKILL.md) para la skill lista para agentes.
+
+## Empezar a usar en 1 minuto (sin instalar Python, Node, WebView2 ni programas externos)
+
+1. **Opción más rápida (portable):** descarga `Navaja-Blood-win64-portable.zip` desde [Releases](https://github.com/mangel21/Navaja-Blood/releases), descomprímelo donde quieras y abre `navaja-blood-ui.exe`.
+2. **Instalar en tu cuenta de Windows (sin permisos de administrador):**
+   ```powershell
+   pwsh -File scripts\instalar.ps1 -Escritorio -MenuContextual -InicioRapido
+   ```
+   - Instala `navaja-blood.exe` y `navaja-blood-ui.exe` en `%LOCALAPPDATA%\Programs\Navaja-Blood`, añade la CLI al `PATH` del usuario, crea accesos directos, registra «Abrir con Navaja (Blood)» en el menú contextual y (opcionalmente) activa `--precargar` en bandeja.
+   - Usa `-SoloCarpeta -Destino <ruta>` para una copia portátil sin tocar el `PATH` ni el Menú Inicio, o `-Desinstalar` para retirarlo limpiamente.
+
+### Qué funciona 100 % sin dependencias externas (solo Windows 10/11)
+
+| Función | Navaja-Blood v1.0 |
+|---|---|
+| Explorador Win32 `FindFirstFileExW`, pestañas, búsqueda paralela, `Ctrl+P`, `F1`, `F2` lote atómico, `Ctrl+Z`, `Ctrl+D`, `DoDragDrop`, iconos del Shell | 100 % nativo GPU D3D12 |
+| Visor de fotos nivel Zeiger (EXIF puro en Blood, zoom, rotación `R`, vecinos sin descargar OneDrive `CLOUD_ONLY`, Papelera) | 100 % nativo GPU D3D12 |
+| Reproductor de audio (MP3/WAV/M4A/AAC/FLAC/WMA, forma de onda, cola de carpeta, pausa/seek) | 100 % nativo (MF + WASAPI, cero `ffplay`) |
+| Reproductor de vídeo H.264 en NV12 + audio sincronizado + *seek* | 100 % nativo (MF + WASAPI + D3D12) |
+| Lector y editor de PDF (renderizado nítido hasta 16 Mpx, claro/oscuro `T`, zoom, unir/extraer) | 100 % nativo (`Windows.Data.Pdf` + `pkg/pdf`) |
+| Conversión de imágenes en lote paralelo | 100 % nativo (`pkg/image`, 6 formatos) |
+| Conversión de datos y documentos (`CSV ⇄ JSON ⇄ TSV ⇄ Markdown ⇄ HTML`) y `ZIP` (anti *zip-slip*) | 100 % nativo (`convert_engine.blood`, cero FFI) |
+| CLI para agentes de IA (`mapa`, `duplicados` BLAKE3, `mover --simular`, `datos`, `doc`, `zip`, `--json`) | 100 % nativo |
+| *Opcional (solo si está en `PATH`):* vídeos HEVC/MKV/WebM sin códec nativo de Windows | Fallback automático a `ffmpeg` en Job Object |
+
+## Novedades en v1.0.0 (entrega portable cero fricción, CI/Release y cierre)
+
+- **Instalador portable sin administrador (`scripts/instalar.ps1`), CI/Release en GitHub Actions (`.github/workflows/ci-release.yml`), licencia MIT (`LICENSE`), `CHANGELOG.md` y `ARCHITECTURE.md` v1.0.**
+- **Validación integral v1.0:** 60/60 pruebas (40 del núcleo + 20 de interfaz), 0 avisos de lint, 0 CRLF, PE `SUBSYSTEM:WINDOWS` (= 2), pruebas pesadas (PDF 100 páginas, CSV 50.000 filas, ZIP 100 archivos + protección *anti zip-slip*), regresiones gráficas y benchmarks A/B y B/A.
 
 ## Novedades en v0.9 (explorador completo: lote, duplicar, deshacer, arrastre fuera y ventana fijada)
 
@@ -108,18 +137,19 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 - **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto thin`.
 - `blood check`: **OK** en todo el workspace.
 - `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
-- `blood test`: **78/78 pruebas en verde** (58 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, `pkg/zip`, conversión de datos y documentos, renombrado por lotes, duplicado y deshacer, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 20 pruebas deterministas de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` lista virtualizada de 2.000 filas sobre los 4 temas, vecinos, giro, zoom y modos audio/vídeo/PDF del visor).
+- `blood test`: **60/60 pruebas en verde** (40 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, `pkg/zip`, conversión de datos y documentos, renombrado por lotes, duplicado y deshacer, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 20 pruebas deterministas de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul`, lista virtualizada de 2.000 filas sobre los 4 temas, vecinos, giro, zoom y modos audio/vídeo/PDF del visor).
 - **Binarios compilados (`--release --opt 3 --lto thin`):**
   - `navaja-blood.exe`: **2,58 MiB** (2.710.016 bytes, CLI nativa con `FindFirstFileExW` en un pase, protección contra bucles de enlaces y OneDrive `CLOUD_ONLY`).
   - `ui_spike/navaja-blood-ui.exe`: **4,09 MiB** (4.285.440 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation + WASAPI nativos, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
-- **Benchmarks gráficos v0.6 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
-  - Proceso creado: **22,6 ms** (pico 27,5 ms).
-  - Ventana principal · entrada disponible / todo montado: **570,0 ms** (pico 580,5) / **589,0 ms** (pico 622,9) · desde lanzador `ShellExecuteExW`: **599,2 ms** / **626,0 ms** (vs 2.640 ms Python).
-  - JPEG 1200×800 en frío (EXIF + GPU D3D12): **571,0 ms** (pico 599,7; todo montado **580,5 ms** vs 2.440 ms Python).
-  - JPEG 1200×800 con Inicio rápido (`--precargar`, mismo `HWND`): **93,0 ms** (mín. 88,7 / pico 108,5 ms; entrega 40,8 ms).
-  - Vídeo H.264 720p en frío (reproducción viva D3D12 + Media Foundation, cero `ffmpeg`): **654,9 ms** (mín. 631,0 / pico **678,7 ms** vs 2.750 ms Python y 954,5 ms v0.5).
-  - Vídeo HEVC `.mov` en frío (GPU D3D12 + fallback `ffmpeg`): **895,5 ms** (mín. 879,6 / pico **926,6 ms** vs 2.500–2.900 ms Python).
-  - Agente `mapa` 10.000 archivos (20×500): **37,2 ms** (mín. 33,4 / pico **58,4 ms**) vs 37,7 ms Rust y 284,7 ms Python.
+- **Benchmarks gráficos v1.0 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
+  - Proceso creado: **23,6 ms** (pico 25,9 ms).
+  - Ventana principal · entrada disponible / todo montado: **576,9 ms** (pico 598,7) / **605,3 ms** (pico 628,2) · desde lanzador `ShellExecuteExW`: **607,3 ms** / **646,5 ms** (vs 2.640 ms Python).
+  - JPEG 1200×800 en frío (EXIF + GPU D3D12): **617,4 ms** (todo montado **626,6 ms** vs 2.440 ms visor Python).
+  - JPEG 1200×800 con Inicio rápido (`--precargar`, mismo `HWND`): **96,8 ms** (mín. 84,0 / pico 111,4 ms; entrega 42,5 ms).
+  - Vídeo H.264 720p en frío (reproducción viva D3D12 + Media Foundation NV12 + WASAPI, cero `ffmpeg`): **638,8 ms** (mín. 591,0 / pico **691,9 ms** vs 2.750 ms Python).
+  - Vídeo HEVC `.mov` en frío (GPU D3D12 + fallback `ffmpeg`): **644,2 ms** (mín. 638,1 / pico **667,1 ms** vs 2.500–2.900 ms Python).
+  - Agente `mapa` 10.000 archivos (20×500): **39,1 ms** (mín. 37,6 / pico **45,7 ms**) vs 43,0 ms Rust y 284,7 ms Python.
+  - Pruebas pesadas v1.0: PDF 100 páginas extraer en **27,4 ms**, CSV 50.000 filas → JSON en **63,5 ms**, ZIP 100 archivos roundtrip en **221,0 ms** (y rechazo *zip-slip*).
 - **Benchmarks CLI y motores v0.3 (mediana, 16 hilos):**
   - Arranque frío CLI (`formatos`): **17,0 ms** (vs 21,8 ms Rust / 174,7 ms Python).
   - Listar 10.000 archivos (`ls`): **42,5 ms** (vs 40,3 ms Rust / 184,1 ms Python).
@@ -160,7 +190,7 @@ Desde la raíz del repositorio (`Navaja-Blood`):
 blood check
 blood lint
 
-# Ejecutar las 78 pruebas deterministas (núcleo + interfaz headless)
+# Ejecutar las 60 pruebas deterministas (núcleo + interfaz headless)
 blood test
 
 # Compilar CLI y aplicación de escritorio nativa GPU
@@ -224,5 +254,6 @@ blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja
 | [`skills/navaja/SKILL.md`](skills/navaja/SKILL.md) | Skill lista para instalar en agentes de IA |
 | [`src/main.blood`](src/main.blood) | Entrada CLI (`formatos`, `paginas`, `ls`, `buscar`, `convertir`, `datos`, `doc`, `zip`, `pdf`, `visor`, `reservar`, `cambio`) |
 | [`ui_spike/main.blood`](ui_spike/main.blood) | App de escritorio nativa Direct3D 12 + DirectWrite (3 vistas, 4 temas, lista virtualizada, pestañas, multiselección, visores de foto, vídeo, audio y PDF, y pruebas `FakeShell`) |
+| [`scripts/instalar.ps1`](scripts/instalar.ps1) | Instalador portable sin permisos de administrador (`-Escritorio`, `-MenuContextual`, `-InicioRapido`, `-SoloCarpeta`, `-Desinstalar`) |
 | [`scripts/setup-blood-windows.ps1`](scripts/setup-blood-windows.ps1) | Verificación de requisitos e instalación de LLVM + Blood `v0.0.25` en Windows |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Análisis técnico de viabilidad, brechas y plan de migración por fases |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Arquitectura completa v1.0 (núcleo puro, D3D12, MF/WASAPI, `Windows.Data.Pdf` y Shell Win32) |
