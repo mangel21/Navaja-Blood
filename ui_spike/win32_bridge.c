@@ -4,6 +4,12 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <shcore.h>
+#include <windows.foundation.h>
+#include <windows.storage.streams.h>
+#include <windows.data.pdf.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -243,58 +249,53 @@ int32_t navaja_win32_pop_ipc_open(uint8_t *out, size_t cap) {
     return res;
 }
 
-/* Proteccion OneDrive fail-closed con soporte de rutas largas (\\?\ y \\?\UNC\). */
-int32_t navaja_win32_is_cloud_only(const uint8_t *path_utf8, size_t len) {
-    if (!path_utf8 || len == 0) return 0;
+/* UTF-8 -> ruta absoluta con prefijo \\?\ o \\?\UNC\ (rutas largas). La libera quien llama; NULL si no se puede. */
+static wchar_t *extended_path_from_utf8(const uint8_t *path_utf8, size_t len) {
+    if (!path_utf8 || len == 0 || len > 0x7FFFFFFF) return NULL;
     int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, NULL, 0);
-    if (wlen <= 0 || wlen >= 32000) return 1;
+    if (wlen <= 0 || wlen >= 32000) return NULL;
     wchar_t *raw = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
-    if (!raw) return 1;
+    if (!raw) return NULL;
     MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, raw, wlen);
     raw[wlen] = L'\0';
     for (int i = 0; i < wlen; i++) {
         if (raw[i] == L'/') raw[i] = L'\\';
     }
 
-    DWORD full_cap = GetFullPathNameW(raw, 0, NULL, NULL);
-    wchar_t *full = raw;
-    if (full_cap > 0 && full_cap < 32700) {
-        wchar_t *tmp = (wchar_t *)malloc((size_t)(full_cap + 1) * sizeof(wchar_t));
-        if (tmp) {
-            if (GetFullPathNameW(raw, full_cap + 1, tmp, NULL) > 0) {
-                full = tmp;
-            } else {
-                free(tmp);
-            }
-        }
+    DWORD cap = GetFullPathNameW(raw, 0, NULL, NULL);
+    wchar_t *full = (cap > 0 && cap < 32700) ? (wchar_t *)malloc((size_t)(cap + 1) * sizeof(wchar_t)) : NULL;
+    DWORD n = full ? GetFullPathNameW(raw, cap + 1, full, NULL) : 0;
+    free(raw);
+    if (n == 0 || n > cap) {
+        free(full);
+        return NULL;
     }
 
-    size_t flen = wcslen(full);
-    wchar_t *ext = NULL;
-    const wchar_t *query = full;
-    if (flen >= 4 && wcsncmp(full, L"\\\\?\\", 4) == 0) {
-        query = full;
-    } else if (flen >= 2 && full[0] == L'\\' && full[1] == L'\\') {
-        ext = (wchar_t *)malloc((flen + 9) * sizeof(wchar_t));
-        if (ext) {
-            wcscpy_s(ext, flen + 9, L"\\\\?\\UNC\\");
-            wcscat_s(ext, flen + 9, full + 2);
-            query = ext;
-        }
-    } else {
-        ext = (wchar_t *)malloc((flen + 6) * sizeof(wchar_t));
-        if (ext) {
-            wcscpy_s(ext, flen + 6, L"\\\\?\\");
-            wcscat_s(ext, flen + 6, full);
-            query = ext;
-        }
+    const wchar_t *prefix = L"\\\\?\\";
+    const wchar_t *rest = full;
+    if (wcsncmp(full, L"\\\\?\\", 4) == 0 || wcsncmp(full, L"\\\\.\\", 4) == 0) return full;
+    if (full[0] == L'\\' && full[1] == L'\\') {
+        prefix = L"\\\\?\\UNC\\";
+        rest = full + 2;
     }
+    size_t out_cap = wcslen(prefix) + wcslen(rest) + 1;
+    wchar_t *out = (wchar_t *)malloc(out_cap * sizeof(wchar_t));
+    if (out) {
+        wcscpy_s(out, out_cap, prefix);
+        wcscat_s(out, out_cap, rest);
+    }
+    free(full);
+    return out;
+}
 
+/* Proteccion OneDrive fail-closed: si no se puede saber, se trata como solo en la nube. */
+int32_t navaja_win32_is_cloud_only(const uint8_t *path_utf8, size_t len) {
+    if (!path_utf8 || len == 0) return 0;
+    wchar_t *query = extended_path_from_utf8(path_utf8, len);
+    if (!query) return 1;
     DWORD attrs = GetFileAttributesW(query);
     DWORD err = (attrs == INVALID_FILE_ATTRIBUTES) ? GetLastError() : 0;
-    if (ext) free(ext);
-    if (full != raw) free(full);
-    free(raw);
+    free(query);
 
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME) {
@@ -2453,8 +2454,378 @@ int32_t navaja_win32_video_codec(uint8_t *out, size_t cap) {
     return n;
 }
 
+/* =========================================================================
+ * Lector de PDF con Windows.Data.Pdf (componente del sistema, sin DLL de terceros)
+ *
+ * El hilo de interfaz es STA o aun no tiene COM: iniciar ahi un MTA romperia los dialogos de
+ * archivo. Todo WinRT vive en un hilo MTA propio y las llamadas esperan su respuesta.
+ * ========================================================================= */
+
+typedef __x_ABI_CWindows_CData_CPdf_CIPdfDocument PdfDoc;
+typedef __x_ABI_CWindows_CData_CPdf_CIPdfDocumentStatics PdfDocStatics;
+typedef __x_ABI_CWindows_CData_CPdf_CIPdfPage PdfPage;
+typedef __x_ABI_CWindows_CData_CPdf_CIPdfPageRenderOptions PdfRenderOptions;
+typedef __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream RaStream;
+typedef __FIAsyncOperation_1_Windows__CData__CPdf__CPdfDocument PdfLoadOp;
+
+static const IID PDF_IID_IRandomAccessStream =
+    {0x905a0fe1, 0xbc53, 0x11df, {0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda}};
+static const IID PDF_IID_IPdfDocumentStatics =
+    {0x433a0b5f, 0xc007, 0x4788, {0x90, 0xf2, 0x08, 0x14, 0x3d, 0x92, 0x25, 0x99}};
+static const IID PDF_IID_IPdfPageRenderOptions =
+    {0x3c98056f, 0xb7cf, 0x4c29, {0x9a, 0x04, 0x52, 0xd9, 0x02, 0x67, 0xf4, 0x25}};
+static const IID PDF_IID_IAsyncInfo =
+    {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const GUID PDF_BMP_ENCODER_ID =
+    {0x69be8bb4, 0xd66d, 0x47c8, {0x86, 0x5a, 0xed, 0x15, 0x89, 0x43, 0x37, 0x82}};
+
+#define PDF_ERR (-1)
+#define PDF_ERR_SMALL_BUFFER (-2)
+#define PDF_ERR_CLOUD_ONLY (-3)
+#define PDF_ERR_PASSWORD (-4)
+#define PDF_ASYNC_TIMEOUT_MS 20000u
+/* Lo que devuelve Windows.Data.Pdf ante un documento cifrado (medido; no figura en el SDK). */
+#define PDF_E_NEEDS_PASSWORD ((HRESULT)0x80048040L)
+
+typedef enum { PDF_JOB_NONE, PDF_JOB_OPEN, PDF_JOB_RENDER, PDF_JOB_CLOSE, PDF_JOB_QUIT } PdfJobKind;
+
+typedef struct {
+    PdfJobKind kind;
+    const wchar_t *path;
+    uint32_t page, max_w, max_h;
+    int32_t dark;
+    uint8_t *out;
+    size_t cap;
+    uint64_t *dims;
+    int32_t result;
+} PdfJob;
+
+/* Solo los toca el hilo de interfaz (trabajo y eventos) o el hilo PDF (documento). */
+static HANDLE g_pdf_thread = NULL;
+static HANDLE g_pdf_request = NULL;
+static HANDLE g_pdf_done = NULL;
+static PdfJob g_pdf_job;
+static RaStream *g_pdf_stream = NULL;
+static PdfDoc *g_pdf_doc = NULL;
+static uint32_t g_pdf_pages = 0;
+/* Pixeles que devuelve Windows por cada unidad pedida: sigue al DPI y se corrige con lo medido. */
+static double g_pdf_px_scale = 0.0;
+
+static HRESULT pdf_wait_async(IUnknown *op) {
+    IAsyncInfo *info = NULL;
+    HRESULT hr = IUnknown_QueryInterface(op, &PDF_IID_IAsyncInfo, (void **)&info);
+    if (FAILED(hr)) return hr;
+    AsyncStatus st = Started;
+    ULONGLONG deadline = GetTickCount64() + PDF_ASYNC_TIMEOUT_MS;
+    int cancelled = 0;
+    for (;;) {
+        hr = IAsyncInfo_get_Status(info, &st);
+        if (FAILED(hr) || st != Started) break;
+        if (GetTickCount64() > deadline) {
+            if (cancelled) break;
+            IAsyncInfo_Cancel(info);
+            cancelled = 1;
+            deadline = GetTickCount64() + 1000;
+        }
+        Sleep(1);
+    }
+    if (SUCCEEDED(hr) && st == Error) {
+        HRESULT code = E_FAIL;
+        IAsyncInfo_get_ErrorCode(info, &code);
+        hr = FAILED(code) ? code : E_FAIL;
+    } else if (SUCCEEDED(hr) && st != Completed) {
+        hr = E_ABORT;
+    }
+    IAsyncInfo_Release(info);
+    return hr;
+}
+
+static void pdf_do_close(void) {
+    if (g_pdf_doc) __x_ABI_CWindows_CData_CPdf_CIPdfDocument_Release(g_pdf_doc);
+    if (g_pdf_stream) __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream_Release(g_pdf_stream);
+    g_pdf_doc = NULL;
+    g_pdf_stream = NULL;
+    g_pdf_pages = 0;
+}
+
+static int32_t pdf_do_open(const wchar_t *path) {
+    pdf_do_close();
+    HRESULT hr = CreateRandomAccessStreamOnFile(path, FileAccessMode_Read, &PDF_IID_IRandomAccessStream, (void **)&g_pdf_stream);
+    if (FAILED(hr) || !g_pdf_stream) return PDF_ERR;
+
+    static const wchar_t cls[] = L"Windows.Data.Pdf.PdfDocument";
+    HSTRING_HEADER hdr;
+    HSTRING name = NULL;
+    PdfDocStatics *statics = NULL;
+    PdfLoadOp *op = NULL;
+    hr = WindowsCreateStringReference(cls, ARRAYSIZE(cls) - 1, &hdr, &name);
+    if (SUCCEEDED(hr)) hr = RoGetActivationFactory(name, &PDF_IID_IPdfDocumentStatics, (void **)&statics);
+    if (SUCCEEDED(hr)) {
+        hr = __x_ABI_CWindows_CData_CPdf_CIPdfDocumentStatics_LoadFromStreamAsync(statics, g_pdf_stream, &op);
+        __x_ABI_CWindows_CData_CPdf_CIPdfDocumentStatics_Release(statics);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = pdf_wait_async((IUnknown *)op);
+        if (SUCCEEDED(hr)) hr = __FIAsyncOperation_1_Windows__CData__CPdf__CPdfDocument_GetResults(op, &g_pdf_doc);
+        __FIAsyncOperation_1_Windows__CData__CPdf__CPdfDocument_Release(op);
+    }
+    UINT32 pages = 0;
+    if (SUCCEEDED(hr) && g_pdf_doc) __x_ABI_CWindows_CData_CPdf_CIPdfDocument_get_PageCount(g_pdf_doc, &pages);
+    if (pages == 0 || pages > 0x7FFFFFFF) {
+        pdf_do_close();
+        return hr == PDF_E_NEEDS_PASSWORD || hr == HRESULT_FROM_WIN32(ERROR_WRONG_PASSWORD) ? PDF_ERR_PASSWORD : PDF_ERR;
+    }
+    g_pdf_pages = pages;
+    return (int32_t)pages;
+}
+
+static PdfRenderOptions *pdf_render_options(uint32_t w, uint32_t h) {
+    static const wchar_t cls[] = L"Windows.Data.Pdf.PdfPageRenderOptions";
+    HSTRING_HEADER hdr;
+    HSTRING name = NULL;
+    IInspectable *obj = NULL;
+    PdfRenderOptions *opts = NULL;
+    if (FAILED(WindowsCreateStringReference(cls, ARRAYSIZE(cls) - 1, &hdr, &name))) return NULL;
+    if (FAILED(RoActivateInstance(name, &obj)) || !obj) return NULL;
+    IInspectable_QueryInterface(obj, &PDF_IID_IPdfPageRenderOptions, (void **)&opts);
+    IInspectable_Release(obj);
+    if (!opts) return NULL;
+    if (FAILED(__x_ABI_CWindows_CData_CPdf_CIPdfPageRenderOptions_put_DestinationWidth(opts, w)) ||
+        FAILED(__x_ABI_CWindows_CData_CPdf_CIPdfPageRenderOptions_put_DestinationHeight(opts, h)) ||
+        FAILED(__x_ABI_CWindows_CData_CPdf_CIPdfPageRenderOptions_put_BitmapEncoderId(opts, PDF_BMP_ENCODER_ID))) {
+        __x_ABI_CWindows_CData_CPdf_CIPdfPageRenderOptions_Release(opts);
+        return NULL;
+    }
+    return opts;
+}
+
+/* Pinta la pagina como BMP en memoria. Devuelve el IStream (lo libera quien llama) o NULL. */
+static IStream *pdf_render_bmp(PdfPage *page, uint32_t w, uint32_t h) {
+    PdfRenderOptions *opts = pdf_render_options(w, h);
+    if (!opts) return NULL;
+    IStream *mem = NULL;
+    RaStream *ras = NULL;
+    __x_ABI_CWindows_CFoundation_CIAsyncAction *op = NULL;
+    HRESULT hr = CreateStreamOnHGlobal(NULL, TRUE, &mem);
+    if (SUCCEEDED(hr)) hr = CreateRandomAccessStreamOverStream(mem, BSOS_DEFAULT, &PDF_IID_IRandomAccessStream, (void **)&ras);
+    if (SUCCEEDED(hr)) hr = __x_ABI_CWindows_CData_CPdf_CIPdfPage_RenderWithOptionsToStreamAsync(page, ras, opts, &op);
+    if (SUCCEEDED(hr)) {
+        hr = pdf_wait_async((IUnknown *)op);
+        __x_ABI_CWindows_CFoundation_CIAsyncAction_Release(op);
+    }
+    if (ras) __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream_Release(ras);
+    __x_ABI_CWindows_CData_CPdf_CIPdfPageRenderOptions_Release(opts);
+    if (FAILED(hr) && mem) {
+        IStream_Release(mem);
+        mem = NULL;
+    }
+    return mem;
+}
+
+typedef struct {
+    const uint8_t *px;
+    uint32_t w, h, bpp;
+    size_t stride;
+    int bottom_up;
+} BmpView;
+
+static int bmp_parse(const uint8_t *b, size_t len, BmpView *v) {
+    if (!b || len < 54 || b[0] != 'B' || b[1] != 'M') return 0;
+    uint32_t off;
+    int32_t w, h;
+    uint16_t bits;
+    memcpy(&off, b + 10, 4);
+    memcpy(&w, b + 18, 4);
+    memcpy(&h, b + 22, 4);
+    memcpy(&bits, b + 28, 2);
+    if (w <= 0 || h == 0 || h == INT32_MIN || w > 32768 || h > 32768 || h < -32768) return 0;
+    if (bits != 24 && bits != 32) return 0;
+    v->w = (uint32_t)w;
+    v->h = (uint32_t)(h < 0 ? -h : h);
+    v->bpp = bits / 8u;
+    v->stride = ((size_t)v->w * v->bpp + 3u) & ~(size_t)3u;
+    v->bottom_up = h > 0;
+    if (off > len || v->stride * v->h > len - off) return 0;
+    v->px = b + off;
+    return 1;
+}
+
+static void bmp_to_rgba(const BmpView *v, int invert, uint8_t *out) {
+    const uint8_t flip = invert ? 0xFF : 0x00;
+    for (uint32_t y = 0; y < v->h; y++) {
+        const uint8_t *src = v->px + (size_t)(v->bottom_up ? v->h - 1u - y : y) * v->stride;
+        uint8_t *dst = out + (size_t)y * v->w * 4u;
+        for (uint32_t x = 0; x < v->w; x++, src += v->bpp, dst += 4) {
+            dst[0] = src[2] ^ flip;
+            dst[1] = src[1] ^ flip;
+            dst[2] = src[0] ^ flip;
+            dst[3] = 255;
+        }
+    }
+}
+
+static double pdf_initial_px_scale(void) {
+    UINT dpi = GetDpiForSystem();
+    return dpi >= 96 ? dpi / 96.0 : 1.0;
+}
+
+static int32_t pdf_do_render(const PdfJob *job) {
+    if (!g_pdf_doc || job->page >= g_pdf_pages) return PDF_ERR;
+    PdfPage *page = NULL;
+    if (FAILED(__x_ABI_CWindows_CData_CPdf_CIPdfDocument_GetPage(g_pdf_doc, job->page, &page)) || !page) return PDF_ERR;
+    __x_ABI_CWindows_CFoundation_CSize size = {0, 0};
+    __x_ABI_CWindows_CData_CPdf_CIPdfPage_get_Size(page, &size);
+
+    int32_t result = PDF_ERR;
+    if (g_pdf_px_scale <= 0.0) g_pdf_px_scale = pdf_initial_px_scale();
+    /* Si la escala real no era la supuesta (otro monitor, otro DPI), el segundo intento la usa medida. */
+    for (int attempt = 0; attempt < 3 && size.Width > 0.0f && size.Height > 0.0f; attempt++) {
+        double fit_w = job->max_w / g_pdf_px_scale / size.Width;
+        double fit_h = job->max_h / g_pdf_px_scale / size.Height;
+        double fit = fit_w < fit_h ? fit_w : fit_h;
+        uint32_t req_w = (uint32_t)(size.Width * fit);
+        uint32_t req_h = (uint32_t)(size.Height * fit);
+        if (req_w < 1) req_w = 1;
+        if (req_h < 1) req_h = 1;
+
+        IStream *mem = pdf_render_bmp(page, req_w, req_h);
+        if (!mem) break;
+        STATSTG stat;
+        HGLOBAL block = NULL;
+        ZeroMemory(&stat, sizeof(stat));
+        HRESULT hr = IStream_Stat(mem, &stat, STATFLAG_NONAME);
+        if (SUCCEEDED(hr)) hr = GetHGlobalFromStream(mem, &block);
+        const uint8_t *bytes = SUCCEEDED(hr) ? (const uint8_t *)GlobalLock(block) : NULL;
+        BmpView bmp;
+        int again = 0;
+        if (bmp_parse(bytes, (size_t)stat.cbSize.QuadPart, &bmp)) {
+            double measured_w = (double)bmp.w / req_w;
+            double measured_h = (double)bmp.h / req_h;
+            double measured = measured_w > measured_h ? measured_w : measured_h;
+            int too_big = bmp.w > job->max_w || bmp.h > job->max_h;
+            int too_small = measured < g_pdf_px_scale * 0.95;
+            if ((too_big || too_small) && attempt < 2 && req_w >= 32 && req_h >= 32) {
+                g_pdf_px_scale = measured;
+                again = 1;
+            } else if (!too_big) {
+                size_t needed = (size_t)bmp.w * bmp.h * 4u;
+                job->dims[0] = bmp.w;
+                job->dims[1] = bmp.h;
+                if (needed > INT32_MAX) {
+                    result = PDF_ERR;
+                } else if (needed > job->cap) {
+                    result = PDF_ERR_SMALL_BUFFER;
+                } else {
+                    bmp_to_rgba(&bmp, job->dark != 0, job->out);
+                    result = (int32_t)needed;
+                }
+            }
+        }
+        if (bytes) GlobalUnlock(block);
+        IStream_Release(mem);
+        if (!again) break;
+    }
+    __x_ABI_CWindows_CData_CPdf_CIPdfPage_Release(page);
+    return result;
+}
+
+/* El primer dibujo de Windows.Data.Pdf tarda ~250 ms (crea su dispositivo grafico). Se hace nada
+ * mas abrir, sin bloquear a quien abrio, para que se solape con la creacion de la ventana. */
+static void pdf_warm_up(void) {
+    static int done = 0;
+    static uint8_t px[64 * 64 * 4];
+    if (done || !g_pdf_doc) return;
+    done = 1;
+    uint64_t dims[2];
+    PdfJob job = {.kind = PDF_JOB_RENDER, .max_w = 64, .max_h = 64, .out = px, .cap = sizeof(px), .dims = dims};
+    pdf_do_render(&job);
+}
+
+static DWORD WINAPI pdf_thread(LPVOID param) {
+    (void)param;
+    int ready = SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED));
+    for (int quit = 0; !quit;) {
+        WaitForSingleObject(g_pdf_request, INFINITE);
+        g_pdf_job.result = ready ? 0 : PDF_ERR;
+        if (ready && g_pdf_job.kind == PDF_JOB_OPEN) g_pdf_job.result = pdf_do_open(g_pdf_job.path);
+        if (ready && g_pdf_job.kind == PDF_JOB_RENDER) g_pdf_job.result = pdf_do_render(&g_pdf_job);
+        if (g_pdf_job.kind == PDF_JOB_CLOSE) pdf_do_close();
+        if (g_pdf_job.kind == PDF_JOB_QUIT) {
+            pdf_do_close();
+            if (ready) RoUninitialize();
+            quit = 1;
+        }
+        int opened = g_pdf_job.kind == PDF_JOB_OPEN;
+        SetEvent(g_pdf_done);
+        if (opened) pdf_warm_up();
+    }
+    return 0;
+}
+
+static int pdf_thread_start(void) {
+    if (g_pdf_thread) return 1;
+    if (!g_pdf_request) g_pdf_request = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_pdf_done) g_pdf_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_pdf_request || !g_pdf_done) return 0;
+    g_pdf_thread = CreateThread(NULL, 0, pdf_thread, NULL, 0, NULL);
+    return g_pdf_thread != NULL;
+}
+
+/* Las esperas de WinRT ya tienen tope, asi que el hilo siempre contesta. */
+static int32_t pdf_run(PdfJob job) {
+    if (!pdf_thread_start()) return PDF_ERR;
+    g_pdf_job = job;
+    SetEvent(g_pdf_request);
+    WaitForSingleObject(g_pdf_done, INFINITE);
+    int32_t result = g_pdf_job.result;
+    ZeroMemory(&g_pdf_job, sizeof(g_pdf_job));
+    return result;
+}
+
+/* Numero de paginas; <= 0 si falla (-3 solo en la nube, -4 con contrasena). */
+int32_t navaja_win32_pdf_open(const uint8_t *path_utf8, size_t len) {
+    if (!path_utf8 || len == 0) return PDF_ERR;
+    if (navaja_win32_is_cloud_only(path_utf8, len) != 0) return PDF_ERR_CLOUD_ONLY;
+    wchar_t *path = extended_path_from_utf8(path_utf8, len);
+    if (!path) return PDF_ERR;
+    PdfJob job = {.kind = PDF_JOB_OPEN, .path = path};
+    int32_t pages = pdf_run(job);
+    free(path);
+    return pages;
+}
+
+/* Bytes RGBA escritos, -2 si `cap` no llega (con las medidas en `dims_out`) o -1 si falla. */
+int32_t navaja_win32_pdf_render_rgba(uint32_t page_index, uint32_t max_w, uint32_t max_h, int32_t dark_invert,
+                                     uint8_t *out_rgba, size_t cap, uint64_t *dims_out, size_t dims_len) {
+    if (!dims_out || dims_len < 2 || (!out_rgba && cap > 0) || max_w == 0 || max_h == 0 || !g_pdf_thread) return PDF_ERR;
+    PdfJob job = {.kind = PDF_JOB_RENDER, .page = page_index, .max_w = max_w, .max_h = max_h,
+                  .dark = dark_invert, .out = out_rgba, .cap = cap, .dims = dims_out};
+    return pdf_run(job);
+}
+
+void navaja_win32_pdf_close(void) {
+    if (!g_pdf_thread) return;
+    PdfJob job = {.kind = PDF_JOB_CLOSE};
+    pdf_run(job);
+}
+
+static void pdf_shutdown(void) {
+    if (g_pdf_thread) {
+        PdfJob job = {.kind = PDF_JOB_QUIT};
+        pdf_run(job);
+        WaitForSingleObject(g_pdf_thread, 2000);
+        CloseHandle(g_pdf_thread);
+        g_pdf_thread = NULL;
+    }
+    if (g_pdf_request) CloseHandle(g_pdf_request);
+    if (g_pdf_done) CloseHandle(g_pdf_done);
+    g_pdf_request = NULL;
+    g_pdf_done = NULL;
+}
+
 /* Al salir (ventana ya cerrada): cierra todo y da un margen acotado a los hilos para soltar MF/WASAPI. */
 int32_t navaja_win32_media_shutdown(void) {
+    pdf_shutdown();
     navaja_win32_video_close();
     navaja_win32_audio_close();
     for (int i = 0; i < 150 && g_media_threads > 0; i++) Sleep(10);

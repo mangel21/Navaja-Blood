@@ -6,6 +6,21 @@ Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades expl
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería completo, las capacidades verificadas de Blood `v0.0.25`, las brechas reales en Windows y la hoja de ruta por fases.
 
+## Novedades en v0.8 (lector de PDF nativo en GPU, datos, documentos, ZIP y borrado reversible)
+
+- **Lector de PDF (`ui_spike/win32_bridge.c` + `ui_spike/main.blood`):** dibuja las páginas con `Windows.Data.Pdf`, el motor que ya trae Windows, y las pinta como textura en Direct3D 12. Sin dependencias externas. Se abre desde Archivos o con `--abrir documento.pdf`, en la misma ventana.
+  - `←`/`→`, `RePág`/`AvPág` o la rueda cambian de página; `+`/`-`/`0` y `Ctrl`+rueda, el zoom; `T` alterna el papel claro (por defecto) y el modo oscuro. «Editar páginas…» lleva el archivo a la vista PDF para unir o extraer.
+  - Tras el zoom o al cambiar el tamaño de la ventana, la página se vuelve a dibujar nítida, un píxel por píxel de pantalla, hasta 16 Mpx; más allá amplía la GPU.
+  - Admite rutas largas (`\\?\`), no bloquea el archivo mientras está abierto y no descarga los que solo están en la nube. Los PDF con contraseña se avisan, pero no se abren.
+- **Motor de conversión puro (`src/convert_engine.blood`, cero FFI):**
+  - **Datos:** CSV ⇄ JSON ⇄ TSV ⇄ Markdown ⇄ HTML. Lee CSV según RFC 4180, detecta `,`, `;` o tabulador y acepta UTF-8 con BOM y Windows-1252. A JSON solo pasan como número los valores que al volver dan el mismo texto: `007` o un DNI largo siguen siendo texto.
+  - **Documentos:** Markdown → página HTML monocroma y HTML → texto. El HTML incrustado en el Markdown se muestra como texto y los enlaces `javascript:` se descartan.
+  - **ZIP:** crear y extraer. Si una sola entrada sale de la carpeta (`..`, rutas absolutas, unidades, `:`), se rechaza el ZIP entero antes de escribir nada. Nunca reemplaza al extraer: los nombres repetidos se numeran.
+- **CLI:** `navaja datos`, `navaja doc`, `navaja zip crear` y `navaja zip extraer`.
+- **App:** Convertir admite los formatos nuevos y propone un destino posible según el primer archivo; «Crear ZIP» y «Extraer ZIP» están en Convertir y en Archivos.
+- **«Eliminar» va a la Papelera de Windows** también en Archivos, con confirmación. El borrado definitivo (`delete_file_safe`) desaparece del código.
+- **Límites:** el ZIP se prepara en memoria (1 GB como máximo) y no guarda las fechas; un CSV en UTF-16 se rechaza con un aviso; del Markdown se cubre lo habitual, no toda la especificación CommonMark.
+
 ## Novedades en v0.7 (audio WASAPI nativo sin `ffplay`, salto real, visor de audio y Papelera)
 
 - **Audio nativo (`ui_spike/win32_bridge.c`):** `IMFSourceReader` (PCM) + WASAPI compartido. `ffplay.exe` desaparece por completo; `ffmpeg` queda solo como fallback de imagen para HEVC/MKV/WebM.
@@ -77,10 +92,10 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 - **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto thin`.
 - `blood check`: **OK** en todo el workspace.
 - `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
-- `blood test`: **30/30 pruebas en verde** (20 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 10 pruebas deterministas de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` lista virtualizada de 2.000 filas sobre los 4 temas, vecinos, giro, zoom y modos audio/vídeo del visor).
+- `blood test`: **41/41 pruebas en verde** (28 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, `pkg/zip`, conversión de datos y documentos, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 13 pruebas deterministas de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` lista virtualizada de 2.000 filas sobre los 4 temas, vecinos, giro, zoom y modos audio/vídeo/PDF del visor).
 - **Binarios compilados (`--release --opt 3 --lto thin`):**
-  - `navaja-blood.exe`: **2,27 MiB** (2.380.288 bytes, CLI nativa con `FindFirstFileExW` en un pase, protección contra bucles de enlaces y OneDrive `CLOUD_ONLY`).
-  - `ui_spike/navaja-blood-ui.exe`: **3,54 MiB** (3.706.880 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation + WASAPI nativos, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
+  - `navaja-blood.exe`: **2,58 MiB** (2.702.848 bytes, CLI nativa con `FindFirstFileExW` en un pase, protección contra bucles de enlaces y OneDrive `CLOUD_ONLY`).
+  - `ui_spike/navaja-blood-ui.exe`: **3,88 MiB** (4.072.448 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation + WASAPI nativos, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
 - **Benchmarks gráficos v0.6 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
   - Proceso creado: **22,6 ms** (pico 27,5 ms).
   - Ventana principal · entrada disponible / todo montado: **570,0 ms** (pico 580,5) / **589,0 ms** (pico 622,9) · desde lanzador `ShellExecuteExW`: **599,2 ms** / **626,0 ms** (vs 2.640 ms Python).
@@ -129,12 +144,12 @@ Desde la raíz del repositorio (`Navaja-Blood`):
 blood check
 blood lint
 
-# Ejecutar las 20 pruebas deterministas (núcleo + interfaz headless)
+# Ejecutar las 41 pruebas deterministas (núcleo + interfaz headless)
 blood test
 
 # Compilar CLI y aplicación de escritorio nativa GPU
-blood build navaja.main --release --opt 3 --lto full -o navaja-blood.exe
-blood build navaja.ui_spike.main --release --opt 3 --lto full -o ui_spike/navaja-blood-ui.exe
+blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
+blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
 ```
 
 ### Ejemplos de CLI
@@ -154,6 +169,16 @@ blood build navaja.ui_spike.main --release --opt 3 --lto full -o ui_spike/navaja
 # Convertir imágenes en lote en paralelo
 .\navaja-blood.exe convertir foto1.png foto2.png -a jpg -o salida --calidad 85
 
+# Convertir tablas y documentos (Blood puro, sin FFI)
+.\navaja-blood.exe datos notas.csv -a json
+.\navaja-blood.exe datos notas.csv -a md -o tabla.md
+.\navaja-blood.exe doc apuntes.md -a html
+.\navaja-blood.exe doc pagina.html -a txt
+
+# Crear y extraer ZIP (sin -o, extrae en una carpeta nueva con su nombre)
+.\navaja-blood.exe zip crear carpeta notas.csv -o copia.zip
+.\navaja-blood.exe zip extraer copia.zip -o destino
+
 # Inspeccionar, unir y extraer páginas de PDFs (Blood puro, sin FFI)
 .\navaja-blood.exe pdf info documento.pdf
 .\navaja-blood.exe pdf unir parte1.pdf parte2.pdf -o completo.pdf
@@ -170,15 +195,16 @@ blood build navaja.ui_spike.main --release --opt 3 --lto full -o ui_spike/navaja
 | Ruta | Descripción |
 |---|---|
 | [`workspace.blood`](workspace.blood) | Workspace de Blood (`navaja` + `navaja.ui_spike`, toolchain `0.0.25`) |
-| [`package.blood`](package.blood) | Manifiesto del núcleo puro (`navaja`, sin FFI, `image` + `pdf`) |
+| [`package.blood`](package.blood) | Manifiesto del núcleo puro (`navaja`, `image` + `pdf` + `zip`) |
 | [`src/registry.blood`](src/registry.blood) | Familias de archivo (`Kind`), `ext_of`, `kind_of`, `viewer_kind`, `parse_pages` y pruebas (`std.Tape`) |
 | [`src/jobs.blood`](src/jobs.blood) | `human_size`, `size_change` y reserva atómica `unique_path` sobre `std.sys.Fs` |
-| [`src/explorer.blood`](src/explorer.blood) | Comodines `*`/`?`, `list_dir`, `filter_entries`, `search_dir_par` (`par_map_dynamic`), `create_dir`, `rename_entry` y `delete_file_safe` |
+| [`src/explorer.blood`](src/explorer.blood) | Comodines `*`/`?`, `list_dir`, `filter_entries`, `search_dir_par` (`par_map_dynamic`), `create_dir` y `rename_entry` |
 | [`src/image_engine.blood`](src/image_engine.blood) | Conversión de imágenes en lote paralelo con `pkg/image` puro |
 | [`src/pdf_engine.blood`](src/pdf_engine.blood) | Motor PDF puro (`pdf_info`, `pdf_merge`, `pdf_extract`) con `pkg/pdf` sin FFI |
+| [`src/convert_engine.blood`](src/convert_engine.blood) | Conversión de datos (CSV, JSON, TSV, Markdown, HTML), documentos y ZIP con `pkg/zip`, sin FFI |
 | [`src/agent.blood`](src/agent.blood) | Toolkit CLI para agentes (`map_folder_par`, `find_duplicates_par` BLAKE3, `move_entries_safe` con `--simular`) |
 | [`skills/navaja/SKILL.md`](skills/navaja/SKILL.md) | Skill lista para instalar en agentes de IA |
-| [`src/main.blood`](src/main.blood) | Entrada CLI (`formatos`, `paginas`, `ls`, `buscar`, `convertir`, `pdf`, `visor`, `reservar`, `cambio`) |
-| [`ui_spike/main.blood`](ui_spike/main.blood) | App de escritorio nativa Direct3D 12 + DirectWrite (3 vistas, 4 temas, lista virtualizada, pestañas, multiselección, PDF y pruebas `FakeShell`) |
+| [`src/main.blood`](src/main.blood) | Entrada CLI (`formatos`, `paginas`, `ls`, `buscar`, `convertir`, `datos`, `doc`, `zip`, `pdf`, `visor`, `reservar`, `cambio`) |
+| [`ui_spike/main.blood`](ui_spike/main.blood) | App de escritorio nativa Direct3D 12 + DirectWrite (3 vistas, 4 temas, lista virtualizada, pestañas, multiselección, visores de foto, vídeo, audio y PDF, y pruebas `FakeShell`) |
 | [`scripts/setup-blood-windows.ps1`](scripts/setup-blood-windows.ps1) | Verificación de requisitos e instalación de LLVM + Blood `v0.0.25` en Windows |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Análisis técnico de viabilidad, brechas y plan de migración por fases |

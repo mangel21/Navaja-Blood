@@ -525,12 +525,11 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
 // Operaciones seguras sobre archivos y carpetas (`std.sys.Fs`)
 // ---------------------------------------------------------------------------
 
-/// Errores tipados para operaciones de creacion, renombrado y borrado seguro.
+/// Errores tipados para operaciones de creacion y renombrado.
 @derive(Eq, Show)
 pub enum FileOpError {
     InvalidName { name: str, reason: str }
     AlreadyExists { path: str }
-    NotAFile { path: str }
     Io { kind: std.sys.IoKind, path: str }
 }
 
@@ -635,19 +634,6 @@ pub fn rename_entry(path: str, new_name: str) -> str needs { std.sys.Fs } fails 
     dst
 }
 
-/// Elimina un archivo regular (nunca carpetas ni enlaces simbolicos, para evitar borrados recursivos silenciosos).
-pub fn delete_file_safe(path: str) needs { std.sys.Fs } fails { FileOpError } {
-    let st = try { std.sys.Fs.stat(path)? } catch {
-        std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
-    }
-    if !(st.kind is .File) {
-        fail .NotAFile { path: path.clone() }
-    }
-    try { std.sys.Fs.remove(path)? } catch {
-        std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pruebas unitarias y deterministicas con MemFs + Tasks.Deterministic
 // ---------------------------------------------------------------------------
@@ -708,7 +694,7 @@ test "list_dir, filter_entries y search_dir_par funcionan sobre MemFs omitiendo 
     }
 }
 
-test "create_dir, rename_entry y delete_file_safe validan nombres y protegen carpetas en MemFs" {
+test "create_dir y rename_entry validan nombres y no pisan nada en MemFs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/trabajo")?
         let created = create_dir("/trabajo", "Facturas 2026")?
@@ -719,7 +705,6 @@ test "create_dir, rename_entry y delete_file_safe validan nombres y protegen car
         let bad_sep = try { let _ = create_dir("/trabajo", "a/b")?; false } catch {
             FileOpError.InvalidName { .. } => true
             FileOpError.AlreadyExists { .. } => false
-            FileOpError.NotAFile { .. } => false
             FileOpError.Io { .. } => false
         }
         assert bad_sep
@@ -727,7 +712,6 @@ test "create_dir, rename_entry y delete_file_safe validan nombres y protegen car
         let bad_win = try { let _ = create_dir("/trabajo", "CON.txt")?; false } catch {
             FileOpError.InvalidName { .. } => true
             FileOpError.AlreadyExists { .. } => false
-            FileOpError.NotAFile { .. } => false
             FileOpError.Io { .. } => false
         }
         assert bad_win
@@ -735,7 +719,6 @@ test "create_dir, rename_entry y delete_file_safe validan nombres y protegen car
         let bad_dot = try { let _ = create_dir("/trabajo", "carpeta.")?; false } catch {
             FileOpError.InvalidName { .. } => true
             FileOpError.AlreadyExists { .. } => false
-            FileOpError.NotAFile { .. } => false
             FileOpError.Io { .. } => false
         }
         assert bad_dot
@@ -751,22 +734,8 @@ test "create_dir, rename_entry y delete_file_safe validan nombres y protegen car
         let dup = try { let _ = rename_entry("/trabajo/final.txt", "ocupado.txt")?; false } catch {
             FileOpError.AlreadyExists { .. } => true
             FileOpError.InvalidName { .. } => false
-            FileOpError.NotAFile { .. } => false
             FileOpError.Io { .. } => false
         }
         assert dup
-
-        // delete_file_safe borra archivos regulares pero rechaza carpetas
-        delete_file_safe("/trabajo/final.txt")?
-        assert !std.sys.Fs.exists("/trabajo/final.txt")?
-
-        let refuse_dir = try { delete_file_safe("/trabajo/Facturas 2026")?; false } catch {
-            FileOpError.NotAFile { .. } => true
-            FileOpError.InvalidName { .. } => false
-            FileOpError.AlreadyExists { .. } => false
-            FileOpError.Io { .. } => false
-        }
-        assert refuse_dir
-        assert std.sys.Fs.exists("/trabajo/Facturas 2026")?
     }
 }

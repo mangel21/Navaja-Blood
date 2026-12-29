@@ -1,10 +1,11 @@
-/// Aplicacion de escritorio nativa de Navaja v0.7 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
+/// Aplicacion de escritorio nativa de Navaja v0.8 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
 /// - Sin consola adjunta (`-Wl,/SUBSYSTEM:WINDOWS` en `package.blood`).
 /// - Primer `Present` real inmediato antes de escanear la carpeta inicial (`entrada disponible`).
 /// - Barra superior fija de 34 pt logicos reservada desde el primer fotograma (0 salto a 150 % DPI).
 /// - Arrastre nativo `WM_DROPFILES` activo desde el primer fotograma (conservando `ñ` y tildes).
 /// - Visor GPU D3D12 con orientacion EXIF y proteccion OneDrive `CLOUD_ONLY`.
 /// - Fotos (vecinas, zoom, giro, Papelera), video y audio nativos con Media Foundation + WASAPI.
+/// - Lector de PDF nativo con `Windows.Data.Pdf`: paginas nitidas a cualquier zoom y modo oscuro.
 /// - Mismo `HWND` al cambiar vistas, pantalla completa (F11) y bandeja del sistema, mas segundo visor.
 namespace navaja.ui_spike
 
@@ -48,6 +49,31 @@ extern service Win32Bridge {
     fn media_shutdown() -> i32 = "navaja_win32_media_shutdown"
     fn trash_file(path_utf8: [u8]) -> i32 = "navaja_win32_trash_file"
     fn key_repeat() -> i32 = "navaja_win32_key_repeat"
+    fn pdf_open(path_utf8: [u8]) -> i32 = "navaja_win32_pdf_open"
+    fn pdf_render_rgba(page: u32, max_w: u32, max_h: u32, dark: i32, mut out_rgba: [u8], mut dims_out: [u64]) -> i32 = "navaja_win32_pdf_render_rgba"
+    fn pdf_close() = "navaja_win32_pdf_close"
+}
+
+/// Borrado reversible: la Papelera de Windows o, en las pruebas, una carpeta aparte.
+priv service Trash {
+    fn send(path: str) -> bool
+}
+
+priv layer Trash.Windows: Trash needs { Win32Bridge } {
+    fn send(path: str) -> bool {
+        let pb: [u8] = path
+        Win32Bridge.trash_file(pb) != 0
+    }
+}
+
+/// Aparta el archivo en `.papelera`, junto a el: nunca borra.
+priv layer Trash.Memory: Trash needs { std.sys.Fs } {
+    fn send(path: str) -> bool {
+        let bin = std.path.join(navaja.parent_dir_of(path), ".papelera")
+        try { !navaja.move_entries_safe([path.clone()], bin, navaja.MoveOptions {})?.is_empty() } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -150,8 +176,10 @@ priv fn palette_for(theme: u64) -> Palette {
     }
 }
 
-const TARGETS: [str; 6] = ["jpg", "png", "webp", "bmp", "qoi", "gif"]
-const TARGET_LABELS: [str; 6] = ["JPG", "PNG", "WEBP", "BMP", "QOI", "GIF"]
+const TARGETS: [str; 12] = ["jpg", "png", "webp", "bmp", "qoi", "gif", "csv", "json", "tsv", "md", "html", "txt"]
+const TARGET_LABELS: [str; 12] = ["JPG", "PNG", "WEBP", "BMP", "QOI", "GIF", "CSV", "JSON", "TSV", "MD", "HTML", "TXT"]
+/// Los primeros destinos son de imagen; el resto, de datos y documentos.
+priv const IMAGE_TARGETS: u64 = 6u64
 const QUALITIES: [u32; 3] = [70u32, 85u32, 95u32]
 const QUALITY_LABELS: [str; 3] = ["70%", "85%", "95%"]
 const MAX_SIDES: [u32; 3] = [0u32, 1920u32, 1280u32]
@@ -170,6 +198,13 @@ priv const WAVE_BARS: u64 = 240u64
 priv const SKIP_MS: u64 = 5000u64
 priv const ZOOM_STEP: f32 = 1.25
 priv const ZOOM_MAX: f32 = 32.0
+/// Tope de una pagina de PDF dibujada (64 MB en RGBA); con mas zoom se amplia en la GPU.
+priv const PDF_MAX_PIXELS: f32 = 16_000_000.0
+priv const PDF_MAX_SIDE: f32 = 8192.0
+/// Pausa sin cambios de tamano antes de redibujar la pagina nitida.
+priv const PDF_SETTLE_NS: u64 = 120_000_000u64
+/// Rueda acumulada que pasa de pagina: un paso de raton, no cada roce del panel tactil.
+priv const PDF_WHEEL_STEP: f32 = 24.0
 
 @derive(Eq)
 enum Msg {
@@ -202,6 +237,10 @@ enum Msg {
     PanEnd
     RotatePhoto
     TrashPhoto
+    StepPage(bool)
+    PdfWheel(f32)
+    TogglePdfDark
+    EditPdfPages
     HandleDroppedPaths(Vec<str>)
     FocusDeepSearch
     // Pestanas y explorador
@@ -223,9 +262,11 @@ enum Msg {
     EnterSelectedDir
     SendSelectionToConvert
     SendSelectionToPdf
+    ZipSelection
     CopySelection
     QueueSelectedEntry
     SendSelectedToPdf
+    UnzipSelected
     CopySelectedEntry
     RevealSelectedEntry
     // Operaciones seguras de archivo
@@ -249,6 +290,8 @@ enum Msg {
     ResetOutDir
     ToggleOverwrite
     RunConvert
+    ZipQueue
+    UnzipQueue
     CopyResults
     RevealFirstResult
     // PDF puro
@@ -306,6 +349,13 @@ priv struct PdfItem {
     error: str
 }
 
+/// Caja en pixeles reales en la que debe caber la pagina de un PDF.
+@derive(Copy, Eq)
+priv struct PdfBox {
+    w: u32 = 0u32
+    h: u32 = 0u32
+}
+
 priv struct ViewerState {
     path: str = ""
     name: str = ""
@@ -340,6 +390,16 @@ priv struct ViewerState {
     sample_rate: u64 = 0u64
     channels: u64 = 0u64
     peaks: Vec<u8> = []
+    // PDF: `pdf_pages` es 0 si lo abierto no es un PDF
+    pdf_pages: u64 = 0u64
+    pdf_page: u64 = 0u64
+    pdf_drawn_page: Option<u64> = .None
+    pdf_drawn_dark: bool = false
+    pdf_drawn_box: PdfBox = PdfBox {}
+    pdf_want_box: PdfBox = PdfBox {}
+    pdf_want_ns: u64 = 0u64
+    pdf_wheel: f32 = 0.0
+    pdf_page_error: str = ""
     // Archivos de la misma familia en la carpeta
     siblings: Vec<str> = []
     siblings_key: str = ""
@@ -375,6 +435,10 @@ priv struct State {
     pending_viewer_path: str = ""
     // Visor GPU
     viewer: ViewerState = ViewerState {}
+    pdf_dark: bool = false
+    pdf_prestart: Option<i32> = .None
+    pdf_stage: ui.Size = ui.Size { w: 1100.0, h: 600.0 }
+    dpi: f32 = 1.0
     // Pestanas de Archivos
     tabs: Vec<FolderTab> = []
     active_tab: u64 = 0u64
@@ -383,7 +447,7 @@ priv struct State {
     new_dir_name: str = ""
     rename_name: str = ""
     confirm_delete_path: Option<str> = .None
-    // Conversor de imagenes
+    // Conversor de imagenes, datos y documentos
     queue: Vec<QueueItem> = []
     selected_queue: Option<u64> = .None
     target_ix: u64 = 0u64
@@ -391,7 +455,7 @@ priv struct State {
     max_side_ix: u64 = 0u64
     out_dir: str = ""
     overwrite: bool = false
-    batch_summary: str = "Arrastra fotos o añádelas desde Archivos"
+    batch_summary: str = "Arrastra archivos o añádelos desde Archivos"
     batch_error: bool = false
     // Motor PDF puro
     pdf_queue: Vec<PdfItem> = []
@@ -402,6 +466,7 @@ priv struct State {
     pdf_summary: str = "Arrastra o añade PDFs para unir o extraer páginas"
     pdf_error: bool = false
     pdf_last_dst: str = ""
+    last_zip: str = ""
     // Aviso breve inferior
     toast: str = ""
     toast_error: bool = false
@@ -516,13 +581,12 @@ priv fn format_file_op_error(e: navaja.FileOpError) -> str {
     match e {
         .InvalidName { reason, .. } => "Nombre inválido: ${reason}"
         .AlreadyExists { .. } => "Ya existe un elemento con ese nombre"
-        .NotAFile { .. } => "Solo se pueden eliminar archivos regulares"
         .Io { kind, .. } => "Error de archivo (${kind})"
     }
 }
 
 priv fn viewer_openable(family: Option<navaja.Kind>) -> bool {
-    family == .Some(.Image) || family == .Some(.Video) || family == .Some(.Audio)
+    family == .Some(.Image) || family == .Some(.Video) || family == .Some(.Audio) || family == .Some(.Pdf)
 }
 
 /// `m:ss`, o `h:mm:ss` a partir de una hora.
@@ -559,6 +623,59 @@ priv fn zoom_anchor(anchor: f32, z0: f32, z1: f32, cursor: f32) -> f32 {
     if z1 <= 1.0 { return 0.5 }
     let point = anchor + (cursor - anchor) / z0
     (point * z1 - cursor) / (z1 - 1.0)
+}
+
+/// Escenario de la foto o la pagina: el hueco del visor menos los controles y la ruta.
+priv fn photo_stage(area: ui.Size) -> ui.Size {
+    ui.Size { w: area.w, h: area.h - 28.0 - 24.0 - 16.0 }
+}
+
+priv fn fit_scale(w: f32, h: f32, stage: ui.Size) -> f32 {
+    let sw = stage.w / w
+    let sh = stage.h / h
+    if sw < sh { sw } else { sh }
+}
+
+/// Pixeles que necesita la pagina para verse nitida con el zoom y la escala de pantalla actuales.
+priv fn pdf_box(v: ViewerState, stage: ui.Size, dpi: f32) -> PdfBox {
+    let w = stage.w * v.zoom * dpi
+    let h = stage.h * v.zoom * dpi
+    // De una pagina ya dibujada se conoce la forma: su tamano justo, sin los margenes
+    if v.pdf_drawn_page == .Some(v.pdf_page) && v.width > 0u32 && v.height > 0u32 {
+        let iw = v.width.to_f32()
+        let ih = v.height.to_f32()
+        let k = fit_scale(iw, ih, stage) * v.zoom * dpi
+        w = iw * k
+        h = ih * k
+    }
+    let k: f32 = 1.0
+    if w * h > PDF_MAX_PIXELS { k = (PDF_MAX_PIXELS / (w * h)).sqrt() }
+    if w * k > PDF_MAX_SIDE { k = PDF_MAX_SIDE / w }
+    if h * k > PDF_MAX_SIDE { k = PDF_MAX_SIDE / h }
+    PdfBox { w: (w * k + 0.5).to_u32(), h: (h * k + 0.5).to_u32() }
+}
+
+/// Iguales salvo el redondeo de un par de pixeles.
+priv fn same_box(a: PdfBox, b: PdfBox) -> bool {
+    a.w <= b.w + 2u32 && b.w <= a.w + 2u32 && a.h <= b.h + 2u32 && b.h <= a.h + 2u32
+}
+
+/// Si toca redibujar la pagina: al instante si cambia ella o el modo; tras una pausa si solo
+/// cambia el tamano (zoom o ventana), que mientras tanto escala la GPU.
+priv fn pdf_due(mut v: ViewerState, stage: ui.Size, dpi: f32, dark: bool, now_ns: u64) -> bool {
+    if v.pdf_pages == 0u64 { return false }
+    if v.pdf_drawn_page != .Some(v.pdf_page) || v.pdf_drawn_dark != dark { return true }
+    let want = pdf_box(v, stage, dpi)
+    if same_box(want, v.pdf_drawn_box) {
+        v.pdf_want_box = PdfBox {}
+        return false
+    }
+    if !same_box(want, v.pdf_want_box) {
+        v.pdf_want_box = want
+        v.pdf_want_ns = now_ns
+        return false
+    }
+    now_ns - v.pdf_want_ns >= PDF_SETTLE_NS
 }
 
 priv fn seek_target(frac: f32, dur_ms: u64) -> u64 {
@@ -824,8 +941,47 @@ priv fn queue_contains(queue: [QueueItem], path: str) -> bool {
     false
 }
 
+/// Primer destino que admite un archivo: las tablas van a JSON o CSV y los documentos, a HTML o texto.
+priv fn default_target(ext: str) -> Option<u64> {
+    let preferred = match ext {
+        "md" | "markdown" => "html"
+        "html" | "htm" => "txt"
+        _ => ""
+    }
+    for i in 0..TARGETS.len() {
+        if TARGETS[i] == preferred || (preferred.is_empty() && navaja.can_convert(ext, TARGETS[i])) { return .Some(i) }
+    }
+    .None
+}
+
+/// Ruta para el ZIP de `paths` en `dir`: el nombre del unico elemento o «archivos.zip».
+priv fn zip_path_for(dir: str, paths: [str]) -> str needs { std.sys.Fs } {
+    if paths.len() != 1u64 { return join_like(dir, "archivos.zip") }
+    let is_dir: bool = try { std.sys.Fs.stat(paths[0])?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    let name = leaf_name(paths[0])
+    join_like(dir, "${if is_dir { name } else { stem_of_name(name) }}.zip")
+}
+
+priv fn make_zip(mut s: State, dir: str, paths: [str]) -> bool needs { std.sys.Fs } {
+    let made: Option<navaja.ZipOutcome> = try { .Some(navaja.zip_create(paths, zip_path_for(dir, paths), false)?) } catch {
+        e => {
+            set_toast(mut s, navaja.format_convert_error(e), true)
+            .None
+        }
+    }
+    let .Some(r) = made else { return false }
+    s.last_zip = r.dst.clone()
+    set_toast(mut s, "ZIP creado: ${leaf_name(r.dst)} · ${r.files} archivo(s) · ${navaja.human_size(r.after)}", false)
+    true
+}
+
 priv fn add_paths_to_queue(mut s: State, paths: [str]) -> u64 needs { std.sys.Fs } {
     let added: u64 = 0u64
+    // Con la cola vacia, proponer un destino que el primer archivo admita
+    if s.queue.is_empty() && paths.len() > 0u64 {
+        let first_ext = navaja.ext_of(paths[0])
+        if !navaja.can_convert(first_ext, TARGETS[s.target_ix]) && default_target(first_ext) is .Some(ix) { s.target_ix = ix }
+    }
     for p in paths {
         if p.is_empty() || queue_contains(s.queue, p) { continue }
         let ext = navaja.ext_of(p)
@@ -983,6 +1139,7 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
     let p_bytes: [u8] = path
     let _ = Win32Bridge.video_close()
     let _ = Win32Bridge.audio_close()
+    if s.viewer.pdf_pages > 0u64 { Win32Bridge.pdf_close() }
     if !s.viewer.image_id.is_none() {
         sh.release_image(s.viewer.image_id)
         s.viewer.image_id = ui.ImageId.none()
@@ -1013,9 +1170,16 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
     s.viewer.sample_rate = 0u64
     s.viewer.channels = 0u64
     s.viewer.peaks.clear()
+    s.viewer.pdf_pages = 0u64
+    s.viewer.pdf_page = 0u64
+    s.viewer.pdf_drawn_page = .None
+    s.viewer.pdf_wheel = 0.0
+    s.viewer.pdf_page_error = ""
     s.viewer.sibling_ix = .None
     s.viewer.siblings_ready = false
     s.want_seek = .None
+    let prestart = s.pdf_prestart
+    s.pdf_prestart = .None
 
     if Win32Bridge.is_cloud_only(p_bytes) != 0 {
         s.viewer.cloud_only = true
@@ -1069,6 +1233,24 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
         return
     }
 
+    if navaja.kind_of(path) == .Some(.Pdf) {
+        let pages = match prestart {
+            .Some(n) => n
+            .None => Win32Bridge.pdf_open(p_bytes)
+        }
+        if pages <= 0 {
+            s.viewer.error = if pages == -4 {
+                "Este PDF está protegido con contraseña."
+            } else {
+                "No se pudo abrir el PDF: está dañado o no es válido."
+            }
+            return
+        }
+        s.viewer.pdf_pages = pages.to_u64()
+        let _ = refresh_pdf_live(mut s, mut sh)
+        return
+    }
+
     let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, .. } => {
             s.viewer.error = "No se pudo leer la imagen (${kind})"
@@ -1087,6 +1269,62 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
     s.viewer.orientation = orient
     s.viewer.image_id = sh.upload_image(img.pixels, img.w.to_u64(), img.h.to_u64())
     s.viewer.pixels = .Some(move img)
+}
+
+/// Dibuja la pagina actual si hace falta; `true` si cambio la imagen.
+priv fn refresh_pdf_live(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost, Win32Bridge } {
+    if s.viewer.pdf_pages == 0u64 { return false }
+    if sh.window_display() is .Some(display) && display.scale > 0.0 { s.dpi = display.scale }
+    let px = sh.pixel_size()
+    if px.w > 0u32 && px.h > 0u32 {
+        s.pdf_stage = photo_stage(viewer_area(s, px.w.to_f32() / s.dpi, px.h.to_f32() / s.dpi))
+    }
+    if !pdf_due(mut s.viewer, s.pdf_stage, s.dpi, s.pdf_dark, std.perf.now_ns()) { return false }
+
+    let box = pdf_box(s.viewer, s.pdf_stage, s.dpi)
+    let rgba: Vec<u8> = []
+    let dims: [u64; 2] = [0u64; 2]
+    let rc: i32 = -1
+    // Solo hay segundo intento si una pagina aun desconocida pasa del tope: se pide mas pequena
+    for _ in 0..2u64 {
+        let want = box.w.to_u64() * box.h.to_u64()
+        let cap = PDF_MAX_PIXELS.to_u64()
+        rgba = Vec.filled<u8>((if want < cap { want } else { cap }) * 4u64, 0u8)
+        rc = Win32Bridge.pdf_render_rgba(s.viewer.pdf_page.to_u32(), box.w, box.h, if s.pdf_dark { 1 } else { 0 }, mut rgba, mut dims)
+        if rc != -2 || dims[0] == 0u64 || dims[1] == 0u64 { break }
+        let k = (PDF_MAX_PIXELS / (dims[0].to_f32() * dims[1].to_f32())).sqrt() * 0.99
+        box = PdfBox { w: (box.w.to_f32() * k).to_u32(), h: (box.h.to_f32() * k).to_u32() }
+    }
+    if !s.viewer.image_id.is_none() {
+        sh.release_image(s.viewer.image_id)
+        s.viewer.image_id = ui.ImageId.none()
+    }
+    let used = dims[0] * dims[1] * 4u64
+    let ok = rc > 0 && used > 0u64 && used <= rgba.len()
+    s.viewer.width = if ok { dims[0].to_u32() } else { 0u32 }
+    s.viewer.height = if ok { dims[1].to_u32() } else { 0u32 }
+    if ok { s.viewer.image_id = sh.upload_image(rgba[0..used], dims[0], dims[1]) }
+    s.viewer.pdf_page_error = if ok { "" } else { "No se pudo dibujar la página ${s.viewer.pdf_page + 1u64}." }
+    // Un fallo tambien cuenta como dibujada: no se reintenta en cada vuelta
+    s.viewer.pdf_drawn_page = .Some(s.viewer.pdf_page)
+    s.viewer.pdf_drawn_dark = s.pdf_dark
+    s.viewer.pdf_drawn_box = pdf_box(s.viewer, s.pdf_stage, s.dpi)
+    true
+}
+
+/// Pasa de pagina. Con zoom, la nueva empieza por arriba al avanzar y por abajo al volver.
+priv fn step_page(mut s: State, forward: bool) {
+    s.viewer.pdf_wheel = 0.0
+    if forward && s.viewer.pdf_page + 1u64 >= s.viewer.pdf_pages {
+        set_toast(mut s, "Es la última página", false)
+        return
+    }
+    if !forward && s.viewer.pdf_page == 0u64 {
+        set_toast(mut s, "Es la primera página", false)
+        return
+    }
+    s.viewer.pdf_page = if forward { s.viewer.pdf_page + 1u64 } else { s.viewer.pdf_page - 1u64 }
+    s.viewer.anchor_y = if forward { 0.0 } else { 1.0 }
 }
 
 priv fn effective_volume(s: State) -> u32 {
@@ -1156,7 +1394,7 @@ priv fn rotate_photo_live(mut s: State, mut sh: ui.Window) needs { ui.WindowHost
 // Maquina de estado (`on_action`)
 // ---------------------------------------------------------------------------
 
-priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host, Trash } {
     s.toast = ""
     s.toast_error = false
     ensure_tab(mut s)
@@ -1278,6 +1516,36 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         }
         .TrashPhoto => {
             if s.view == VIEW_VIEWER && s.viewer.pixels is .Some(_) { s.want_trash = true }
+        }
+        .StepPage(forward) => {
+            if s.view == VIEW_VIEWER && s.viewer.pdf_pages > 0u64 { step_page(mut s, forward) }
+        }
+        .PdfWheel(dy) => {
+            if s.view == VIEW_VIEWER && s.viewer.pdf_pages > 0u64 {
+                let turned_back = (dy > 0.0) != (s.viewer.pdf_wheel > 0.0)
+                s.viewer.pdf_wheel = if turned_back { dy } else { s.viewer.pdf_wheel + dy }
+                if s.viewer.pdf_wheel >= PDF_WHEEL_STEP {
+                    step_page(mut s, true)
+                } else if s.viewer.pdf_wheel <= 0.0 - PDF_WHEEL_STEP {
+                    step_page(mut s, false)
+                }
+            }
+        }
+        .TogglePdfDark => {
+            if s.view == VIEW_VIEWER && s.viewer.pdf_pages > 0u64 { s.pdf_dark = !s.pdf_dark }
+        }
+        .EditPdfPages => {
+            if s.viewer.pdf_pages > 0u64 {
+                let path = s.viewer.path.clone()
+                let _ = add_paths_to_pdf_queue(mut s, [path.clone()])
+                for i in 0..s.pdf_queue.len() {
+                    if s.pdf_queue[i].path == path { s.selected_pdf = .Some(i) }
+                }
+                s.view = VIEW_PDF
+                s.viewer_only = false
+                s.pdf_summary = "${s.pdf_queue.len()} PDF(s) en cola"
+                s.pdf_error = false
+            }
         }
         .HandleDroppedPaths(paths) => {
             if !paths.is_empty() {
@@ -1511,6 +1779,31 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 set_toast(mut s, "${added} PDF(s) añadido(s)", false)
             }
         }
+        .ZipSelection => {
+            let paths = collect_checked_paths(s.tabs[t])
+            let dir = s.tabs[t].dir.clone()
+            if paths.is_empty() {
+                set_toast(mut s, "Marca al menos un elemento primero", true)
+            } else if make_zip(mut s, dir, paths) {
+                load_dir_in_tab(mut s, t, dir)
+            }
+        }
+        .UnzipSelected => {
+            if selected_entry_ix(s.tabs[t]) is .Some(ix) {
+                let path = s.tabs[t].entries[ix].path.clone()
+                let done: Option<navaja.ZipOutcome> = try { .Some(navaja.zip_extract(path, "")?) } catch {
+                    e => {
+                        set_toast(mut s, navaja.format_convert_error(e), true)
+                        .None
+                    }
+                }
+                if done is .Some(z) {
+                    let dir = s.tabs[t].dir.clone()
+                    load_dir_in_tab(mut s, t, dir)
+                    set_toast(mut s, "Extraído en: ${leaf_name(z.dst)} · ${z.files} archivo(s)", false)
+                }
+            }
+        }
         .CopySelection => {
             let paths = collect_checked_paths(s.tabs[t])
             if paths.is_empty() {
@@ -1615,7 +1908,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 if e.kind is .File {
                     s.confirm_delete_path = .Some(e.path.clone())
                 } else {
-                    set_toast(mut s, "Solo se pueden eliminar archivos regulares", true)
+                    set_toast(mut s, "Solo se pueden enviar archivos a la Papelera", true)
                 }
             }
         }
@@ -1623,16 +1916,12 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             if s.confirm_delete_path is .Some(path) {
                 let target = path.clone()
                 s.confirm_delete_path = .None
-                let ok: bool = try { navaja.delete_file_safe(target)?; true } catch {
-                    e => {
-                        set_toast(mut s, format_file_op_error(e), true)
-                        false
-                    }
-                }
-                if ok {
+                if Trash.send(target) {
                     let cur = s.tabs[t].dir.clone()
                     load_dir_in_tab(mut s, t, cur)
-                    set_toast(mut s, "Archivo eliminado: ${leaf_name(target)}", false)
+                    set_toast(mut s, "En la Papelera: ${leaf_name(target)}", false)
+                } else {
+                    set_toast(mut s, "No se pudo enviar a la Papelera; el archivo sigue en su sitio", true)
                 }
             }
         }
@@ -1642,12 +1931,14 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .PickPhotos => {
             let picked: Option<Vec<str>> = try {
                 ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                    title: .Some("Elegir imágenes para convertir"),
+                    title: .Some("Elegir archivos para convertir"),
                     directory: .Some(s.tabs[t].dir.clone()),
                     can_choose_files: true,
                     can_choose_directories: false,
                     allows_multiple: true,
-                    allowed_extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "qoi", "ppm"],
+                    allowed_extensions: [
+                        "png", "jpg", "jpeg", "webp", "bmp", "gif", "qoi", "ppm", "csv", "json", "tsv", "md", "markdown", "html", "htm", "zip",
+                    ],
                 })?
             } catch {
                 e => {
@@ -1680,6 +1971,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         }
         .ClearQueue => {
             s.queue.clear()
+            s.last_zip = ""
             s.selected_queue = .None
             s.batch_summary = "Cola vacía"
             s.batch_error = false
@@ -1700,7 +1992,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 s.selected_queue = if s.queue.len() > 0u64 { .Some(0u64) } else { .None }
             }
         }
-        .SelectTarget(ix) => { if ix < 6u64 { s.target_ix = ix } }
+        .SelectTarget(ix) => { if ix < TARGETS.len() { s.target_ix = ix } }
         .SelectQuality(ix) => { if ix < 3u64 { s.quality_ix = ix } }
         .SelectMaxSide(ix) => { if ix < 3u64 { s.max_side_ix = ix } }
         .PickOutDir => {
@@ -1726,7 +2018,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .ToggleOverwrite => s.overwrite = !s.overwrite
         .RunConvert => {
             if s.queue.is_empty() {
-                s.batch_summary = "Añade imágenes primero"
+                s.batch_summary = "Añade archivos primero"
                 s.batch_error = true
                 return move cmds
             }
@@ -1741,7 +2033,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             }
             let t0 = std.perf.now_ns()
             let outcomes: Vec<navaja.ConvertOutcome> = try {
-                navaja.convert_batch_par(paths, opts)?
+                navaja.convert_mixed_par(paths, opts)?
             } catch {
                 std.sys.IoError { kind, .. } => {
                     s.batch_summary = "Error al crear carpeta de destino (${kind})"
@@ -1781,13 +2073,54 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
             }
             s.queue = move updated
+            s.last_zip = ""
             s.batch_error = ok_count < s.queue.len()
             s.batch_summary = "${ok_count}/${s.queue.len()} archivos · ${fmt_ms(dt)}"
         }
+        .ZipQueue => {
+            if s.queue.is_empty() {
+                s.batch_summary = "Añade archivos primero"
+                s.batch_error = true
+                return move cmds
+            }
+            let paths: Vec<str> = []
+            for item in s.queue { paths.push(item.path.clone()) }
+            let dir = if s.out_dir.is_empty() { navaja.parent_dir_of(paths[0]) } else { s.out_dir.clone() }
+            s.batch_error = !make_zip(mut s, dir, paths)
+            s.batch_summary = s.toast.clone()
+            s.toast = ""
+        }
+        .UnzipQueue => {
+            let total: u64 = 0u64
+            let done: u64 = 0u64
+            for i in 0..s.queue.len() {
+                if navaja.ext_of(s.queue[i].path) != "zip" { continue }
+                total += 1u64
+                let src = s.queue[i].path.clone()
+                let dst = if s.out_dir.is_empty() { "" } else { join_like(s.out_dir, stem_of_name(leaf_name(src))) }
+                try {
+                    let z = navaja.zip_extract(src, dst)?
+                    s.queue[i].status = 1u8
+                    s.queue[i].summary = "${z.files} archivo(s) · ${navaja.human_size(z.after)} en ${leaf_name(z.dst)}"
+                    s.queue[i].dst = z.dst.clone()
+                    done += 1u64
+                } catch {
+                    e => {
+                        s.queue[i].status = 2u8
+                        s.queue[i].dst = ""
+                        s.queue[i].summary = navaja.format_convert_error(e)
+                    }
+                }
+            }
+            s.last_zip = ""
+            s.batch_error = done < total || total == 0u64
+            s.batch_summary = if total == 0u64 { "No hay ningún ZIP en la cola" } else { "${done}/${total} ZIP extraído(s)" }
+        }
         .CopyResults => {
             let outs: Vec<str> = []
+            if !s.last_zip.is_empty() { outs.push(s.last_zip.clone()) }
             for item in s.queue {
-                if item.status == 1u8 && !item.dst.is_empty() {
+                if s.last_zip.is_empty() && item.status == 1u8 && !item.dst.is_empty() {
                     outs.push(item.dst.clone())
                 }
             }
@@ -1805,15 +2138,16 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             }
         }
         .RevealFirstResult => {
+            let first = s.last_zip.clone()
             for item in s.queue {
-                if item.status == 1u8 && !item.dst.is_empty() {
-                    let _ = try { ui.desktop.reveal_file(item.dst)?; true } catch {
-                        e => {
-                            set_toast(mut s, "No se pudo mostrar el resultado (${e})", true)
-                            false
-                        }
+                if first.is_empty() && item.status == 1u8 { first = item.dst.clone() }
+            }
+            if !first.is_empty() {
+                let _ = try { ui.desktop.reveal_file(first)?; true } catch {
+                    e => {
+                        set_toast(mut s, "No se pudo mostrar el resultado (${e})", true)
+                        false
                     }
-                    break
                 }
             }
         }
@@ -2214,6 +2548,8 @@ priv fn draw_topbar(s: State, st: Styles, mut v: ui.View<Msg>) {
             v.text("tb_meta", "${s.viewer.width}×${s.viewer.height} · ${tag} · ${state_lbl}", st.meta)
         } else if s.view == VIEW_VIEWER && s.viewer.is_audio && s.viewer.error.is_empty() {
             v.text("tb_meta", "WASAPI · ${if s.viewer.playing { "Reproduciendo" } else { "Pausa" }}", st.meta)
+        } else if s.view == VIEW_VIEWER && s.viewer.pdf_pages > 0u64 {
+            v.text("tb_meta", "PDF (D3D12) · ${page_label(s)} · ${navaja.human_size(s.viewer.size_bytes)}", st.meta)
         } else if s.view == VIEW_VIEWER && s.viewer.width > 0u32 {
             v.text("tb_meta", "${s.viewer.width}×${s.viewer.height} · EXIF ${s.viewer.orientation}", st.meta)
         } else if s.view == VIEW_VIEWER && s.viewer.cloud_only {
@@ -2309,7 +2645,7 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("engine_tag", "Navaja v0.7 · D3D12", st.meta)
+            v.text("engine_tag", "Navaja v0.8 · D3D12", st.meta)
         }
     }
 }
@@ -2340,6 +2676,8 @@ priv fn draw_viewer_center(s: State, p: Palette, st: Styles, mut v: ui.View<Msg>
             draw_audio_player(s, p, st, area, mut v)
         } else if s.viewer.is_video {
             draw_video_player(s, p, st, area, mut v)
+        } else if s.viewer.pdf_pages > 0u64 {
+            draw_pdf_page(s, st, area, mut v)
         } else if !s.viewer.image_id.is_none() && s.viewer.width > 0u32 && s.viewer.height > 0u32 {
             draw_photo(s, st, area, mut v)
         } else {
@@ -2371,19 +2709,18 @@ priv fn draw_step_controls(s: State, st: Styles, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_photo(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
-    let stage_w = area.w
-    let stage_h = area.h - 28.0 - 24.0 - 16.0
-    let iw = s.viewer.width.to_f32()
-    let ih = s.viewer.height.to_f32()
-    let scale_w = stage_w / iw
-    let scale_h = stage_h / ih
-    let fit = if scale_w < scale_h { scale_w } else { scale_h }
-    let eff = if fit > 1.0 { 1.0 } else { fit }
-    let bw = iw * eff
-    let bh = ih * eff
-    let left = (stage_w - bw) / 2.0
-    let top = (stage_h - bh) / 2.0
+/// Desplaza `offset` lo justo para que caiga en un pixel entero de la pantalla (texto sin borrosidad).
+priv fn snap_px(origin: f32, offset: f32, dpi: f32) -> f32 {
+    ((origin + offset) * dpi + 0.5).floor() / dpi - origin
+}
+
+/// Foto o pagina con zoom y arrastre; `eff` es la escala con la que cabe entera.
+priv fn draw_zoom_stage(s: State, stage: ui.Size, eff: f32, left: f32, top: f32, mut v: ui.View<Msg>) {
+    let is_pdf = s.viewer.pdf_pages > 0u64
+    let stage_w = stage.w
+    let stage_h = stage.h
+    let bw = s.viewer.width.to_f32() * eff
+    let bh = s.viewer.height.to_f32() * eff
     let z = s.viewer.zoom
     let ax = clamp_anchor(s.viewer.anchor_x, z, bw, stage_w)
     let ay = clamp_anchor(s.viewer.anchor_y, z, bh, stage_h)
@@ -2404,6 +2741,14 @@ priv fn draw_photo(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
     }
     v.on_input({ move e: ui.InputEvent =>
         match e.kind {
+            // En un PDF la rueda recorre la pagina o el documento; con Ctrl amplia, como en las fotos
+            .Wheel { dy, .. } if is_pdf && !e.mods.ctrl => {
+                if z * bh > stage_h && z > 1.0 {
+                    .Send(.SetZoom(z, ax, clamp_anchor(ay + dy / (bh * (z - 1.0)), z, bh, stage_h)))
+                } else {
+                    .Send(.PdfWheel(dy))
+                }
+            }
             .Wheel { dy, .. } => {
                 let mag = if dy < 0.0 { 0.0 - dy } else { dy }
                 let step = 1.0 + 0.25 * clamp01(mag / 40.0)
@@ -2436,8 +2781,17 @@ priv fn draw_photo(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
             _ => .Pass
         }
     })
+}
 
-    let pct = (eff * z * 100.0 + 0.5).to_u64()
+priv fn draw_photo(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let stage = photo_stage(area)
+    let iw = s.viewer.width.to_f32()
+    let ih = s.viewer.height.to_f32()
+    let fit = fit_scale(iw, ih, stage)
+    let eff = if fit > 1.0 { 1.0 } else { fit }
+    draw_zoom_stage(s, stage, eff, (stage.w - iw * eff) / 2.0, (stage.h - ih * eff) / 2.0, mut v)
+
+    let pct = (eff * s.viewer.zoom * 100.0 + 0.5).to_u64()
     v.row("photo_bar", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
         v.button_box("prev", "‹ Anterior", .Hug, .Fixed(28.0), st.btn_sec, .StepSibling(false))
         v.text("count", sibling_label(s), st.meta)
@@ -2447,6 +2801,48 @@ priv fn draw_photo(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
         v.button_box("zin", "+", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .ZoomIn)
         v.button_box("rot", "Girar", .Hug, .Fixed(28.0), st.btn_sec, .RotatePhoto)
         v.button_box("trash", "Papelera", .Hug, .Fixed(28.0), st.btn_sec, .TrashPhoto)
+    }
+}
+
+priv fn page_label(s: State) -> str {
+    "Página ${s.viewer.pdf_page + 1u64} / ${s.viewer.pdf_pages}"
+}
+
+priv fn draw_pdf_page(s: State, st: Styles, area: ui.Size, mut v: ui.View<Msg>) {
+    let stage = photo_stage(area)
+    if s.viewer.image_id.is_none() || s.viewer.width == 0u32 || s.viewer.height == 0u32 {
+        v.col("page_wait", ui.Box { w: .Fixed(stage.w), h: .Fixed(stage.h), align: .Center }) { mut v =>
+            v.space()
+            if s.viewer.pdf_page_error.is_empty() {
+                v.text("loading", "Cargando página…", st.sub)
+            } else {
+                v.text("page_err", s.viewer.pdf_page_error, st.err)
+            }
+            v.space()
+        }
+    } else {
+        let iw = s.viewer.width.to_f32()
+        let ih = s.viewer.height.to_f32()
+        let fit = fit_scale(iw, ih, stage)
+        // Dibujada a su tamano, un pixel de la pagina es uno de la pantalla
+        let exact = 1.0 / (s.viewer.zoom * s.dpi)
+        let ratio = exact / fit
+        let eff = if ratio > 0.99 && ratio < 1.01 { exact } else { fit }
+        let rail: f32 = if s.viewer_only { 0.0 } else if s.rail_collapsed { 63.0 } else { 209.0 }
+        let left = snap_px(rail + 20.0, (stage.w - iw * eff) / 2.0, s.dpi)
+        let top = snap_px(TOPBAR_H + 15.0, (stage.h - ih * eff) / 2.0, s.dpi)
+        draw_zoom_stage(s, stage, eff, left, top, mut v)
+    }
+    let pct = (s.viewer.zoom * 100.0 + 0.5).to_u64()
+    v.row("pdf_page_bar", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("prev", "‹", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .StepPage(false))
+        v.text("count", page_label(s), st.meta)
+        v.button_box("next", "›", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .StepPage(true))
+        v.button_box("zout", "−", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .ZoomOut)
+        v.button_box("zfit", "${pct} %", .Fixed(64.0), .Fixed(28.0), st.btn_sec, .ZoomReset)
+        v.button_box("zin", "+", .Fixed(28.0), .Fixed(28.0), st.btn_sec, .ZoomIn)
+        v.button_box("dark", if s.pdf_dark { "Papel claro (T)" } else { "Modo oscuro (T)" }, .Hug, .Fixed(28.0), st.btn_sec, .TogglePdfDark)
+        v.button_box("edit", "Editar páginas…", .Hug, .Fixed(28.0), st.btn_sec, .EditPdfPages)
     }
 }
 
@@ -2578,6 +2974,16 @@ priv fn draw_audio_player(s: State, p: Palette, st: Styles, area: ui.Size, mut v
 priv fn bind_viewer_keys(s: State, mut v: ui.View<Msg>) {
     let none = ui.Mods {}
     let shift = ui.Mods { shift: true }
+    if s.viewer.pdf_pages > 0u64 {
+        for key in [ui.KeyIn.Left, ui.KeyIn.PageUp] { v.key(key, none, .StepPage(false)) }
+        for key in [ui.KeyIn.Right, ui.KeyIn.PageDown] { v.key(key, none, .StepPage(true)) }
+        for mods in [none, shift] { v.key(ui.KeyIn.Char { ch: '+' }, mods, .ZoomIn) }
+        v.key(ui.KeyIn.Char { ch: '-' }, none, .ZoomOut)
+        v.key(ui.KeyIn.Char { ch: '0' }, none, .ZoomReset)
+        v.key(ui.KeyIn.Char { ch: 't' }, none, .TogglePdfDark)
+        v.key(ui.KeyIn.Char { ch: 'T' }, shift, .TogglePdfDark)
+        return
+    }
     v.key(ui.KeyIn.PageUp, none, .StepSibling(false))
     v.key(ui.KeyIn.PageDown, none, .StepSibling(true))
     if s.viewer.is_video || s.viewer.is_audio {
@@ -2640,6 +3046,7 @@ priv fn draw_files_center(s: State, st: Styles, mut v: ui.View<Msg>) {
             v.space()
             v.button_box("sel_conv", "Convertir (${tab.checked_count})", .Hug, .Fixed(30.0), st.btn_pri, .SendSelectionToConvert)
             v.button_box("sel_pdf", "A PDF", .Hug, .Fixed(30.0), st.btn_sec, .SendSelectionToPdf)
+            v.button_box("sel_zip", "ZIP", .Hug, .Fixed(30.0), st.btn_sec, .ZipSelection)
             v.button_box("sel_copy", "Copiar", .Hug, .Fixed(30.0), st.btn_sec, .CopySelection)
             v.button_box("sel_clr", "×", .Fixed(28.0), .Fixed(30.0), st.btn_sec, .ClearChecks)
         }
@@ -2700,9 +3107,12 @@ priv fn draw_convert_center(s: State, st: Styles, mut v: ui.View<Msg>) {
         v.text("summary", s.batch_summary, if s.batch_error { st.err } else { st.ok })
     }
     v.row("conv_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-        v.button_box("add_photos", "Añadir fotos…", .Hug, .Fixed(30.0), st.btn_pri, .PickPhotos)
+        v.button_box("add_photos", "Añadir archivos…", .Hug, .Fixed(30.0), st.btn_pri, .PickPhotos)
         v.button_box("paste", "Pegar archivos", .Hug, .Fixed(30.0), st.btn_sec, .PasteClipboardFiles)
         v.button_box("clear", "Limpiar", .Hug, .Fixed(30.0), st.btn_sec, .ClearQueue)
+        v.space()
+        v.button_box("zip_new", "Crear ZIP", .Hug, .Fixed(30.0), st.btn_sec, .ZipQueue)
+        v.button_box("zip_out", "Extraer ZIP", .Hug, .Fixed(30.0), st.btn_sec, .UnzipQueue)
     }
     v.rect("conv_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
 
@@ -2823,19 +3233,22 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
                         if navaja.ext_of(e.path) == "pdf" {
                             v.button_box("to_pdf", "Enviar a PDF", .Fill, .Fixed(30.0), st.btn_sec, .SendSelectedToPdf)
                         }
+                        if navaja.ext_of(e.path) == "zip" {
+                            v.button_box("unzip", "Extraer ZIP", .Fill, .Fixed(30.0), st.btn_pri, .UnzipSelected)
+                        }
                     }
                     v.button_box("copy_sel", "Copiar (Ctrl+V)", .Fill, .Fixed(30.0), st.btn_sec, .CopySelectedEntry)
                     v.button_box("reveal_sel", "Mostrar en Explorador", .Fill, .Fixed(30.0), st.btn_sec, .RevealSelectedEntry)
 
                     if e.kind is .File {
                         if s.confirm_delete_path is .Some(pending) && pending == e.path {
-                            v.text("del_warn", "¿Eliminar «${e.name}» permanentemente?", st.err)
+                            v.text("del_warn", "¿Enviar «${e.name}» a la Papelera?", st.err)
                             v.row("del_confirm_row", ui.Box { gap: 6.0 }) { mut v =>
-                                v.button_box("del_yes", "Confirmar borrado", .Fill, .Fixed(30.0), st.btn_err, .ConfirmDeleteFile)
+                                v.button_box("del_yes", "Enviar a la Papelera", .Fill, .Fixed(30.0), st.btn_err, .ConfirmDeleteFile)
                                 v.button_box("del_no", "Cancelar", .Hug, .Fixed(30.0), st.btn_sec, .CancelDeleteFile)
                             }
                         } else {
-                            v.button_box("del_req", "Eliminar archivo…", .Fill, .Fixed(30.0), st.btn_err, .RequestDeleteSelected)
+                            v.button_box("del_req", "Eliminar (a la Papelera)…", .Fill, .Fixed(30.0), st.btn_err, .RequestDeleteSelected)
                         }
                     }
                 } else {
@@ -2847,23 +3260,15 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
             v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
 
             v.text("fmt_hdr", "Formato de salida", st.sub)
-            v.row("targets_1", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..3u64 {
-                    let b = if s.target_ix == i { st.chip_active } else { st.chip_idle }
-                    let tx = if s.target_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
-                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
-                        v.on_click(.SelectTarget(i))
-                        v.text("t", TARGET_LABELS[i], tx)
-                    }
-                }
-            }
-            v.row("targets_2", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 3..6u64 {
-                    let b = if s.target_ix == i { st.chip_active } else { st.chip_idle }
-                    let tx = if s.target_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
-                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
-                        v.on_click(.SelectTarget(i))
-                        v.text("t", TARGET_LABELS[i], tx)
+            for r in 0..4u64 {
+                v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                    for i in (r * 3u64)..(r * 3u64 + 3u64) {
+                        let b = if s.target_ix == i { st.chip_active } else { st.chip_idle }
+                        let tx = if s.target_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.SelectTarget(i))
+                            v.text("t", TARGET_LABELS[i], tx)
+                        }
                     }
                 }
             }
@@ -2882,14 +3287,16 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
                 }
             }
 
-            v.text("ms_hdr", "Lado máximo", st.sub)
-            v.row("max_sides", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..3u64 {
-                    let b = if s.max_side_ix == i { st.chip_active } else { st.chip_idle }
-                    let tx = if s.max_side_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
-                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
-                        v.on_click(.SelectMaxSide(i))
-                        v.text("m", MAX_SIDE_LABELS[i], tx)
+            if s.target_ix < IMAGE_TARGETS {
+                v.text("ms_hdr", "Lado máximo", st.sub)
+                v.row("max_sides", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 0..3u64 {
+                        let b = if s.max_side_ix == i { st.chip_active } else { st.chip_idle }
+                        let tx = if s.max_side_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.SelectMaxSide(i))
+                            v.text("m", MAX_SIDE_LABELS[i], tx)
+                        }
                     }
                 }
             }
@@ -3144,7 +3551,7 @@ priv fn run_viewer_wants(mut s: State, mut sh: ui.Window) -> bool needs { std.sy
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live, Win32Bridge } {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live, Win32Bridge, Trash.Windows } {
         mark_timing_live("proceso")
         let args = std.os.args()
         let open_arg = parse_open_arg(args)
@@ -3185,6 +3592,12 @@ pub fn main() -> u8 {
                     s.pending_viewer_path = ""
                 }
             }
+        }
+
+        // Igual con un PDF: abrirlo y calentar el motor de Windows mientras nace la ventana
+        if !s.pending_viewer_path.is_empty() && navaja.kind_of(s.pending_viewer_path) == .Some(.Pdf) {
+            let pb: [u8] = s.pending_viewer_path
+            s.pdf_prestart = .Some(Win32Bridge.pdf_open(pb))
         }
 
         // Abrir ventana D3D12 y enganchar WM_DROPFILES ANTES de escanear carpetas
@@ -3324,6 +3737,7 @@ pub fn main() -> u8 {
                 w.invalidate()
             }
             if run_viewer_wants(mut s, mut sh) { w.invalidate() }
+            if s.view == VIEW_VIEWER && refresh_pdf_live(mut s, mut sh) { w.invalidate() }
             if !s.want_spawn_viewer.is_empty() {
                 let target = s.want_spawn_viewer.clone()
                 s.want_spawn_viewer = ""
@@ -3407,7 +3821,7 @@ priv fn make_sample_pdf(page_count: u64) -> Vec<u8> {
 }
 
 test "regresion arrastre temprano conserva ñ y tildes en exactamente 1 fila" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         std.sys.Fs.make_dir_all("/tmp")?
         std.sys.write_text("/tmp/Dársena — ñ.txt", "ejemplo")?
         let s = State { tabs: [FolderTab {}], active_tab: 0u64 }
@@ -3421,7 +3835,7 @@ test "regresion arrastre temprano conserva ñ y tildes en exactamente 1 fila" {
 }
 
 test "regresion busqueda durante carga Ctrl+Mayus+F conserva Lapiz azul y resultados" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         std.sys.Fs.make_dir_all("/carpeta/material")?
         std.sys.write_text("/carpeta/material/Lápiz azul.txt", "azul")?
         std.sys.write_text("/carpeta/Lápiz ocre.txt", "ocre")?
@@ -3446,7 +3860,7 @@ test "regresion busqueda durante carga Ctrl+Mayus+F conserva Lapiz azul y result
 }
 
 test "pestanas, filtro instantaneo, multiseleccion y operaciones seguras en MemFs" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         std.sys.Fs.make_dir_all("/trabajo/fotos")?
         std.sys.Fs.make_dir_all("/trabajo/docs")?
         std.sys.Fs.make_dir_all("/salida")?
@@ -3484,6 +3898,8 @@ test "pestanas, filtro instantaneo, multiseleccion y operaciones seguras en MemF
         assert s.confirm_delete_path == .Some("/trabajo/notas.txt")
         let _ = on_action(mut s, .ConfirmDeleteFile, ui.Cmds.new<Msg>())
         assert !std.sys.Fs.exists("/trabajo/notas.txt")?
+        // Reversible: el contenido sigue entero en la papelera
+        assert std.sys.Fs.read_text("/trabajo/.papelera/notas.txt")? == "hola"
 
         let _ = on_action(mut s, .SelectTab(1u64), ui.Cmds.new<Msg>())
         let _ = on_action(mut s, .ToggleCheck(0u64), ui.Cmds.new<Msg>())
@@ -3502,7 +3918,7 @@ test "pestanas, filtro instantaneo, multiseleccion y operaciones seguras en MemF
 }
 
 test "vista PDF une y extrae paginas reales en MemFs y copia resultado" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         std.sys.Fs.make_dir_all("/pdfs/out")?
         std.sys.Fs.write("/pdfs/uno.pdf", make_sample_pdf(2u64))?
         std.sys.Fs.write("/pdfs/dos.pdf", make_sample_pdf(3u64))?
@@ -3533,7 +3949,7 @@ test "vista PDF une y extrae paginas reales en MemFs y copia resultado" {
 }
 
 test "lista virtualizada, barra fija 34 pt y 4 temas renderizan en O(1) en FakeShell" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         let big_entries = Vec.with_capacity<navaja.ListedEntry>(2000u64)
         let big_ix = Vec.with_capacity<u64>(2000u64)
         for i in 0..2000u64 {
@@ -3580,7 +3996,7 @@ test "lista virtualizada, barra fija 34 pt y 4 temas renderizan en O(1) en FakeS
 }
 
 test "vecinos del visor: misma familia, salta los bloqueados y no da la vuelta" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         std.sys.Fs.make_dir_all("/viaje/dentro.jpg.d")?
         for name in ["a.jpg", "b.PNG", "c.jpg", "d.webp", "nota.txt", "tema.mp3", "clip.mp4"] {
             std.sys.write_text("/viaje/${name}", "x")?
@@ -3637,7 +4053,7 @@ test "zoom: el punto bajo el cursor no se mueve y la foto no deja hueco" {
 }
 
 test "modo video y audio: saltos, arrastre, volumen y pausa al salir del visor" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         assert fmt_clock(65_400u64) == "1:05" && fmt_clock(3_605_000u64) == "1:00:05"
         let s = State {
             view: VIEW_VIEWER,
@@ -3677,7 +4093,7 @@ test "modo video y audio: saltos, arrastre, volumen y pausa al salir del visor" 
 }
 
 test "los tres visores caben en la ventana minima y en la normal en FakeShell" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
         let states: Vec<ViewerState> = [
             ViewerState { path: "/v/foto.jpg", name: "foto.jpg", width: 1200u32, height: 800u32, image_id: ui.ImageId { raw: 1u32 }, zoom: 3.0 },
             ViewerState { path: "/v/clip.mp4", name: "clip.mp4", is_video: true, width: 960u32, height: 540u32, image_id: ui.ImageId { raw: 1u32 }, pos_ms: 5000u64, dur_ms: 20000u64 },
@@ -3693,5 +4109,120 @@ test "los tres visores caben en la ventana minima y en la normal en FakeShell" {
                 for rec in w.slab.v.decl.canvases { assert rec.dropped == 0u64 }
             }
         }
+    }
+}
+
+test "lector de PDF: paginas, zoom, modo oscuro, rueda y paso a editar en FakeShell" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+        std.sys.Fs.make_dir_all("/pdfs")?
+        std.sys.Fs.write("/pdfs/informe ñ.pdf", make_sample_pdf(3u64))?
+        let s = State { tabs: [FolderTab {}], active_tab: 0u64, initial_dir_loaded: true }
+        load_dir_in_tab(mut s, 0u64, "/pdfs")
+        // Volver a pulsar la fila elegida abre el lector nativo, no la vista PDF
+        let _ = on_action(mut s, .SelectRow(0u64), ui.Cmds.new<Msg>())
+        assert s.view == VIEW_VIEWER && s.pending_viewer_path == "/pdfs/informe ñ.pdf"
+
+        s.viewer.pdf_pages = 3u64
+        s.viewer.width = 600u32
+        s.viewer.height = 848u32
+        s.viewer.image_id = ui.ImageId { raw: 1u32 }
+        s.viewer_only = true
+        for height in [480.0f32, 720.0] {
+            let w = ui.Scene.open<Msg>(1024, 860.0, height)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert w.slab.v.decl.len() < 80u64
+            // Teclas reales: AvPag, T y +
+            for key in [ui.KeyIn.PageDown, ui.KeyIn.Char { ch: 't' }, ui.KeyIn.Char { ch: '+' }] {
+                let _ = w.input_with(mut s, .Key { key, mods: ui.Mods {} }, draw, { mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg> =>
+                    on_action(mut st, move msg, move cmds)
+                })
+            }
+        }
+        assert s.viewer.pdf_page == 2u64 && !s.pdf_dark && s.viewer.zoom > 1.5
+        assert page_label(s) == "Página 3 / 3"
+
+        let _ = on_action(mut s, .StepPage(true), ui.Cmds.new<Msg>())
+        assert s.viewer.pdf_page == 2u64 && s.toast == "Es la última página"
+        // Roces pequenos de rueda se suman; un paso entero cambia una sola pagina
+        let _ = on_action(mut s, .PdfWheel(-15.0), ui.Cmds.new<Msg>())
+        assert s.viewer.pdf_page == 2u64
+        let _ = on_action(mut s, .PdfWheel(-120.0), ui.Cmds.new<Msg>())
+        assert s.viewer.pdf_page == 1u64
+        // Supr y el giro son de las fotos
+        let _ = on_action(mut s, .TrashPhoto, ui.Cmds.new<Msg>())
+        assert !s.want_trash
+
+        let _ = on_action(mut s, .EditPdfPages, ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .SelectView(VIEW_VIEWER), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .EditPdfPages, ui.Cmds.new<Msg>())
+        assert s.view == VIEW_PDF && !s.viewer_only
+        assert s.pdf_queue.len() == 1u64 && s.pdf_queue[0].pages == 3u64 && s.selected_pdf == .Some(0u64)
+    }
+}
+
+test "lector de PDF: redibuja nitido al hacer zoom, con pausa y dentro del tope" {
+    let stage = ui.Size { w: 1000.0, h: 600.0 }
+    let v = ViewerState { pdf_pages: 2u64 }
+    // Sin dibujar: la caja es todo el escenario en pixeles reales
+    assert pdf_box(v, stage, 1.5) == PdfBox { w: 1500u32, h: 900u32 }
+    assert pdf_due(mut v, stage, 1.5, false, 0u64)
+    v.width = 636u32
+    v.height = 900u32
+    v.pdf_drawn_page = .Some(0u64)
+    v.pdf_drawn_box = pdf_box(v, stage, 1.5)
+    assert v.pdf_drawn_box == PdfBox { w: 636u32, h: 900u32 }
+    assert !pdf_due(mut v, stage, 1.5, false, 1000u64)
+    // El modo y la pagina, al instante
+    assert pdf_due(mut v, stage, 1.5, true, 1000u64)
+    // El zoom espera a que pare
+    v.zoom = 2.0
+    assert !pdf_due(mut v, stage, 1.5, false, 1000u64)
+    assert !pdf_due(mut v, stage, 1.5, false, 1000u64 + PDF_SETTLE_NS / 2u64)
+    v.zoom = 3.0
+    assert !pdf_due(mut v, stage, 1.5, false, 1000u64 + PDF_SETTLE_NS)
+    assert pdf_due(mut v, stage, 1.5, false, 1000u64 + PDF_SETTLE_NS * 2u64)
+    v.zoom = ZOOM_MAX
+    let top = pdf_box(v, stage, 1.5)
+    assert top.w.to_u64() * top.h.to_u64() <= 16_010_000u64 && top.h <= 8192u32 && top.w > 3000u32
+    // La caja encaja en el pixel entero mas cercano
+    let snapped = (49.0 + snap_px(49.0, 0.4, 1.5)) * 1.5
+    assert snapped > 73.99 && snapped < 74.01
+}
+
+test "Convertir: datos, documentos y ZIP desde la cola y desde Archivos" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+        std.sys.Fs.make_dir_all("/w/dentro")?
+        std.sys.write_text("/w/año.csv", "a,b\n1,\"x, y\"\n")?
+        std.sys.write_text("/w/notas.md", "# Hola\n")?
+        std.sys.write_text("/w/dentro/ñ.txt", "hola")?
+        let s = State { tabs: [FolderTab {}], active_tab: 0u64, initial_dir_loaded: true }
+        load_dir_in_tab(mut s, 0u64, "/w")
+
+        // Al soltar un CSV se propone un destino posible, no JPG
+        let _ = on_action(mut s, .HandleDroppedPaths(["/w/año.csv", "/w/notas.md"]), ui.Cmds.new<Msg>())
+        assert TARGETS[s.target_ix] == "json"
+        let _ = on_action(mut s, .SelectTarget(10u64), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .RunConvert, ui.Cmds.new<Msg>())
+        assert !s.batch_error && std.sys.Fs.exists("/w/año.html")?
+        assert std.sys.Fs.read_text("/w/notas.html")?.contains("<h1>Hola</h1>")
+        assert TARGETS[default_target("md").unwrap_or(0u64)] == "html" && TARGETS[default_target("html").unwrap_or(0u64)] == "txt"
+
+        let _ = on_action(mut s, .ZipQueue, ui.Cmds.new<Msg>())
+        assert !s.batch_error && s.last_zip == "/w/archivos.zip"
+        let _ = on_action(mut s, .ClearQueue, ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .HandleDroppedPaths(["/w/archivos.zip"]), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .UnzipQueue, ui.Cmds.new<Msg>())
+        assert !s.batch_error && s.queue[0].status == 1u8 && std.sys.Fs.exists("/w/archivos/notas.md")?
+
+        // Una carpeta marcada en Archivos se comprime entera y se vuelve a extraer
+        load_dir_in_tab(mut s, 0u64, "/w")
+        let _ = on_action(mut s, .SetQuery("dentro"), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .ToggleCheck(s.tabs[0].filtered_ix[0]), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .ZipSelection, ui.Cmds.new<Msg>())
+        assert std.sys.Fs.exists("/w/dentro.zip")? && !s.toast_error
+        let _ = on_action(mut s, .SetQuery("dentro.zip"), ui.Cmds.new<Msg>())
+        let _ = on_action(mut s, .UnzipSelected, ui.Cmds.new<Msg>())
+        assert std.sys.Fs.read_text("/w/dentro (1)/dentro/ñ.txt")? == "hola"
     }
 }
