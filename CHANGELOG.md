@@ -2,7 +2,7 @@
 
 Todos los hitos verificados del repositorio **`mangel21/Navaja-Blood`** (Blood `v0.0.26`, Direct3D 12 + DirectWrite, cero WebView2, cero DLLs externas de terceros).
 
-## Sin publicar
+## v1.2.0 — Blood v0.0.26, rediseño modular D3D12, Ajustes, Vinilo/CD, arrastre Onda B y Mapa de espacio
 
 - **Mapa de espacio (`Ctrl+E`, `src/space.blood` + `ui_spike/space_scan.blood` + `ui_spike/views_space.blood`):** tres anillos que enseñan qué ocupa una carpeta, con la lista al lado. Separa lo que está en este equipo de lo que solo está en OneDrive, sin descargar nada ni seguir enlaces. Mide en un hilo propio que solo nace al abrir el mapa y se cancela al cambiar de carpeta. Desde ahí se puede abrir la carpeta en Archivos o enviar un archivo a la Papelera, siempre con confirmación.
 - **Textos de la interfaz:** cantidades concordadas («1 archivo», «3 archivos»), «Enviar a la Papelera…» en lugar de «Eliminar…», «Vaciar la cola», «Vaciar la lista», «Renombrar N» y «Buscar en subcarpetas». El tamaño de los archivos llega hasta TB.

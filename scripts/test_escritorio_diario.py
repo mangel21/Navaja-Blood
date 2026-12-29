@@ -108,22 +108,22 @@ def check(root):
         wait_for(lambda: book.exists() and book.read_text(encoding="utf-8").splitlines() == list(lines), lines)
 
     def pin(_, click):
-        click(842, 144)  # candado
+        click(816, 144)  # candado (a la izquierda del icono de Mapa de espacio)
         views("001 *", f"001 {files}")
-        click(700, 144)  # tamaño
+        click(668, 144)  # tamaño
         views("001 *", f"211 {files}")
-        click(798, 144)  # carpetas primero
+        click(770, 144)  # carpetas primero
         views("001 *", f"210 {files}")
 
     def restart(hwnd, click):
-        click(700, 144)
+        click(668, 144)
         views("001 *", f"200 {files}")
-        click(842, 144)
+        click(816, 144)
         views("001 *")
         print("OK candado, reinicio y vista general", flush=True)
         drop(hwnd, [good, bad])
         time.sleep(0.6)
-        click(1010, 684)  # convertir
+        click(1018, 685)  # convertir
         result = good.with_suffix(".json")
         wait_for(result.is_file, result)
         time.sleep(0.6)
@@ -131,7 +131,7 @@ def check(root):
         before = result.stat().st_mtime_ns
         assert not bad.with_suffix(".json").exists()
         bad.write_text('{"n":1}\n{"n":2}\n', encoding="utf-8")
-        click(1010, 642)  # reintentar
+        click(1018, 647)  # reintentar
         wait_for(bad.with_suffix(".json").is_file, "la conversión del JSONL corregido")
         assert len(json.loads(bad.with_suffix(".json").read_bytes())) == 2
         assert result.stat().st_mtime_ns == before and not (files / "medición (1).json").exists()
