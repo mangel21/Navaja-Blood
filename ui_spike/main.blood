@@ -1,4 +1,4 @@
-/// Aplicacion de escritorio nativa de Navaja v0.8 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
+/// Aplicacion de escritorio nativa de Navaja v0.9 en Blood (Direct3D 12 + DirectWrite, sin WebView2).
 /// - Sin consola adjunta (`-Wl,/SUBSYSTEM:WINDOWS` en `package.blood`).
 /// - Primer `Present` real inmediato antes de escanear la carpeta inicial (`entrada disponible`).
 /// - Barra superior fija de 34 pt logicos reservada desde el primer fotograma (0 salto a 150 % DPI).
@@ -52,6 +52,11 @@ extern service Win32Bridge {
     fn pdf_open(path_utf8: [u8]) -> i32 = "navaja_win32_pdf_open"
     fn pdf_render_rgba(page: u32, max_w: u32, max_h: u32, dark: i32, mut out_rgba: [u8], mut dims_out: [u64]) -> i32 = "navaja_win32_pdf_render_rgba"
     fn pdf_close() = "navaja_win32_pdf_close"
+    fn set_pinned(on: i32) -> i32 = "navaja_win32_set_pinned"
+    fn set_caption(rgb: u32, dark: i32) -> i32 = "navaja_win32_set_caption"
+    fn known_folder(which: u32, mut out: [u8]) -> i32 = "navaja_win32_known_folder"
+    fn drag_out(paths: [u8], count: u32) -> i32 = "navaja_win32_drag_out"
+    fn shell_icon(path_utf8: [u8], mut out_rgba: [u8]) -> i32 = "navaja_win32_shell_icon"
 }
 
 /// Borrado reversible: la Papelera de Windows o, en las pruebas, una carpeta aparte.
@@ -85,6 +90,13 @@ priv const THEME_GRAFITO: u64 = 1u64
 priv const THEME_CLARO: u64 = 2u64
 priv const THEME_CREMA: u64 = 3u64
 const THEME_NAMES: [str; 4] = ["Negro", "Grafito", "Claro", "Crema"]
+/// Barra de titulo de Windows 11 para cada tema.
+const CAPTION_RGB: [u32; 4] = [0x0b0b0bu32, 0x18181au32, 0xf7f7f5u32, 0xf3eee4u32]
+/// Color de cada familia (en el orden de `ALL_KINDS`) sobre fondo oscuro y claro.
+const FAMILY_DARK: [u32; 7] = [0xee8fb5u32, 0xb39ef0u32, 0x6cc4a9u32, 0xef8a7cu32, 0x80a9efu32, 0x7ac98fu32, 0xc0cb72u32]
+const FAMILY_LIGHT: [u32; 7] = [0xc2477cu32, 0x7257c9u32, 0x2f8a6fu32, 0xc2493au32, 0x3b6fd0u32, 0x2f8a4au32, 0x7a8a1cu32]
+
+priv fn is_light(theme: u64) -> bool { theme == THEME_CLARO || theme == THEME_CREMA }
 
 priv struct Palette {
     bg: ui.Color
@@ -193,6 +205,56 @@ priv const VIEW_VIEWER: u64 = 3u64
 pub const TOPBAR_H: f32 = 34.0
 priv const FILE_ROW_H: f32 = 38.0
 priv const VLIST_WINDOW_ROWS: u64 = 36u64
+/// Todo lo que no es lista en Archivos: barras, margenes y el aviso inferior.
+priv const FILES_CHROME_H: f32 = 272.0
+/// Lo que hay que mover el raton con el boton pulsado para que sea un arrastre y no un clic.
+priv const DRAG_SLOP: f32 = 6.0
+priv const ICON_PX: u64 = 48u64
+priv const GO_LIMIT: u64 = 12u64
+priv const BATCH_PREVIEW: u64 = 40u64
+priv const CLOSED_TABS_LIMIT: u64 = 20u64
+/// Nombres para `known_folder`, en su orden.
+const PLACE_NAMES: [str; 7] = ["Escritorio", "Descargas", "Documentos", "Imágenes", "Vídeos", "Música", "Inicio"]
+const SORT_NAMES: [str; 4] = ["Nombre", "Fecha", "Tamaño", "Tipo"]
+const SORT_KEYS: [navaja.SortKey; 4] = [navaja.SortKey.Name, navaja.SortKey.Date, navaja.SortKey.Size, navaja.SortKey.Type]
+const BATCH_TOKENS: [str; 6] = ["{nombre}", "{n}", "{n:03}", "{n+10}", "{carpeta}", "{ext}"]
+const HELP_FILES: [(str, str); 20] = [
+    ("Ctrl+P", "Ir a una carpeta"),
+    ("Intro · doble clic", "Abrir"),
+    ("Retroceso", "Subir una carpeta"),
+    ("↑ ↓ · Inicio · Fin", "Moverse por la lista"),
+    ("Ctrl+clic · Mayús+clic", "Sumar uno o un tramo"),
+    ("Ctrl+A · Esc", "Elegir todo o nada"),
+    ("Arrastrar el nombre", "Llevar a otra aplicación"),
+    ("F2", "Renombrar (varios: en lote)"),
+    ("Ctrl+D", "Duplicar"),
+    ("Ctrl+Z", "Deshacer"),
+    ("Supr", "Enviar a la Papelera"),
+    ("F5", "Recargar"),
+    ("Ctrl+F", "Filtrar la carpeta"),
+    ("Ctrl+Mayús+F", "Buscar en subcarpetas"),
+    ("Ctrl+T · Ctrl+W", "Abrir o cerrar pestaña"),
+    ("Ctrl+Mayús+T", "Recuperar pestaña cerrada"),
+    ("Ctrl+1 · 2 · 3", "Archivos, Convertir, PDF"),
+    ("F11", "Pantalla completa"),
+    ("F1", "Esta hoja"),
+    ("Esc", "Cerrar un panel"),
+]
+const HELP_VIEWER: [(str, str); 13] = [
+    ("P", "Fijar la ventana delante"),
+    ("← →", "Anterior y siguiente"),
+    ("+ − 0", "Zoom y ajustar"),
+    ("Rueda · doble clic", "Zoom y ajustar en fotos"),
+    ("R", "Girar la foto en pantalla"),
+    ("Supr", "Foto a la Papelera"),
+    ("Espacio", "Reproducir o pausar"),
+    ("← → en vídeo", "Saltar 5 segundos"),
+    ("Mayús+← → en audio", "Saltar 5 segundos"),
+    ("+ − · M", "Volumen y silencio"),
+    ("AvPág · RePág", "Página del PDF"),
+    ("Ctrl+rueda", "Zoom en el PDF"),
+    ("T", "PDF en modo oscuro"),
+]
 /// Barras de la forma de onda (`AUDIO_PEAKS` en `win32_bridge.c`; un lienzo admite 256 trazos).
 priv const WAVE_BARS: u64 = 240u64
 priv const SKIP_MS: u64 = 5000u64
@@ -206,8 +268,48 @@ priv const PDF_SETTLE_NS: u64 = 120_000_000u64
 /// Rueda acumulada que pasa de pagina: un paso de raton, no cada roce del panel tactil.
 priv const PDF_WHEEL_STEP: f32 = 24.0
 
+/// Panel flotante abierto encima de la ventana.
+@derive(Copy, Eq)
+priv enum Overlay { None, GoTo, Help, Batch }
+
+@derive(Copy, Eq)
+priv enum CursorStep { Up, Down, PageUp, PageDown, Home, End }
+
 @derive(Eq)
 enum Msg {
+    // Paneles flotantes
+    OpenGoTo
+    SetGoQuery(str)
+    MoveGo(bool)
+    AcceptGo(bool)
+    PickGo(u64)
+    ToggleHelp
+    OpenBatch
+    SetBatchTemplate(str)
+    AddBatchToken(str)
+    ApplyBatch
+    CloseOverlay
+    // Seleccion, orden y operaciones del explorador
+    PressRow(u64, bool, bool, f32, f32)
+    PressDragHandle
+    ReleasePress
+    CancelPress
+    DragOut
+    OpenRow(u64)
+    MoveCursor(CursorStep, bool)
+    SelectAll
+    SortBy(u64)
+    ToggleDirsFirst
+    BeginRename
+    DuplicateSelection
+    MoveSelectionTo
+    Undo
+    CloseActiveTab
+    ReopenTab
+    FocusFilter
+    // Visor
+    TogglePin
+    RevealInFiles
     ToggleRail
     SelectView(u64)
     SelectTheme(u64)
@@ -216,7 +318,7 @@ enum Msg {
     ToggleFullscreen
     ToggleTrayMode
     OpenSecondViewer
-    ShowToolsFromViewer
+    BackToFiles
     OpenInViewer(str)
     TogglePause
     StepSibling(bool)
@@ -256,7 +358,6 @@ enum Msg {
     RunSearch
     ClearSearch
     ScrollFiles(f32)
-    SelectRow(u64)
     ToggleCheck(u64)
     ClearChecks
     EnterSelectedDir
@@ -312,6 +413,23 @@ enum Msg {
     RevealPdfResult
 }
 
+/// Separador de fechas delante de la fila `row` de las filtradas.
+@derive(Eq)
+priv struct DateHead {
+    row: u64
+    label: str
+}
+
+/// Boton del raton pulsado sobre una fila.
+@derive(Copy, Eq)
+priv struct Press {
+    row: u64
+    x: f32
+    y: f32
+    /// Al soltar sin arrastrar, dejar elegida solo esta fila.
+    collapse: bool = false
+}
+
 priv struct FolderTab {
     title: str = "Inicio"
     dir: str = "."
@@ -324,6 +442,11 @@ priv struct FolderTab {
     checked: Vec<bool> = []
     checked_count: u64 = 0u64
     selected_row: Option<u64> = .None
+    /// Extremo fijo de una seleccion con Mayus.
+    anchor_row: u64 = 0u64
+    /// La fila actual la eligio el usuario; al abrir una carpeta es solo la primera.
+    row_picked: bool = false
+    heads: Vec<DateHead> = []
     scroll_y: f32 = 0.0
     summary: str = ""
     error: str = ""
@@ -467,6 +590,37 @@ priv struct State {
     pdf_error: bool = false
     pdf_last_dst: str = ""
     last_zip: str = ""
+    // Explorador v0.9
+    overlay: Overlay = .None
+    focused: ui.Id = ui.Id.none()
+    overlay_back: ui.Id = ui.Id.none()
+    sort: navaja.SortSpec = navaja.SortSpec {}
+    now_local_ms: i64 = 0i64
+    win_h: f32 = 720.0
+    press: Option<Press> = .None
+    handle_pressed: bool = false
+    want_drag_out: bool = false
+    undo: navaja.UndoStack = navaja.UndoStack {}
+    closed_tabs: Vec<str> = []
+    state_dir: str = ""
+    places: Vec<navaja.Place> = []
+    recents: Vec<str> = []
+    recents_dirty: bool = false
+    go_query: str = ""
+    go_places: Vec<navaja.Place> = []
+    go_hits: Vec<navaja.Place> = []
+    go_ix: u64 = 0u64
+    go_error: str = ""
+    batch_template: str = "{nombre}"
+    batch_sources: Vec<navaja.BatchSource> = []
+    batch_occupied: Set<str> = Set.new()
+    batch_plan: navaja.BatchPlan = navaja.BatchPlan {}
+    pinned: bool = false
+    want_toggle_pin: bool = false
+    /// Icono de Windows del archivo elegido y la ruta a la que corresponde.
+    icon_id: ui.ImageId = ui.ImageId.none()
+    icon_path: str = ""
+    icon_waiting: bool = false
     // Aviso breve inferior
     toast: str = ""
     toast_error: bool = false
@@ -582,6 +736,7 @@ priv fn format_file_op_error(e: navaja.FileOpError) -> str {
         .InvalidName { reason, .. } => "Nombre inválido: ${reason}"
         .AlreadyExists { .. } => "Ya existe un elemento con ese nombre"
         .Io { kind, .. } => "Error de archivo (${kind})"
+        .Incomplete { path } => "No se pudo deshacer del todo. Revisa «${leaf_name(path)}»"
     }
 }
 
@@ -737,6 +892,7 @@ priv fn refresh_siblings(mut s: State) needs { std.sys.Fs } {
             let listed: Vec<navaja.ListedEntry> = try { navaja.list_dir(dir, false)? } catch {
                 std.sys.IoError { .. } => []
             }
+            navaja.sort_entries(mut listed, navaja.SortSpec {})
             for e in listed {
                 if e.family == family { out.push(join_like(dir, e.name)) }
             }
@@ -788,6 +944,271 @@ priv fn selected_entry_ix(tab: FolderTab) -> Option<u64> {
     .Some(ix)
 }
 
+/// Que hay en la posicion `shown` de la lista: un separador (con su indice) o una fila.
+priv fn item_at(heads: [DateHead], shown: u64) -> (bool, u64) {
+    let before: u64 = 0u64
+    for h in heads {
+        if h.row + before == shown { return (true, before) }
+        if h.row + before > shown { break }
+        before += 1u64
+    }
+    (false, shown - before)
+}
+
+/// Posicion en la lista de la fila `row`, contando los separadores que tiene encima.
+priv fn shown_at(heads: [DateHead], row: u64) -> u64 {
+    let n = row
+    for h in heads {
+        if h.row <= row { n += 1u64 }
+    }
+    n
+}
+
+priv fn rebuild_heads(mut tab: FolderTab, sort: navaja.SortSpec, now_local_ms: i64) {
+    let out: Vec<DateHead> = []
+    if sort.key == navaja.SortKey.Date && !tab.search_mode {
+        let last: str = ""
+        for row in 0..tab.filtered_ix.len() {
+            let e = tab.entries[tab.filtered_ix[row]]
+            let label: str = if sort.dirs_first && e.kind is .Dir {
+                "Carpetas"
+            } else {
+                navaja.DATE_GROUPS[navaja.date_group(e.local_ms, now_local_ms)]
+            }
+            if label != last {
+                out.push(DateHead { row, label: label.clone() })
+                last = move label
+            }
+        }
+    }
+    tab.heads = move out
+}
+
+priv fn list_h(s: State) -> f32 {
+    let h = s.win_h - FILES_CHROME_H
+    if h < FILE_ROW_H * 3.0 { FILE_ROW_H * 3.0 } else { h }
+}
+
+priv fn max_scroll(tab: FolderTab, view_h: f32) -> f32 {
+    let total = (tab.filtered_ix.len() + tab.heads.len()).to_f32() * FILE_ROW_H
+    if total > view_h { total - view_h } else { 0.0 }
+}
+
+/// Desplaza lo justo para que se vea la fila actual.
+priv fn show_cursor(mut tab: FolderTab, view_h: f32) {
+    let .Some(row) = tab.selected_row else { return }
+    let top = shown_at(tab.heads, row).to_f32() * FILE_ROW_H
+    if row == 0u64 {
+        tab.scroll_y = 0.0
+    } else if top < tab.scroll_y {
+        tab.scroll_y = top
+    } else if top + FILE_ROW_H > tab.scroll_y + view_h {
+        tab.scroll_y = top + FILE_ROW_H - view_h
+    }
+}
+
+priv fn clear_checks(mut tab: FolderTab) {
+    for i in 0..tab.checked.len() { tab.checked[i] = false }
+    tab.checked_count = 0u64
+}
+
+priv fn set_check(mut tab: FolderTab, entry_ix: u64, on: bool) {
+    if entry_ix >= tab.checked.len() || tab.checked[entry_ix] == on { return }
+    tab.checked[entry_ix] = on
+    if on { tab.checked_count += 1u64 } else { tab.checked_count -= 1u64 }
+}
+
+/// Elige las filas que muestran `paths`; las que ya no estan se ignoran.
+priv fn mark_paths(mut tab: FolderTab, paths: [str]) {
+    let want: Set<str> = Set.new()
+    for p in paths { let _ = want.insert(navaja.path_key(p)) }
+    clear_checks(mut tab)
+    let first: Option<u64> = .None
+    for row in 0..tab.filtered_ix.len() {
+        let ix = tab.filtered_ix[row]
+        if want.contains(navaja.path_key(tab.entries[ix].path)) {
+            set_check(mut tab, ix, true)
+            if first is .None { first = .Some(row) }
+        }
+    }
+    if first is .Some(row) {
+        tab.selected_row = first
+        tab.anchor_row = row
+        tab.row_picked = true
+    }
+    // Uno solo no necesita marca: basta con ser la fila actual
+    if tab.checked_count == 1u64 { clear_checks(mut tab) }
+}
+
+/// Indices de lo elegido: lo marcado o, si no hay nada marcado, la fila actual.
+priv fn selection_ix(tab: FolderTab) -> Vec<u64> {
+    if tab.checked_count > 0u64 { return [i for i in 0..tab.checked.len() if tab.checked[i]] }
+    match selected_entry_ix(tab) {
+        .Some(ix) => [ix]
+        .None => []
+    }
+}
+
+priv fn selection_paths(tab: FolderTab) -> Vec<str> {
+    [tab.entries[ix].path.clone() for ix in selection_ix(tab)]
+}
+
+/// Mueve la fila actual; con `extend`, elige todo el tramo desde el ancla.
+priv fn set_cursor(mut tab: FolderTab, row: u64, extend: bool, view_h: f32) {
+    if row >= tab.filtered_ix.len() { return }
+    clear_checks(mut tab)
+    if extend {
+        let a = tab.anchor_row
+        let lo = if a < row { a } else { row }
+        let hi = if a < row { row } else { a }
+        for i in lo..(hi + 1u64) {
+            if i < tab.filtered_ix.len() {
+                let ix = tab.filtered_ix[i]
+                set_check(mut tab, ix, true)
+            }
+        }
+    } else {
+        tab.anchor_row = row
+    }
+    tab.selected_row = .Some(row)
+    tab.row_picked = true
+    show_cursor(mut tab, view_h)
+}
+
+/// Reordena todas las pestanas sin perder lo elegido.
+priv fn resort_tabs(mut s: State) {
+    let view_h = list_h(s)
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].search_mode { continue }
+        let kept = selection_paths(s.tabs[i])
+        let picked = s.tabs[i].row_picked
+        navaja.sort_entries(mut s.tabs[i].entries, s.sort)
+        s.tabs[i].filtered_ix = navaja.filter_entries(s.tabs[i].entries, s.tabs[i].query)
+        rebuild_heads(mut s.tabs[i], s.sort, s.now_local_ms)
+        s.tabs[i].scroll_y = 0.0
+        if picked {
+            mark_paths(mut s.tabs[i], kept)
+            show_cursor(mut s.tabs[i], view_h)
+        } else {
+            s.tabs[i].selected_row = if s.tabs[i].filtered_ix.is_empty() { .None } else { .Some(0u64) }
+        }
+    }
+}
+
+/// Recarga la carpeta tras una operacion y deja elegido `paths`.
+priv fn reload_and_select(mut s: State, t: u64, paths: [str]) needs { navaja.FileOps, std.sys.Fs, std.tasks.Tasks } {
+    let dir = s.tabs[t].dir.clone()
+    let scroll = s.tabs[t].scroll_y
+    let _ = load_dir_in_tab(mut s, t, dir)
+    let view_h = list_h(s)
+    let top = max_scroll(s.tabs[t], view_h)
+    s.tabs[t].scroll_y = if scroll < top { scroll } else { top }
+    if !paths.is_empty() {
+        mark_paths(mut s.tabs[t], paths)
+        show_cursor(mut s.tabs[t], view_h)
+    }
+    if t == s.active_tab { sync_inspector_from_selection(mut s) }
+}
+
+/// Entra en la carpeta actual o abre el archivo en el visor.
+priv fn open_cursor(mut s: State, t: u64) needs { navaja.FileOps, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(ix) = selected_entry_ix(s.tabs[t]) else { return }
+    let path = s.tabs[t].entries[ix].path.clone()
+    if s.tabs[t].entries[ix].kind is .Dir {
+        // Un resultado de busqueda se abre como carpeta normal, no como otra busqueda
+        s.tabs[t].search_mode = false
+        s.tabs[t].pending_deep_search = false
+        let _ = load_dir_in_tab(mut s, t, path)
+    } else if viewer_openable(s.tabs[t].entries[ix].family) {
+        s.view = VIEW_VIEWER
+        s.viewer.path = path.clone()
+        s.viewer.name = leaf_name(path)
+        s.pending_viewer_path = move path
+    }
+}
+
+priv fn path_id(keys: [str]) -> ui.Id {
+    let id = ui.Id.root()
+    for k in keys { id = ui.Id.child(id, k) }
+    id
+}
+
+priv fn open_overlay(mut s: State, which: Overlay) {
+    if s.overlay == .None { s.overlay_back = s.focused }
+    s.overlay = which
+    s.press = .None
+}
+
+priv fn close_overlay(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.overlay = .None
+    if s.overlay_back != ui.Id.none() { cmds.focus(s.overlay_back) }
+    s.overlay_back = ui.Id.none()
+}
+
+priv fn push_place(mut out: Vec<navaja.Place>, label: str, path: str) {
+    let key = navaja.path_key(path)
+    for p in out {
+        if navaja.path_key(p.path) == key { return }
+    }
+    out.push(navaja.Place { label: label.clone(), path: path.clone() })
+}
+
+/// Recalcula las propuestas de «Ir a»: primero la ruta escrita, si existe.
+priv fn refresh_go(mut s: State) needs { std.sys.Fs } {
+    let hits: Vec<navaja.Place> = []
+    let cwd = s.tabs[s.active_tab].dir
+    if navaja.resolve_typed_path(s.go_query, cwd, s.home_dir) is .Some(path) {
+        // A una unidad de red no se le pregunta en cada tecla: puede tardar segundos
+        let is_dir: bool = path.starts_with("\\\\") || try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir { hits.push(navaja.Place { label: "Abrir esta ruta", path }) }
+    }
+    for ix in navaja.filter_places(s.go_places, s.go_query, GO_LIMIT - hits.len()) {
+        push_place(mut hits, s.go_places[ix].label, s.go_places[ix].path)
+    }
+    s.go_hits = move hits
+    s.go_ix = 0u64
+    s.go_error = ""
+}
+
+/// Abre `dir` en la pestana activa o en una nueva. Si falla, el panel sigue abierto con el motivo.
+priv fn go_to(mut s: State, dir: str, new_tab: bool, mut cmds: ui.Cmds<Msg>) needs { navaja.FileOps, std.sys.Fs, std.tasks.Tasks } {
+    let t = s.active_tab
+    if new_tab {
+        t = s.tabs.len()
+        s.tabs.push(FolderTab { include_hidden: s.tabs[s.active_tab].include_hidden })
+    }
+    let was_search = s.tabs[t].search_mode
+    s.tabs[t].search_mode = false
+    s.tabs[t].pending_deep_search = false
+    if load_dir_in_tab(mut s, t, dir) {
+        s.active_tab = t
+        s.view = VIEW_FILES
+        s.viewer_only = false
+        s.initial_dir_loaded = true
+        sync_inspector_from_selection(mut s)
+        close_overlay(mut s, mut cmds)
+    } else {
+        s.go_error = s.tabs[t].error.clone()
+        s.tabs[t].error = ""
+        s.tabs[t].search_mode = was_search
+        if new_tab { s.tabs.truncate(t) }
+    }
+}
+
+priv fn replan_batch(mut s: State) {
+    s.batch_plan = navaja.plan_batch_rename(s.batch_sources, s.batch_template, s.batch_occupied)
+}
+
+priv fn format_undo_error(e: navaja.UndoError) -> str {
+    match e {
+        .Empty => "No hay nada que deshacer"
+        .Occupied { path } => "No se deshace: ya hay otro «${leaf_name(path)}» en su sitio original"
+        .Gone { path } => "No se puede deshacer: «${leaf_name(path)}» ya no está"
+        .NotEmpty { path } => "No se quita «${leaf_name(path)}»: ya tiene contenido"
+        .Failed { error } => "No se pudo deshacer. ${format_file_op_error(error)}"
+    }
+}
+
 priv fn sync_inspector_from_selection(mut s: State) needs { std.sys.Fs } {
     s.selected_stat_size = .None
     s.confirm_delete_path = .None
@@ -818,6 +1239,9 @@ priv fn apply_live_filter(mut s: State) needs { std.sys.Fs } {
     let shown = indices.len()
     s.tabs[t].filtered_ix = move indices
     s.tabs[t].scroll_y = 0.0
+    s.tabs[t].anchor_row = 0u64
+    s.tabs[t].row_picked = false
+    rebuild_heads(mut s.tabs[t], s.sort, s.now_local_ms)
     s.tabs[t].selected_row = if shown > 0u64 { .Some(0u64) } else { .None }
     let q_trim = s.tabs[t].query.trim()
     if q_trim.is_empty() {
@@ -847,6 +1271,9 @@ priv fn run_deep_search_in_tab(mut s: State, tab_ix: u64) needs { std.sys.Fs, st
     let all_ix = Vec.with_capacity<u64>(n)
     for i in 0..n { all_ix.push(i) }
     s.tabs[tab_ix].entries = move hits
+    s.tabs[tab_ix].heads = []
+    s.tabs[tab_ix].anchor_row = 0u64
+    s.tabs[tab_ix].row_picked = false
     s.tabs[tab_ix].filtered_ix = move all_ix
     s.tabs[tab_ix].checked = Vec.filled<bool>(n, false)
     s.tabs[tab_ix].checked_count = 0u64
@@ -862,26 +1289,32 @@ priv fn run_deep_search_in_tab(mut s: State, tab_ix: u64) needs { std.sys.Fs, st
 }
 
 /// Carga una carpeta conservando cualquier consulta de busqueda escrita antes o durante la carga.
-priv fn load_dir_in_tab(mut s: State, tab_ix: u64, dir: str) needs { std.sys.Fs, std.tasks.Tasks } {
+/// `false` si no se pudo abrir: la pestana sigue donde estaba, con el motivo en `error`.
+priv fn load_dir_in_tab(mut s: State, tab_ix: u64, dir: str) -> bool needs { navaja.FileOps, std.sys.Fs, std.tasks.Tasks } {
     ensure_tab(mut s)
-    if tab_ix >= s.tabs.len() { return }
+    if tab_ix >= s.tabs.len() { return false }
     let keep_search = s.tabs[tab_ix].search_mode || s.tabs[tab_ix].pending_deep_search
     let saved_query = s.tabs[tab_ix].query.clone()
 
     let t0 = std.perf.now_ns()
     let include_hidden = s.tabs[tab_ix].include_hidden
     let listed: Vec<navaja.ListedEntry> = try {
-        navaja.list_dir(dir, include_hidden)?
+        navaja.FileOps.list(dir, include_hidden)?
     } catch {
         std.sys.IoError { kind, .. } => {
             s.tabs[tab_ix].error = "No se pudo abrir la carpeta (${kind})"
-            return
+            return false
         }
     }
+    navaja.sort_entries(mut listed, s.sort)
     let dt = std.perf.now_ns() - t0
     let n = listed.len()
     let all_ix = Vec.with_capacity<u64>(n)
     for i in 0..n { all_ix.push(i) }
+    if !s.state_dir.is_empty() && (s.recents.is_empty() || s.recents[0] != dir) {
+        s.recents = navaja.remember_dir(s.recents, dir)
+        s.recents_dirty = true
+    }
     s.tabs[tab_ix].dir = dir.clone()
     s.tabs[tab_ix].title = leaf_name(dir)
     s.tabs[tab_ix].entries = move listed
@@ -891,6 +1324,9 @@ priv fn load_dir_in_tab(mut s: State, tab_ix: u64, dir: str) needs { std.sys.Fs,
     s.tabs[tab_ix].scroll_y = 0.0
     s.tabs[tab_ix].error = ""
     s.tabs[tab_ix].selected_row = if n > 0u64 { .Some(0u64) } else { .None }
+    s.tabs[tab_ix].anchor_row = 0u64
+    s.tabs[tab_ix].row_picked = false
+    s.tabs[tab_ix].heads = []
     s.tabs[tab_ix].summary = "${n} elementos · ${fmt_ms(dt)}"
 
     if keep_search {
@@ -902,10 +1338,12 @@ priv fn load_dir_in_tab(mut s: State, tab_ix: u64, dir: str) needs { std.sys.Fs,
     } else {
         s.tabs[tab_ix].search_mode = false
         s.tabs[tab_ix].query = ""
+        rebuild_heads(mut s.tabs[tab_ix], s.sort, s.now_local_ms)
         if tab_ix == s.active_tab {
             sync_inspector_from_selection(mut s)
         }
     }
+    true
 }
 
 priv fn collect_checked_paths(tab: FolderTab) -> Vec<str> {
@@ -962,7 +1400,7 @@ priv fn zip_path_for(dir: str, paths: [str]) -> str needs { std.sys.Fs } {
     join_like(dir, "${if is_dir { name } else { stem_of_name(name) }}.zip")
 }
 
-priv fn make_zip(mut s: State, dir: str, paths: [str]) -> bool needs { std.sys.Fs } {
+priv fn make_zip(mut s: State, dir: str, paths: [str]) -> bool needs { navaja.FileOps, std.sys.Fs } {
     let made: Option<navaja.ZipOutcome> = try { .Some(navaja.zip_create(paths, zip_path_for(dir, paths), false)?) } catch {
         e => {
             set_toast(mut s, navaja.format_convert_error(e), true)
@@ -1013,7 +1451,7 @@ priv fn pdf_queue_contains(queue: [PdfItem], path: str) -> bool {
     false
 }
 
-priv fn add_paths_to_pdf_queue(mut s: State, paths: [str]) -> u64 needs { std.sys.Fs } {
+priv fn add_paths_to_pdf_queue(mut s: State, paths: [str]) -> u64 needs { navaja.FileOps, std.sys.Fs } {
     let added: u64 = 0u64
     for p in paths {
         if navaja.ext_of(p) != "pdf" { continue }
@@ -1274,7 +1712,6 @@ priv fn load_viewer_media_live(mut s: State, mut sh: ui.Window, path: str) needs
 /// Dibuja la pagina actual si hace falta; `true` si cambio la imagen.
 priv fn refresh_pdf_live(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost, Win32Bridge } {
     if s.viewer.pdf_pages == 0u64 { return false }
-    if sh.window_display() is .Some(display) && display.scale > 0.0 { s.dpi = display.scale }
     let px = sh.pixel_size()
     if px.w > 0u32 && px.h > 0u32 {
         s.pdf_stage = photo_stage(viewer_area(s, px.w.to_f32() / s.dpi, px.h.to_f32() / s.dpi))
@@ -1394,7 +1831,7 @@ priv fn rotate_photo_live(mut s: State, mut sh: ui.Window) needs { ui.WindowHost
 // Maquina de estado (`on_action`)
 // ---------------------------------------------------------------------------
 
-priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host, Trash } {
+priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host, Trash, navaja.FileOps } {
     s.toast = ""
     s.toast_error = false
     ensure_tab(mut s)
@@ -1431,10 +1868,314 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 s.want_spawn_viewer = s.viewer.path.clone()
             }
         }
-        .ShowToolsFromViewer => {
+        .BackToFiles => {
             s.viewer_only = false
             s.view = VIEW_FILES
         }
+        .RevealInFiles => {
+            if s.view == VIEW_VIEWER && !s.viewer.path.is_empty() {
+                let path = s.viewer.path.clone()
+                s.viewer_only = false
+                s.view = VIEW_FILES
+                // Que la carga inicial pendiente no se lleve esta carpeta por delante
+                s.initial_dir_loaded = true
+                s.files_stale = false
+                s.tabs[t].search_mode = false
+                s.tabs[t].pending_deep_search = false
+                if load_dir_in_tab(mut s, t, navaja.parent_dir_of(path)) {
+                    mark_paths(mut s.tabs[t], [path])
+                    show_cursor(mut s.tabs[t], list_h(s))
+                    sync_inspector_from_selection(mut s)
+                }
+            }
+        }
+        .TogglePin => s.want_toggle_pin = true
+
+        // --- Paneles flotantes ---
+        .OpenGoTo => {
+            let places: Vec<navaja.Place> = []
+            for p in s.places { push_place(mut places, p.label, p.path) }
+            for d in navaja.FileOps.drives() { push_place(mut places, "Unidad ${d}", d) }
+            for d in s.recents { push_place(mut places, leaf_name(d), d) }
+            for e in s.tabs[t].entries {
+                if e.kind is .Dir { push_place(mut places, e.name, e.path) }
+            }
+            s.go_places = move places
+            s.go_query = ""
+            refresh_go(mut s)
+            open_overlay(mut s, .GoTo)
+            cmds.focus(path_id(["app", "overlay", "over_col", "over_row", "panel", "go_q"]))
+        }
+        .SetGoQuery(q) => {
+            s.go_query = move q
+            refresh_go(mut s)
+        }
+        .MoveGo(down) => {
+            let n = s.go_hits.len()
+            if n > 0u64 { s.go_ix = if down { (s.go_ix + 1u64) % n } else { (s.go_ix + n - 1u64) % n } }
+        }
+        .AcceptGo(new_tab) => {
+            if s.overlay == .GoTo {
+                if s.go_ix < s.go_hits.len() {
+                    let dir = s.go_hits[s.go_ix].path.clone()
+                    go_to(mut s, dir, new_tab, mut cmds)
+                } else {
+                    s.go_error = "No hay ninguna carpeta así"
+                }
+            }
+        }
+        .PickGo(ix) => {
+            if ix < s.go_hits.len() {
+                let dir = s.go_hits[ix].path.clone()
+                go_to(mut s, dir, false, mut cmds)
+            }
+        }
+        .ToggleHelp => {
+            if s.overlay == .Help { close_overlay(mut s, mut cmds) } else { open_overlay(mut s, .Help) }
+        }
+        .CloseOverlay => close_overlay(mut s, mut cmds)
+        .OpenBatch => {
+            let sources: Vec<navaja.BatchSource> = []
+            for ix in selection_ix(s.tabs[t]) {
+                let e = s.tabs[t].entries[ix]
+                sources.push(navaja.BatchSource { path: e.path.clone(), is_dir: e.kind is .Dir })
+            }
+            if sources.is_empty() {
+                set_toast(mut s, "Elige primero los archivos", true)
+            } else {
+                let occupied: Option<Set<str>> = try { .Some(navaja.batch_occupied(sources)?) } catch {
+                    std.sys.IoError { kind, .. } => {
+                        set_toast(mut s, "No se pudo leer la carpeta (${kind})", true)
+                        .None
+                    }
+                }
+                if move occupied is .Some(set) {
+                    s.batch_occupied = move set
+                    s.batch_sources = move sources
+                    s.batch_template = "{nombre}"
+                    replan_batch(mut s)
+                    open_overlay(mut s, .Batch)
+                    cmds.focus(path_id(["app", "overlay", "over_col", "over_row", "panel", "batch_in"]))
+                }
+            }
+        }
+        .SetBatchTemplate(text) => {
+            s.batch_template = move text
+            replan_batch(mut s)
+        }
+        .AddBatchToken(token) => {
+            s.batch_template = "${s.batch_template}${token}"
+            replan_batch(mut s)
+            cmds.focus(path_id(["app", "overlay", "over_col", "over_row", "panel", "batch_in"]))
+        }
+        .ApplyBatch => {
+            if s.overlay == .Batch && s.batch_plan.errors == 0u64 && s.batch_plan.changed > 0u64 {
+                let done: Option<Vec<navaja.MovePair>> = try { .Some(navaja.apply_batch_rename(s.batch_plan)?) } catch {
+                    e => {
+                        set_toast(mut s, format_file_op_error(e), true)
+                        .None
+                    }
+                }
+                close_overlay(mut s, mut cmds)
+                if move done is .Some(pairs) {
+                    let paths = [it.dst.clone() for it in s.batch_plan.items]
+                    let n = pairs.len()
+                    s.undo.record(.BatchRename(move pairs))
+                    reload_and_select(mut s, t, paths)
+                    set_toast(mut s, "${n} elemento(s) renombrado(s) · Ctrl+Z lo deshace", false)
+                }
+            }
+        }
+
+        // --- Seleccion, orden y operaciones ---
+        .PressRow(row, ctrl, shift, x, y) => {
+            if row < s.tabs[t].filtered_ix.len() {
+                let ix = s.tabs[t].filtered_ix[row]
+                let view_h = list_h(s)
+                let collapse = false
+                if shift {
+                    set_cursor(mut s.tabs[t], row, true, view_h)
+                } else if ctrl {
+                    // La fila que ya habia elegido el usuario entra tambien en el grupo
+                    if s.tabs[t].checked_count == 0u64 && s.tabs[t].row_picked && s.tabs[t].selected_row != .Some(row) {
+                        if selected_entry_ix(s.tabs[t]) is .Some(cur) { set_check(mut s.tabs[t], cur, true) }
+                    }
+                    set_check(mut s.tabs[t], ix, !s.tabs[t].checked[ix])
+                    s.tabs[t].selected_row = .Some(row)
+                    s.tabs[t].anchor_row = row
+                    s.tabs[t].row_picked = true
+                } else if s.tabs[t].checked[ix] {
+                    // Puede ser el principio de un arrastre de todo el grupo
+                    collapse = true
+                } else {
+                    set_cursor(mut s.tabs[t], row, false, view_h)
+                }
+                s.press = .Some(Press { row, x, y, collapse })
+                sync_inspector_from_selection(mut s)
+            }
+        }
+        .PressDragHandle => s.handle_pressed = true
+        .ReleasePress => {
+            if s.press is .Some(p) && p.collapse {
+                set_cursor(mut s.tabs[t], p.row, false, list_h(s))
+                sync_inspector_from_selection(mut s)
+            }
+            s.press = .None
+            s.handle_pressed = false
+        }
+        .CancelPress => {
+            s.press = .None
+            s.handle_pressed = false
+        }
+        .DragOut => {
+            s.press = .None
+            s.handle_pressed = false
+            s.want_drag_out = !selection_ix(s.tabs[t]).is_empty()
+        }
+        .OpenRow(row) => {
+            s.press = .None
+            set_cursor(mut s.tabs[t], row, false, list_h(s))
+            sync_inspector_from_selection(mut s)
+            open_cursor(mut s, t)
+        }
+        .MoveCursor(step, extend) => {
+            let n = s.tabs[t].filtered_ix.len()
+            if n > 0u64 {
+                let view_h = list_h(s)
+                let page = (view_h / FILE_ROW_H).to_u64()
+                let cur = s.tabs[t].selected_row.unwrap_or(0u64)
+                let last = n - 1u64
+                let row: u64 = match step {
+                    .Up => if cur > 0u64 { cur - 1u64 } else { 0u64 }
+                    .Down => if !s.tabs[t].row_picked { 0u64 } else if cur < last { cur + 1u64 } else { last }
+                    .PageUp => if cur > page { cur - page } else { 0u64 }
+                    .PageDown => if cur + page < last { cur + page } else { last }
+                    .Home => 0u64
+                    .End => last
+                }
+                set_cursor(mut s.tabs[t], row, extend, view_h)
+                sync_inspector_from_selection(mut s)
+            }
+        }
+        .SelectAll => {
+            clear_checks(mut s.tabs[t])
+            for row in 0..s.tabs[t].filtered_ix.len() {
+                let ix = s.tabs[t].filtered_ix[row]
+                set_check(mut s.tabs[t], ix, true)
+            }
+        }
+        .SortBy(ix) => {
+            if ix < SORT_KEYS.len() {
+                if s.sort.key == SORT_KEYS[ix] {
+                    s.sort.desc = !s.sort.desc
+                } else {
+                    s.sort.key = SORT_KEYS[ix]
+                    // Lo mas reciente y lo mas grande, primero
+                    s.sort.desc = s.sort.key == navaja.SortKey.Date || s.sort.key == navaja.SortKey.Size
+                }
+                resort_tabs(mut s)
+                sync_inspector_from_selection(mut s)
+            }
+        }
+        .ToggleDirsFirst => {
+            s.sort.dirs_first = !s.sort.dirs_first
+            resort_tabs(mut s)
+            sync_inspector_from_selection(mut s)
+        }
+        .BeginRename => {
+            if s.tabs[t].checked_count > 1u64 {
+                cmds.send(.OpenBatch)
+            } else if selected_entry_ix(s.tabs[t]) is .Some(_) {
+                if s.tabs[t].checked_count == 1u64 {
+                    let only = selection_paths(s.tabs[t])
+                    mark_paths(mut s.tabs[t], only)
+                    sync_inspector_from_selection(mut s)
+                }
+                cmds.focus(path_id(["app", "root", "body", "inspector", "ren_row", "ren_in"]))
+            }
+        }
+        .DuplicateSelection => {
+            let paths = selection_paths(s.tabs[t])
+            if !paths.is_empty() {
+                let done = navaja.duplicate_files(paths)
+                reload_and_select(mut s, t, done.created)
+                let parts: Vec<str> = []
+                if !done.created.is_empty() { parts.push("${done.created.len()} duplicado(s)") }
+                if done.skipped_cloud > 0u64 { parts.push("${done.skipped_cloud} solo en OneDrive, sin tocar") }
+                if done.skipped_dirs > 0u64 { parts.push("${done.skipped_dirs} carpeta(s) sin duplicar") }
+                if !done.error.is_empty() { parts.push("falló ${done.error}") }
+                set_toast(mut s, std.text.join(parts, " · "), done.created.is_empty() || !done.error.is_empty())
+            }
+        }
+        .MoveSelectionTo => {
+            let paths = selection_paths(s.tabs[t])
+            if !paths.is_empty() {
+                let picked: Option<Vec<str>> = try {
+                    ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                        title: .Some("Mover a la carpeta"),
+                        directory: .Some(s.tabs[t].dir.clone()),
+                        can_choose_files: false,
+                        can_choose_directories: true,
+                        allows_multiple: false,
+                    })?
+                } catch {
+                    e => {
+                        set_toast(mut s, "Diálogo no disponible (${e})", true)
+                        .None
+                    }
+                }
+                if picked is .Some(dirs) && dirs.len() > 0u64 {
+                    let dest = dirs[0].clone()
+                    let done: Option<Vec<navaja.MovePair>> = try { .Some(navaja.move_into(paths, dest)?) } catch {
+                        navaja.FileOpError.Io { kind: std.sys.IoKind.Other { code: 17i32 }, .. } => {
+                            set_toast(mut s, "Está en otra unidad: arrastra los archivos hasta allí para copiarlos", true)
+                            .None
+                        }
+                        e => {
+                            set_toast(mut s, format_file_op_error(e), true)
+                            .None
+                        }
+                    }
+                    if move done is .Some(pairs) {
+                        let n = pairs.len()
+                        s.undo.record(.Move(move pairs))
+                        reload_and_select(mut s, t, [])
+                        set_toast(mut s, "${n} elemento(s) en «${leaf_name(dest)}» · Ctrl+Z lo deshace", false)
+                    }
+                }
+            }
+        }
+        .Undo => {
+            let done: Option<navaja.UndoReport> = try { .Some(s.undo.undo()?) } catch {
+                e => {
+                    set_toast(mut s, format_undo_error(e), true)
+                    .None
+                }
+            }
+            if done is .Some(report) {
+                reload_and_select(mut s, t, report.paths)
+                set_toast(mut s, "Deshecho: ${report.label}", false)
+            }
+        }
+        .CloseActiveTab => cmds.send(.CloseTab(t))
+        .ReopenTab => {
+            let last: Option<str> = try { .Some(s.closed_tabs.pop()?) } catch { std.NotFound { .. } => .None }
+            if last is .Some(dir) {
+                let new_ix = s.tabs.len()
+                s.tabs.push(FolderTab { include_hidden: s.tabs[t].include_hidden })
+                if load_dir_in_tab(mut s, new_ix, dir) {
+                    s.active_tab = new_ix
+                    s.view = VIEW_FILES
+                    sync_inspector_from_selection(mut s)
+                } else {
+                    s.tabs.truncate(new_ix)
+                    set_toast(mut s, "«${leaf_name(dir)}» ya no se puede abrir", true)
+                }
+            } else {
+                set_toast(mut s, "No hay pestañas cerradas", false)
+            }
+        }
+        .FocusFilter => cmds.focus(path_id(["app", "root", "body", "center", "search_bar", "query"]))
         .OpenInViewer(path) => {
             s.view = VIEW_VIEWER
             s.pending_viewer_path = path.clone()
@@ -1576,17 +2317,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.viewer_only = false
             s.tabs[t].search_mode = true
             s.tabs[t].pending_deep_search = true
-            let qid = ui.Id.child(
-                ui.Id.child(
-                    ui.Id.child(
-                        ui.Id.child(ui.Id.child(ui.Id.root(), "root"), "body"),
-                        "center",
-                    ),
-                    "search_bar",
-                ),
-                "query",
-            )
-            cmds.focus(qid)
+            cmds.focus(path_id(["app", "root", "body", "center", "search_bar", "query"]))
         }
 
         // --- Pestanas y Archivos ---
@@ -1595,7 +2326,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             let new_ix = s.tabs.len()
             s.tabs.push(FolderTab { include_hidden: s.tabs[t].include_hidden })
             s.active_tab = new_ix
-            load_dir_in_tab(mut s, new_ix, cur_dir)
+            let _ = load_dir_in_tab(mut s, new_ix, cur_dir)
             s.view = VIEW_FILES
         }
         .SelectTab(ix) => {
@@ -1611,7 +2342,12 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 let old_tabs = move s.tabs
                 let idx: u64 = 0u64
                 for tab in move old_tabs {
-                    if idx != ix { kept.push(move tab) }
+                    if idx == ix {
+                        if s.closed_tabs.len() >= CLOSED_TABS_LIMIT { s.closed_tabs = navaja.drop_oldest(move s.closed_tabs) }
+                        s.closed_tabs.push(tab.dir.clone())
+                    } else {
+                        kept.push(move tab)
+                    }
                     idx += 1u64
                 }
                 s.tabs = move kept
@@ -1628,17 +2364,17 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.viewer_only = false
             s.tabs[t].search_mode = false
             s.tabs[t].pending_deep_search = false
-            load_dir_in_tab(mut s, t, dir)
+            let _ = load_dir_in_tab(mut s, t, dir)
         }
         .GoUp => {
             let parent = navaja.parent_dir_of(s.tabs[t].dir)
             s.tabs[t].search_mode = false
             s.tabs[t].pending_deep_search = false
-            load_dir_in_tab(mut s, t, parent)
+            let _ = load_dir_in_tab(mut s, t, parent)
         }
         .ReloadDir => {
             let d = s.tabs[t].dir.clone()
-            load_dir_in_tab(mut s, t, d)
+            let _ = load_dir_in_tab(mut s, t, d)
         }
         .PickFolder => {
             let picked: Option<Vec<str>> = try {
@@ -1656,13 +2392,13 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
             }
             if picked is .Some(dirs) && dirs.len() > 0u64 {
-                load_dir_in_tab(mut s, t, dirs[0])
+                let _ = load_dir_in_tab(mut s, t, dirs[0])
             }
         }
         .ToggleHidden => {
             s.tabs[t].include_hidden = !s.tabs[t].include_hidden
             let d = s.tabs[t].dir.clone()
-            load_dir_in_tab(mut s, t, d)
+            let _ = load_dir_in_tab(mut s, t, d)
         }
         .SetQuery(q) => {
             s.tabs[t].query = move q
@@ -1680,7 +2416,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 s.tabs[t].search_mode = false
                 s.tabs[t].pending_deep_search = false
                 let d = s.tabs[t].dir.clone()
-                load_dir_in_tab(mut s, t, d)
+                let _ = load_dir_in_tab(mut s, t, d)
             } else {
                 s.tabs[t].search_mode = true
                 run_deep_search_in_tab(mut s, t)
@@ -1692,68 +2428,22 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             if s.tabs[t].search_mode {
                 s.tabs[t].search_mode = false
                 let d = s.tabs[t].dir.clone()
-                load_dir_in_tab(mut s, t, d)
+                let _ = load_dir_in_tab(mut s, t, d)
             } else {
                 apply_live_filter(mut s)
             }
         }
         .ScrollFiles(dy) => {
-            let count = s.tabs[t].filtered_ix.len()
-            let total_h = count.to_f32() * FILE_ROW_H
-            let max_y = if total_h > 360.0 { total_h - 360.0 } else { 0.0 }
+            let max_y = max_scroll(s.tabs[t], list_h(s))
             let next = s.tabs[t].scroll_y + dy
             s.tabs[t].scroll_y = if next < 0.0 { 0.0 } else if next > max_y { max_y } else { next }
         }
-        .SelectRow(row) => {
-            if row < s.tabs[t].filtered_ix.len() {
-                let same = s.tabs[t].selected_row == .Some(row)
-                let ix = s.tabs[t].filtered_ix[row]
-                if same && s.tabs[t].entries[ix].kind is .Dir {
-                    let next_dir = s.tabs[t].entries[ix].path.clone()
-                    load_dir_in_tab(mut s, t, next_dir)
-                } else if same && viewer_openable(s.tabs[t].entries[ix].family) {
-                    let img_path = s.tabs[t].entries[ix].path.clone()
-                    s.view = VIEW_VIEWER
-                    s.pending_viewer_path = img_path.clone()
-                    s.viewer.path = img_path.clone()
-                    s.viewer.name = leaf_name(img_path)
-                } else {
-                    s.tabs[t].selected_row = .Some(row)
-                    sync_inspector_from_selection(mut s)
-                }
-            }
-        }
         .ToggleCheck(entry_ix) => {
-            if entry_ix < s.tabs[t].checked.len() {
-                let next = !s.tabs[t].checked[entry_ix]
-                s.tabs[t].checked[entry_ix] = next
-                if next {
-                    s.tabs[t].checked_count += 1u64
-                } else if s.tabs[t].checked_count > 0u64 {
-                    s.tabs[t].checked_count -= 1u64
-                }
-            }
+            if entry_ix < s.tabs[t].checked.len() { set_check(mut s.tabs[t], entry_ix, !s.tabs[t].checked[entry_ix]) }
         }
-        .ClearChecks => {
-            let n = s.tabs[t].checked.len()
-            for i in 0..n { s.tabs[t].checked[i] = false }
-            s.tabs[t].checked_count = 0u64
-        }
+        .ClearChecks => clear_checks(mut s.tabs[t])
         .EnterSelectedDir => {
-            if s.view == VIEW_FILES {
-                if selected_entry_ix(s.tabs[t]) is .Some(ix) {
-                    if s.tabs[t].entries[ix].kind is .Dir {
-                        let next_dir = s.tabs[t].entries[ix].path.clone()
-                        load_dir_in_tab(mut s, t, next_dir)
-                    } else if viewer_openable(s.tabs[t].entries[ix].family) {
-                        let img_path = s.tabs[t].entries[ix].path.clone()
-                        s.view = VIEW_VIEWER
-                        s.pending_viewer_path = img_path.clone()
-                        s.viewer.path = img_path.clone()
-                        s.viewer.name = leaf_name(img_path)
-                    }
-                }
-            }
+            if s.view == VIEW_FILES { open_cursor(mut s, t) }
         }
         .SendSelectionToConvert => {
             let files = collect_checked_files(s.tabs[t])
@@ -1785,7 +2475,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             if paths.is_empty() {
                 set_toast(mut s, "Marca al menos un elemento primero", true)
             } else if make_zip(mut s, dir, paths) {
-                load_dir_in_tab(mut s, t, dir)
+                let _ = load_dir_in_tab(mut s, t, dir)
             }
         }
         .UnzipSelected => {
@@ -1799,7 +2489,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
                 if done is .Some(z) {
                     let dir = s.tabs[t].dir.clone()
-                    load_dir_in_tab(mut s, t, dir)
+                    let _ = load_dir_in_tab(mut s, t, dir)
                     set_toast(mut s, "Extraído en: ${leaf_name(z.dst)} · ${z.files} archivo(s)", false)
                 }
             }
@@ -1880,7 +2570,8 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             if res is .Some(created) {
                 let label = leaf_name(created)
                 s.new_dir_name = ""
-                load_dir_in_tab(mut s, t, parent)
+                s.undo.record(.CreateDir(created.clone()))
+                reload_and_select(mut s, t, [created])
                 set_toast(mut s, "Carpeta creada: ${label}", false)
             }
         }
@@ -1896,8 +2587,10 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
                 if res is .Some(dst) {
                     let label = leaf_name(dst)
-                    let cur = s.tabs[t].dir.clone()
-                    load_dir_in_tab(mut s, t, cur)
+                    if dst != old_path {
+                        s.undo.record(.Rename(navaja.MovePair { src: old_path.clone(), dst: dst.clone() }))
+                    }
+                    reload_and_select(mut s, t, [dst])
                     set_toast(mut s, "Renombrado a: ${label}", false)
                 }
             }
@@ -1918,7 +2611,7 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 s.confirm_delete_path = .None
                 if Trash.send(target) {
                     let cur = s.tabs[t].dir.clone()
-                    load_dir_in_tab(mut s, t, cur)
+                    let _ = load_dir_in_tab(mut s, t, cur)
                     set_toast(mut s, "En la Papelera: ${leaf_name(target)}", false)
                 } else {
                     set_toast(mut s, "No se pudo enviar a la Papelera; el archivo sigue en su sitio", true)
@@ -2392,6 +3085,7 @@ priv struct Styles {
     nav_active_txt: ui.StyleId
     btn_sec: ui.StyleId
     btn_pri: ui.StyleId
+    btn_on: ui.StyleId
     btn_err: ui.StyleId
     field: ui.StyleId
     row_idle: ui.StyleId
@@ -2410,9 +3104,20 @@ priv struct Styles {
     chip_txt_active: ui.StyleId
     tab_idle: ui.StyleId
     tab_active: ui.StyleId
+    clip: ui.StyleId
+    meta_right: ui.StyleId
+    head: ui.StyleId
+    float_panel: ui.StyleId
+    /// Texto de la etiqueta de cada familia, en el orden de `ALL_KINDS`.
+    family: [ui.StyleId; 7]
 }
 
-priv fn build_styles(p: Palette, mut v: ui.View<Msg>) -> Styles {
+priv fn build_styles(theme: u64, p: Palette, mut v: ui.View<Msg>) -> Styles {
+    let family: [ui.StyleId; 7] = [ui.StyleId.none(); 7]
+    for i in 0..7u64 {
+        let ink = if is_light(theme) { FAMILY_LIGHT[i] } else { FAMILY_DARK[i] }
+        family[i] = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(ink, 1.0)) })
+    }
     Styles {
         root: v.style(ui.Style { bg: .Some(p.bg) }),
         topbar: v.style(ui.Style { bg: .Some(p.rail), pad: ui.Insets.xy(12.0, 4.0) }),
@@ -2447,6 +3152,16 @@ priv fn build_styles(p: Palette, mut v: ui.View<Msg>) -> Styles {
             hover_bg: .Some(p.raise_2),
             border_w: 1.0,
             border: .Some(p.line_2),
+            radius: 5.0,
+            pad: ui.Insets.xy(9.0, 4.0),
+        }),
+        btn_on: v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+            color: .Some(p.ink),
+            bg: .Some(p.paper),
+            hover_bg: .Some(p.fg),
+            border_w: 1.0,
+            border: .Some(p.paper),
             radius: 5.0,
             pad: ui.Insets.xy(9.0, 4.0),
         }),
@@ -2527,6 +3242,19 @@ priv fn build_styles(p: Palette, mut v: ui.View<Msg>) -> Styles {
         chip_txt_active: v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(p.ink) }),
         tab_idle: v.style(ui.Style { bg: .Some(p.panel), hover_bg: .Some(p.raise), border_w: 1.0, border: .Some(p.line), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) }),
         tab_active: v.style(ui.Style { bg: .Some(p.raise_2), hover_bg: .Some(p.raise_2), border_w: 1.0, border: .Some(p.line_2), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) }),
+        clip: v.style(ui.Style { clip_children: true }),
+        meta_right: v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right), color: .Some(p.fg_3) }),
+        head: v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.fg_2) }),
+        float_panel: v.style(ui.Style {
+            overlay: true,
+            blocks_input: true,
+            bg: .Some(p.panel),
+            border_w: 1.0,
+            border: .Some(p.line_2),
+            radius: 8.0,
+            pad: ui.Insets.all(16.0),
+        }),
+        family,
     }
 }
 
@@ -2541,7 +3269,7 @@ priv fn draw_topbar(s: State, st: Styles, mut v: ui.View<Msg>) {
         } else {
             "Navaja · Archivos"
         }
-        v.text("tb_title", title_text, st.nav_active_txt)
+        v.row("tb_name", ui.Box { w: .Hug, max_w: 300.0, h: .Hug, style: st.clip }) { mut v => v.text("tb_title", title_text, st.nav_active_txt) }
         if s.view == VIEW_VIEWER && s.viewer.is_video {
             let tag = if s.viewer.video_is_hevc { "HEVC (D3D12)" } else { "${s.viewer.video_codec} (D3D12)" }
             let state_lbl = if s.viewer.playing { "Reproduciendo" } else { "Pausa" }
@@ -2556,16 +3284,20 @@ priv fn draw_topbar(s: State, st: Styles, mut v: ui.View<Msg>) {
             v.text("tb_cloud", "OneDrive CLOUD_ONLY", st.err)
         }
         v.space()
-        if s.viewer_only {
-            v.button_box("tb_tools", "Herramientas", .Hug, .Fixed(24.0), st.btn_sec, .ShowToolsFromViewer)
+        if s.view == VIEW_VIEWER {
+            v.button_box("tb_back", "Volver a Navaja", .Hug, .Fixed(24.0), st.btn_sec, .BackToFiles)
         }
         if s.view == VIEW_VIEWER && !s.viewer.path.is_empty() {
+            v.button_box("tb_folder", "Mostrar en la carpeta", .Hug, .Fixed(24.0), st.btn_sec, .RevealInFiles)
             v.button_box("tb_v2", "Segundo visor", .Hug, .Fixed(24.0), st.btn_sec, .OpenSecondViewer)
         }
+        let pin_lbl = if s.view == VIEW_VIEWER { if s.pinned { "Fijada (P)" } else { "Fijar (P)" } } else if s.pinned { "Fijada" } else { "Fijar" }
+        v.button_box("tb_pin", pin_lbl, .Hug, .Fixed(24.0), if s.pinned { st.btn_on } else { st.btn_sec }, .TogglePin)
         let fs_lbl = if s.fullscreen { "Salir F11" } else { "F11" }
         v.button_box("tb_fs", fs_lbl, .Hug, .Fixed(24.0), st.btn_sec, .ToggleFullscreen)
         let tray_lbl = if s.tray_mode { "Bandeja: Sí" } else { "Bandeja" }
-        v.button_box("tb_tray", tray_lbl, .Hug, .Fixed(24.0), if s.tray_mode { st.btn_pri } else { st.btn_sec }, .ToggleTrayMode)
+        v.button_box("tb_tray", tray_lbl, .Hug, .Fixed(24.0), if s.tray_mode { st.btn_on } else { st.btn_sec }, .ToggleTrayMode)
+        v.button_box("tb_help", "F1", .Hug, .Fixed(24.0), st.btn_sec, .ToggleHelp)
     }
     v.rect("topbar_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
 }
@@ -2607,16 +3339,15 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
             }
         }
 
-        if !s.rail_collapsed && !s.home_dir.is_empty() {
+        if !s.rail_collapsed && !s.places.is_empty() {
             v.rect("places_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
             v.text("places_hdr", "Lugares", st.meta)
-            let p_desk = std.path.join(s.home_dir, "OneDrive\\Escritorio")
-            let p_dl = std.path.join(s.home_dir, "Downloads")
-            let p_docs = std.path.join(s.home_dir, "OneDrive\\Documents")
-            v.button_box("place_desk", "Escritorio", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(p_desk))
-            v.button_box("place_dl", "Descargas", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(p_dl))
-            v.button_box("place_docs", "Documentos", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(p_docs))
-            v.button_box("place_home", "Inicio", .Fill, .Fixed(28.0), st.nav_idle_box, .OpenFolder(s.home_dir.clone()))
+            for i in 0..s.places.len() {
+                v.row_at("place", i, ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(10.0, 2.0), style: st.nav_idle_box }) { mut v =>
+                    v.on_click(.OpenFolder(s.places[i].path.clone()))
+                    v.text("lbl", s.places[i].label, st.nav_idle_txt)
+                }
+            }
         }
 
         v.space()
@@ -2645,7 +3376,7 @@ priv fn draw_rail(s: State, st: Styles, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.text("engine_tag", "Navaja v0.8 · D3D12", st.meta)
+            v.text("engine_tag", "Navaja v0.9 · D3D12", st.meta)
         }
     }
 }
@@ -2742,7 +3473,7 @@ priv fn draw_zoom_stage(s: State, stage: ui.Size, eff: f32, left: f32, top: f32,
     v.on_input({ move e: ui.InputEvent =>
         match e.kind {
             // En un PDF la rueda recorre la pagina o el documento; con Ctrl amplia, como en las fotos
-            .Wheel { dy, .. } if is_pdf && !e.mods.ctrl => {
+            .Wheel { dy, .. } if is_pdf && !e.mods.cmd => {
                 if z * bh > stage_h && z > 1.0 {
                     .Send(.SetZoom(z, ax, clamp_anchor(ay + dy / (bh * (z - 1.0)), z, bh, stage_h)))
                 } else {
@@ -2974,6 +3705,8 @@ priv fn draw_audio_player(s: State, p: Palette, st: Styles, area: ui.Size, mut v
 priv fn bind_viewer_keys(s: State, mut v: ui.View<Msg>) {
     let none = ui.Mods {}
     let shift = ui.Mods { shift: true }
+    v.key(ui.KeyIn.Char { ch: 'p' }, none, .TogglePin)
+    v.key(ui.KeyIn.Char { ch: 'P' }, shift, .TogglePin)
     if s.viewer.pdf_pages > 0u64 {
         for key in [ui.KeyIn.Left, ui.KeyIn.PageUp] { v.key(key, none, .StepPage(false)) }
         for key in [ui.KeyIn.Right, ui.KeyIn.PageDown] { v.key(key, none, .StepPage(true)) }
@@ -3013,6 +3746,64 @@ priv fn bind_viewer_keys(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn family_style(e: navaja.ListedEntry, st: Styles) -> ui.StyleId {
+    if e.family is .Some(k) {
+        for i in 0..navaja.ALL_KINDS.len() {
+            if navaja.ALL_KINDS[i] == k { return st.family[i] }
+        }
+    }
+    st.tag_txt_light
+}
+
+priv fn draw_file_row(s: State, tab: FolderTab, r: u64, shown: u64, wide: bool, st: Styles, mut v: ui.View<Msg>) {
+    let entry_ix = tab.filtered_ix[r]
+    let e = tab.entries[entry_ix]
+    let is_chk = entry_ix < tab.checked.len() && tab.checked[entry_ix]
+    let is_sel = is_chk || tab.selected_row == .Some(r)
+    v.row_ix(shown, ui.Box { w: .Fill, h: .Fixed(FILE_ROW_H), align: .Center, gap: 8.0, style: if is_sel { st.row_sel } else { st.row_idle } }) { mut v =>
+        v.button_box("chk", if is_chk { "✓" } else { " " }, .Fixed(22.0), .Fixed(22.0), if is_chk { st.chk_on } else { st.chk_idle }, .ToggleCheck(entry_ix))
+        v.row("tag", ui.Box { w: .Fixed(76.0), h: .Hug, align: .Center, style: st.tag_outline }) { mut v =>
+            v.text("b", entry_badge(e), family_style(e, st))
+        }
+        v.row("name", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v =>
+            v.text("t", if tab.search_mode { e.path } else { e.name }, st.body)
+        }
+        if !tab.search_mode {
+            if wide { v.text_box("date", navaja.format_date(e.local_ms), .Fixed(122.0), .Hug, st.meta) }
+            let size = if e.cloud_only { "nube" } else if e.kind is .File { navaja.human_size(e.size) } else { "" }
+            v.text_box("size", size, .Fixed(74.0), .Hug, st.meta_right)
+        }
+    }
+    let press: Option<Press> = match s.press {
+        .Some(p) if p.row == r => .Some(p)
+        _ => .None
+    }
+    v.on_input({ move e: ui.InputEvent =>
+        match e.kind {
+            .Down { button, clicks } => {
+                if button != .Left {
+                    .Pass
+                } else if clicks == 2u32 && !e.mods.cmd && !e.mods.shift {
+                    .Send(.OpenRow(r))
+                } else {
+                    .Send(.PressRow(r, e.mods.cmd, e.mods.shift, e.x, e.y))
+                }
+            }
+            .Move => {
+                let .Some(p) = press else { return .Pass }
+                let dx = e.x - p.x
+                let dy = e.y - p.y
+                if dx * dx + dy * dy > DRAG_SLOP * DRAG_SLOP { .Send(.DragOut) } else { .Pass }
+            }
+            // La fila se queda con el evento: sin esto la rueda no llega a la lista
+            .Wheel { dy, .. } => .Send(.ScrollFiles(dy))
+            .Up { .. } => if press is .Some(_) { .Send(.ReleasePress) } else { .Pass }
+            .Cancel => if press is .Some(_) { .Send(.CancelPress) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
 priv fn draw_files_center(s: State, st: Styles, mut v: ui.View<Msg>) {
     if s.tabs.is_empty() { return }
     let t = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
@@ -3036,20 +3827,36 @@ priv fn draw_files_center(s: State, st: Styles, mut v: ui.View<Msg>) {
         v.text("summary", tab.summary, st.meta)
     }
 
-    v.row("files_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+    v.row("files_bar", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
+        if tab.checked_count > 0u64 {
+            v.text("sel_n", "${tab.checked_count} elegido(s)", st.nav_active_txt)
+            v.space()
+            v.button_box("sel_conv", "Convertir", .Hug, .Fixed(30.0), st.btn_pri, .SendSelectionToConvert)
+            v.button_box("sel_pdf", "A PDF", .Hug, .Fixed(30.0), st.btn_sec, .SendSelectionToPdf)
+            v.button_box("sel_zip", "ZIP", .Hug, .Fixed(30.0), st.btn_sec, .ZipSelection)
+            v.button_box("sel_copy", "Copiar", .Hug, .Fixed(30.0), st.btn_sec, .CopySelection)
+            v.row("sel_drag", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: st.chip_idle }) { mut v =>
+                v.text("t", "⠿ Arrastrar fuera", st.chip_txt_idle)
+            }
+            let armed = s.handle_pressed
+            v.on_input({ move e: ui.InputEvent =>
+                match e.kind {
+                    .Down { button, .. } => if button == .Left { .Send(.PressDragHandle) } else { .Pass }
+                    .Move => if armed { .Send(.DragOut) } else { .Pass }
+                    .Up { .. } | .Cancel => if armed { .Send(.CancelPress) } else { .Pass }
+                    _ => .Pass
+                }
+            })
+            v.button_box("sel_clr", "×", .Fixed(28.0), .Fixed(30.0), st.btn_sec, .ClearChecks)
+            return
+        }
         v.button_box("up", "↑ Subir", .Hug, .Fixed(30.0), st.btn_sec, .GoUp)
         v.button_box("pick", "Carpeta…", .Hug, .Fixed(30.0), st.btn_sec, .PickFolder)
         v.button_box("reload", "Recargar", .Hug, .Fixed(30.0), st.btn_sec, .ReloadDir)
         let hid_lbl = if tab.include_hidden { "Ocultos: Sí" } else { "Ocultos: No" }
         v.button_box("hidden", hid_lbl, .Hug, .Fixed(30.0), st.btn_sec, .ToggleHidden)
-        if tab.checked_count > 0u64 {
-            v.space()
-            v.button_box("sel_conv", "Convertir (${tab.checked_count})", .Hug, .Fixed(30.0), st.btn_pri, .SendSelectionToConvert)
-            v.button_box("sel_pdf", "A PDF", .Hug, .Fixed(30.0), st.btn_sec, .SendSelectionToPdf)
-            v.button_box("sel_zip", "ZIP", .Hug, .Fixed(30.0), st.btn_sec, .ZipSelection)
-            v.button_box("sel_copy", "Copiar", .Hug, .Fixed(30.0), st.btn_sec, .CopySelection)
-            v.button_box("sel_clr", "×", .Fixed(28.0), .Fixed(30.0), st.btn_sec, .ClearChecks)
-        }
+        v.space()
+        v.button_box("goto", "Ir a… (Ctrl+P)", .Hug, .Fixed(30.0), st.btn_sec, .OpenGoTo)
     }
 
     v.row("search_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
@@ -3057,6 +3864,23 @@ priv fn draw_files_center(s: State, st: Styles, mut v: ui.View<Msg>) {
         v.button_box("run_search", "Buscar en subcarpetas", .Hug, .Fixed(30.0), st.btn_pri, .RunSearch)
         if tab.search_mode || !tab.query.is_empty() {
             v.button_box("clear_search", "Limpiar", .Hug, .Fixed(30.0), st.btn_sec, .ClearSearch)
+        }
+    }
+
+    v.row("sort_bar", ui.Box { h: .Fixed(26.0), align: .Center, gap: 6.0 }) { mut v =>
+        for i in 0..SORT_NAMES.len() {
+            let on = s.sort.key == SORT_KEYS[i]
+            let arrow = if !on { "" } else if s.sort.desc { " ↓" } else { " ↑" }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: if on { st.chip_active } else { st.chip_idle } }) { mut v =>
+                v.on_click(.SortBy(i))
+                v.text("t", "${SORT_NAMES[i]}${arrow}", if on { st.chip_txt_active } else { st.chip_txt_idle })
+            }
+        }
+        v.space()
+        let first = s.sort.dirs_first
+        v.row("dirs_first", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: if first { st.chip_active } else { st.chip_idle } }) { mut v =>
+            v.on_click(.ToggleDirsFirst)
+            v.text("t", "Carpetas primero", if first { st.chip_txt_active } else { st.chip_txt_idle })
         }
     }
 
@@ -3070,24 +3894,18 @@ priv fn draw_files_center(s: State, st: Styles, mut v: ui.View<Msg>) {
     if shown_count == 0u64 {
         v.text("empty_dir", if tab.search_mode { "Sin coincidencias en subcarpetas." } else { "Carpeta vacía o cargando…" }, st.sub)
     } else {
-        let at = compute_list_at(shown_count, tab.scroll_y)
+        let at = compute_list_at(shown_count + tab.heads.len(), tab.scroll_y)
+        // Con poco ancho manda el nombre
+        let wide = v.width() >= 1080.0
         v.list("files_vlist", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
-            for r in at.first..at.end {
-                let entry_ix = tab.filtered_ix[r]
-                let e = tab.entries[entry_ix]
-                let is_sel = tab.selected_row == .Some(r)
-                let is_chk = entry_ix < tab.checked.len() && tab.checked[entry_ix]
-                let row_st = if is_sel { st.row_sel } else { st.row_idle }
-                let chk_st = if is_chk { st.chk_on } else { st.chk_idle }
-                let badge = entry_badge(e)
-                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed(FILE_ROW_H), align: .Center, gap: 8.0, style: row_st }) { mut v =>
-                    v.on_click(.SelectRow(r))
-                    v.button_box("chk", if is_chk { "✓" } else { " " }, .Fixed(22.0), .Fixed(22.0), chk_st, .ToggleCheck(entry_ix))
-                    v.row("tag", ui.Box { w: .Fixed(68.0), h: .Hug, align: .Center, style: st.tag_outline }) { mut v =>
-                        v.text("b", badge, st.tag_txt_light)
+            for shown in at.first..at.end {
+                let (is_head, ix) = item_at(tab.heads, shown)
+                if is_head {
+                    v.row_ix(shown, ui.Box { w: .Fill, h: .Fixed(FILE_ROW_H), align: .Center, pad: ui.Insets { left: 4.0, top: 12.0 } }) { mut v =>
+                        v.text("day", tab.heads[ix].label, st.head)
                     }
-                    let display = if tab.search_mode { e.path.clone() } else { e.name.clone() }
-                    v.text("name", display, st.body)
+                } else {
+                    draw_file_row(s, tab, ix, shown, wide, st, mut v)
                 }
             }
         }
@@ -3190,6 +4008,27 @@ priv fn draw_pdf_center(s: State, st: Styles, mut v: ui.View<Msg>) {
     }
 }
 
+/// Lo que se puede hacer con varios elementos a la vez.
+priv fn draw_group_actions(tab: FolderTab, st: Styles, mut v: ui.View<Msg>) {
+    let bytes: u64 = 0u64
+    let dirs: u64 = 0u64
+    let cloud: u64 = 0u64
+    for i in 0..tab.checked.len() {
+        if !tab.checked[i] { continue }
+        bytes += tab.entries[i].size
+        if tab.entries[i].kind is .Dir { dirs += 1u64 }
+        if tab.entries[i].cloud_only { cloud += 1u64 }
+    }
+    v.text("grp_n", "${tab.checked_count} elementos elegidos", st.body)
+    let extra = if dirs > 0u64 { " · ${dirs} carpeta(s)" } else { "" }
+    if !tab.search_mode { v.text("grp_size", "${navaja.human_size(bytes)}${extra}", st.meta) }
+    if cloud > 0u64 { v.text("grp_cloud", "${cloud} solo en OneDrive", st.sub) }
+    v.space()
+    v.button_box("grp_ren", "Renombrar en lote (F2)", .Fill, .Fixed(34.0), st.btn_pri, .OpenBatch)
+    v.button_box("grp_dup", "Duplicar (Ctrl+D)", .Fill, .Fixed(30.0), st.btn_sec, .DuplicateSelection)
+    v.button_box("grp_move", "Mover a…", .Fill, .Fixed(30.0), st.btn_sec, .MoveSelectionTo)
+}
+
 priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
     v.col("inspector", ui.Box { w: .Fixed(304.0), h: .Fill, gap: 10.0, style: st.panel }) { mut v =>
         if s.view == VIEW_FILES {
@@ -3199,6 +4038,7 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
             v.text("mkdir_hdr", "Nueva carpeta", st.sub)
             v.row("mkdir_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 v.field("mkdir_in", "Nombre de carpeta", s.new_dir_name, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st.field }, { move text: str => Msg.SetNewDirName(move text) })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .CreateDir)
                 v.button_box("mkdir_btn", "Crear", .Hug, .Fixed(28.0), st.btn_sec, .CreateDir)
             }
             v.rect("insp_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
@@ -3206,19 +4046,31 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
             if !s.tabs.is_empty() {
                 let t = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
                 let tab = s.tabs[t]
-                if selected_entry_ix(tab) is .Some(ix) {
+                if tab.checked_count > 1u64 {
+                    draw_group_actions(tab, st, mut v)
+                } else if selected_entry_ix(tab) is .Some(ix) {
                     let e = tab.entries[ix]
-                    v.text("sel_name", e.name, st.body)
                     let size_part = match s.selected_stat_size {
                         .Some(sz) => "${entry_badge(e)} · ${navaja.human_size(sz)}"
                         .None => entry_badge(e)
                     }
-                    v.text("sel_meta", size_part, st.meta)
-                    v.text("sel_path", e.path, st.meta)
+                    v.row("sel_head", ui.Box { align: .Center, gap: 10.0, style: st.clip }) { mut v =>
+                        if !s.icon_id.is_none() && s.icon_path == e.path {
+                            v.image("icon", ui.Size { w: 32.0, h: 32.0 }, s.icon_id)
+                            v.describe_image("Icono de Windows")
+                        }
+                        v.col("sel_txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("sel_name", e.name, st.body)
+                            v.text("sel_meta", size_part, st.meta)
+                        }
+                    }
+                    v.row("sel_where", ui.Box { style: st.clip }) { mut v => v.text("sel_path", e.path, st.meta) }
+                    if e.cloud_only { v.text("sel_cloud", "Solo en OneDrive: abrirlo lo descargaría", st.err) }
 
                     v.text("ren_hdr", "Renombrar", st.sub)
                     v.row("ren_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                         v.field("ren_in", "Nuevo nombre", s.rename_name, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st.field }, { move text: str => Msg.SetRenameName(move text) })
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .RenameSelected)
                         v.button_box("ren_btn", "Aplicar", .Hug, .Fixed(28.0), st.btn_sec, .RenameSelected)
                     }
 
@@ -3236,6 +4088,10 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
                         if navaja.ext_of(e.path) == "zip" {
                             v.button_box("unzip", "Extraer ZIP", .Fill, .Fixed(30.0), st.btn_pri, .UnzipSelected)
                         }
+                    }
+                    v.row("sel_ops", ui.Box { gap: 6.0 }) { mut v =>
+                        v.button_box("dup", "Duplicar", .Fill, .Fixed(30.0), st.btn_sec, .DuplicateSelection)
+                        v.button_box("move", "Mover a…", .Fill, .Fixed(30.0), st.btn_sec, .MoveSelectionTo)
                     }
                     v.button_box("copy_sel", "Copiar (Ctrl+V)", .Fill, .Fixed(30.0), st.btn_sec, .CopySelectedEntry)
                     v.button_box("reveal_sel", "Mostrar en Explorador", .Fill, .Fixed(30.0), st.btn_sec, .RevealSelectedEntry)
@@ -3350,48 +4206,210 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let p = palette_for(s.theme)
-    let st = build_styles(p, mut v)
+    let st = build_styles(s.theme, p, mut v)
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
-        // Barra fija de 34 pt logicos presente desde el primer fotograma en TODAS las vistas
-        draw_topbar(s, st, mut v)
+    v.stack("app", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_window(s, p, st, mut v) }
+        draw_overlay(s, p, st, mut v)
+    }
+}
 
-        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if !s.viewer_only {
-                draw_rail(s, st, mut v)
-                v.rect("rail_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: st.line })
+priv fn draw_window(s: State, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    // Barra fija de 34 pt logicos presente desde el primer fotograma en TODAS las vistas
+    draw_topbar(s, st, mut v)
+
+    v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if !s.viewer_only {
+            draw_rail(s, st, mut v)
+            v.rect("rail_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: st.line })
+        }
+
+        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 9.0, style: st.center }) { mut v =>
+            if s.view == VIEW_VIEWER {
+                draw_viewer_center(s, p, st, mut v)
+            } else if s.view == VIEW_FILES {
+                draw_files_center(s, st, mut v)
+            } else if s.view == VIEW_CONVERT {
+                draw_convert_center(s, st, mut v)
+            } else {
+                draw_pdf_center(s, st, mut v)
             }
-
-            v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 9.0, style: st.center }) { mut v =>
-                if s.view == VIEW_VIEWER {
-                    draw_viewer_center(s, p, st, mut v)
-                } else if s.view == VIEW_FILES {
-                    draw_files_center(s, st, mut v)
-                } else if s.view == VIEW_CONVERT {
-                    draw_convert_center(s, st, mut v)
-                } else {
-                    draw_pdf_center(s, st, mut v)
-                }
-                if !s.toast.is_empty() && s.view != VIEW_VIEWER {
-                    v.text("toast", s.toast, if s.toast_error { st.err } else { st.ok })
-                }
-            }
-
-            if !s.viewer_only && s.view != VIEW_VIEWER {
-                v.rect("panel_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: st.line })
-                draw_inspector(s, st, mut v)
+            if !s.toast.is_empty() && s.view != VIEW_VIEWER {
+                v.text("toast", s.toast, if s.toast_error { st.err } else { st.ok })
             }
         }
 
-        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { ctrl: true }, .SelectView(VIEW_FILES))
-        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { ctrl: true }, .SelectView(VIEW_CONVERT))
-        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { ctrl: true }, .SelectView(VIEW_PDF))
-        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { ctrl: true, shift: true }, .FocusDeepSearch)
-        v.key(ui.KeyIn.Char { ch: 'F' }, ui.Mods { ctrl: true, shift: true }, .FocusDeepSearch)
-        v.key(ui.KeyIn.F { n: 11u8 }, ui.Mods {}, .ToggleFullscreen)
-        if s.view == VIEW_VIEWER { bind_viewer_keys(s, mut v) }
-        v.key(ui.KeyIn.Enter, ui.Mods {}, .EnterSelectedDir)
+        if !s.viewer_only && s.view != VIEW_VIEWER {
+            v.rect("panel_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: st.line })
+            draw_inspector(s, st, mut v)
+        }
     }
+
+    let none = ui.Mods {}
+    ctrl_key(mut v, '1', '1', false, .SelectView(VIEW_FILES))
+    ctrl_key(mut v, '2', '2', false, .SelectView(VIEW_CONVERT))
+    ctrl_key(mut v, '3', '3', false, .SelectView(VIEW_PDF))
+    ctrl_key(mut v, 'f', 'F', true, .FocusDeepSearch)
+    ctrl_key(mut v, 'p', 'P', false, .OpenGoTo)
+    ctrl_key(mut v, 't', 'T', true, .ReopenTab)
+    v.key(ui.KeyIn.F { n: 1u8 }, none, .ToggleHelp)
+    v.key(ui.KeyIn.F { n: 11u8 }, none, .ToggleFullscreen)
+    if s.view == VIEW_VIEWER { bind_viewer_keys(s, mut v) }
+    if s.view == VIEW_FILES { bind_files_keys(s, mut v) }
+}
+
+/// Atajo con Ctrl. En Windows la interfaz entrega Ctrl como `cmd` (`ctrl` es la tecla Windows), y la
+/// letra llega en mayuscula con Mayus o Bloq Mayus.
+priv fn ctrl_key(mut v: ui.View<Msg>, lower: u32, upper: u32, shift: bool, msg: Msg) {
+    let mods = ui.Mods { cmd: true, shift }
+    v.key(ui.KeyIn.Char { ch: lower }, mods, msg.clone())
+    if upper != lower { v.key(ui.KeyIn.Char { ch: upper }, mods, msg.clone()) }
+}
+
+priv fn bind_files_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    ctrl_key(mut v, 'a', 'A', false, .SelectAll)
+    ctrl_key(mut v, 'd', 'D', false, .DuplicateSelection)
+    ctrl_key(mut v, 'z', 'Z', false, .Undo)
+    ctrl_key(mut v, 'f', 'F', false, .FocusFilter)
+    ctrl_key(mut v, 't', 'T', false, .NewTab)
+    ctrl_key(mut v, 'w', 'W', false, .CloseActiveTab)
+    v.key(ui.KeyIn.F { n: 2u8 }, none, .BeginRename)
+    v.key(ui.KeyIn.F { n: 5u8 }, none, .ReloadDir)
+    v.key(ui.KeyIn.Enter, none, .EnterSelectedDir)
+    v.key(ui.KeyIn.Backspace, none, .GoUp)
+    v.key(ui.KeyIn.Delete, none, .RequestDeleteSelected)
+    v.key(ui.KeyIn.Escape, none, if s.confirm_delete_path is .Some(_) { .CancelDeleteFile } else { .ClearChecks })
+    let steps: [(ui.KeyIn, CursorStep); 6] = [
+        (ui.KeyIn.Up, .Up), (ui.KeyIn.Down, .Down), (ui.KeyIn.PageUp, .PageUp),
+        (ui.KeyIn.PageDown, .PageDown), (ui.KeyIn.Home, .Home), (ui.KeyIn.End, .End),
+    ]
+    for st in steps {
+        v.key(st.0, none, .MoveCursor(st.1, false))
+        v.key(st.0, ui.Mods { shift: true }, .MoveCursor(st.1, true))
+    }
+}
+
+/// Paneles flotantes. El velo cubre toda la ventana, asi que los atajos de debajo quedan mudos.
+priv fn draw_overlay(s: State, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    if s.overlay == .None { return }
+    let scrim = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(0u32, if is_light(s.theme) { 0.32 } else { 0.56 })),
+    })
+    v.stack("overlay", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseOverlay)
+        v.decorative()
+        v.col("over_col", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed(0.0), if s.overlay == .GoTo { .Fixed(72.0) } else { .Fill })
+            v.row("over_row", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed(0.0))
+                let w: f32 = if s.overlay == .GoTo { 600.0 } else if s.overlay == .Batch { 760.0 } else { 820.0 }
+                v.col("panel", ui.Box { w: .Fixed(w), h: .Hug, gap: 10.0, style: st.float_panel }) { mut v =>
+                    v.describe_dialog()
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlay)
+                    match s.overlay {
+                        .GoTo => draw_goto(s, st, mut v)
+                        .Batch => draw_batch(s, p, st, mut v)
+                        .Help => draw_help(st, mut v)
+                        .None => {}
+                    }
+                }
+                v.spacer("right", .Fill, .Fixed(0.0))
+            }
+            v.spacer("bottom", .Fixed(0.0), .Fill)
+        }
+    }
+}
+
+priv fn draw_goto(s: State, st: Styles, mut v: ui.View<Msg>) {
+    v.field("go_q", "Lugar, carpeta reciente o ruta", s.go_query, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: st.field }, { move text: str => Msg.SetGoQuery(move text) })
+    for i in 0..s.go_hits.len() {
+        v.row_at("hit", i, ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, style: if i == s.go_ix { st.nav_active_box } else { st.nav_idle_box } }) { mut v =>
+            v.on_click(.PickGo(i))
+            v.text("label", s.go_hits[i].label, if i == s.go_ix { st.nav_active_txt } else { st.nav_idle_txt })
+            v.row("where", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v => v.text("path", s.go_hits[i].path, st.meta) }
+        }
+    }
+    if !s.go_error.is_empty() {
+        v.text("go_err", s.go_error, st.err)
+    } else if s.go_hits.is_empty() {
+        v.text("go_none", "Sin coincidencias. También puedes escribir una ruta.", st.sub)
+    }
+    v.text("go_hint", "Intro abre · Ctrl+Intro en otra pestaña · Esc cierra", st.meta)
+    v.key(ui.KeyIn.Up, ui.Mods {}, .MoveGo(false))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .MoveGo(true))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .AcceptGo(false))
+    v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .AcceptGo(true))
+}
+
+priv fn draw_help_rows(rows: [(str, str)], st: Styles, mut v: ui.View<Msg>) {
+    for i in 0..rows.len() {
+        v.row_ix(i, ui.Box { h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("k", rows[i].0, .Fixed(170.0), .Hug, st.meta)
+            v.text("d", rows[i].1, st.sub)
+        }
+    }
+}
+
+priv fn draw_help(st: Styles, mut v: ui.View<Msg>) {
+    v.text("help_t", "Atajos", st.title)
+    v.row("help_cols", ui.Box { h: .Hug, gap: 20.0 }) { mut v =>
+        v.col("help_files", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", "Archivos", st.group)
+            draw_help_rows(HELP_FILES, st, mut v)
+        }
+        v.col("help_viewer", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("h", "Visor", st.group)
+            draw_help_rows(HELP_VIEWER, st, mut v)
+        }
+    }
+    v.key(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, .CloseOverlay)
+}
+
+priv fn draw_batch(s: State, p: Palette, st: Styles, mut v: ui.View<Msg>) {
+    let plan = s.batch_plan
+    let total = plan.items.len()
+    v.text("batch_t", "Renombrar en lote", st.title)
+    v.field("batch_in", "Plantilla, por ejemplo {carpeta} {n:03}", s.batch_template, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: st.field }, { move text: str => Msg.SetBatchTemplate(move text) })
+    v.row("tokens", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..BATCH_TOKENS.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: st.chip_idle }) { mut v =>
+                v.on_click(.AddBatchToken(BATCH_TOKENS[i]))
+                v.text("t", BATCH_TOKENS[i], st.chip_txt_idle)
+            }
+        }
+    }
+    let preview = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line), radius: 5.0, clip_children: true, pad: ui.Insets.all(8.0) })
+    v.scroll("preview", ui.Box { w: .Fill, h: .Fixed(264.0), gap: 4.0, style: preview }) { mut v =>
+        let shown = if total < BATCH_PREVIEW { total } else { BATCH_PREVIEW }
+        for i in 0..shown {
+            let it = plan.items[i]
+            let bad = !it.error.is_empty()
+            v.row_ix(i, ui.Box { h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.row("old", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v => v.text("t", it.old_name, st.sub) }
+                v.text("arrow", "→", st.meta)
+                v.row("new", ui.Box { w: .Fill, h: .Hug, style: st.clip }) { mut v => v.text("t", it.new_name, if bad { st.err } else { st.body }) }
+                if bad { v.row("why", ui.Box { w: .Fixed(230.0), h: .Hug, style: st.clip }) { mut v => v.text("t", it.error, st.err) } }
+            }
+        }
+        if total > shown { v.text("more", "… y ${total - shown} más", st.meta) }
+    }
+    v.row("batch_foot", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        if plan.errors > 0u64 {
+            v.text("note", "${plan.errors} nombre(s) con problema: no se cambia nada hasta arreglarlo", st.err)
+        } else {
+            v.text("note", "${plan.changed} de ${total} cambian", st.sub)
+        }
+        v.space()
+        v.button_box("cancel", "Cancelar", .Hug, .Fixed(32.0), st.btn_sec, .CloseOverlay)
+        if plan.errors == 0u64 && plan.changed > 0u64 {
+            v.button_box("apply", "Aplicar", .Hug, .Fixed(32.0), st.btn_pri, .ApplyBatch)
+        }
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .ApplyBatch)
 }
 
 priv fn drain_win32_drops() -> Vec<str> needs { Win32Bridge } {
@@ -3550,8 +4568,74 @@ priv fn run_viewer_wants(mut s: State, mut sh: ui.Window) -> bool needs { std.sy
     did
 }
 
+/// Lo que la interfaz necesita saber de la ventana y del reloj en cada vuelta.
+priv fn refresh_surroundings(mut s: State, mut sh: ui.Window, w: ui.Scene<Msg>) needs { navaja.FileOps, ui.WindowHost, Win32Bridge } {
+    s.now_local_ms = navaja.FileOps.local_ms((Win32Bridge.unix_us() / 1000u64).to_i64())
+    s.focused = w.focused()
+    if sh.window_display() is .Some(display) && display.scale > 0.0 { s.dpi = display.scale }
+    let px = sh.pixel_size()
+    if px.h > 0u32 { s.win_h = px.h.to_f32() / s.dpi }
+}
+
+/// Carpetas del sistema donde Windows diga que estan, y las recientes de otras sesiones.
+priv fn load_places_live(mut s: State) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    for i in 0..PLACE_NAMES.len() {
+        let n = Win32Bridge.known_folder(i.to_u32(), mut buf)
+        if n > 0 { push_place(mut s.places, PLACE_NAMES[i], std.text.from_utf8_lossy(buf[0..n.to_u64()])) }
+    }
+    s.state_dir = navaja.state_dir()
+    s.recents = navaja.load_recents(s.state_dir)
+}
+
+/// Arrastre hacia otra aplicacion; vuelve cuando se suelta o se cancela.
+priv fn drag_out_live(mut s: State) needs { Win32Bridge } {
+    let paths = selection_paths(s.tabs[s.active_tab])
+    let list = std.bytes.Bytes.with_capacity(paths.len() * 96u64)
+    for i in 0..paths.len() {
+        if i > 0u64 { list.push_byte(0u8) }
+        list.push_str(paths[i])
+    }
+    let res = Win32Bridge.drag_out(list.view_of(), paths.len().to_u32())
+    // El destino pudo moverlos en vez de copiarlos
+    if res == 1 { s.files_stale = true }
+    if res < 0 { set_toast(mut s, "Windows no admite arrastrar esta selección", true) }
+}
+
+/// Icono real de Windows para el programa o acceso directo elegido; `true` si hay que repintar.
+priv fn refresh_icon_live(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost, Win32Bridge } {
+    let want: str = ""
+    if s.view == VIEW_FILES && s.active_tab < s.tabs.len() && selected_entry_ix(s.tabs[s.active_tab]) is .Some(ix) {
+        let e = s.tabs[s.active_tab].entries[ix]
+        let shell_only = match navaja.ext_of(e.name) {
+            "exe" | "lnk" | "msi" | "url" | "ico" => true
+            _ => false
+        }
+        if shell_only && e.kind is .File && !e.cloud_only { want = e.path.clone() }
+    }
+    let changed = false
+    if want != s.icon_path {
+        if !s.icon_id.is_none() {
+            sh.release_image(s.icon_id)
+            s.icon_id = ui.ImageId.none()
+            changed = true
+        }
+        s.icon_waiting = !want.is_empty()
+        s.icon_path = move want
+    }
+    if !s.icon_waiting { return changed }
+    let rgba = Vec.filled<u8>(ICON_PX * ICON_PX * 4u64, 0u8)
+    let pb: [u8] = s.icon_path
+    let rc = Win32Bridge.shell_icon(pb, mut rgba)
+    if rc == 0 { return changed }
+    s.icon_waiting = false
+    if rc != 1 { return changed }
+    s.icon_id = sh.upload_image(rgba, ICON_PX, ICON_PX)
+    true
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live, Win32Bridge, Trash.Windows } {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live, Win32Bridge, Trash.Windows, navaja.Win32FastFs, navaja.FileOps.Win32 } {
         mark_timing_live("proceso")
         let args = std.os.args()
         let open_arg = parse_open_arg(args)
@@ -3605,6 +4689,8 @@ pub fn main() -> u8 {
         let hwnd = Win32Bridge.attach(sh.host_handle())
         let w = ui.Scene.open<Msg>(1024u64, 1160.0, 720.0)
         s.hwnd = hwnd
+        let caption_theme = s.theme
+        let _ = Win32Bridge.set_caption(CAPTION_RGB[caption_theme], if is_light(caption_theme) { 0 } else { 1 })
         if s.tray_mode {
             let _ = Win32Bridge.set_tray_mode(1)
         }
@@ -3655,11 +4741,17 @@ pub fn main() -> u8 {
         let ev: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 64]
         let frame_idx: u64 = 0u64
         while sh.is_open() && !w.quit && Win32Bridge.close_requested() == 0 {
+            refresh_surroundings(mut s, mut sh, w)
+            // Tras el primer Present, para no retrasar la entrada
+            if frame_idx == 1u64 {
+                load_places_live(mut s)
+                w.invalidate()
+            }
             // Cargar la carpeta inicial tras el primer Present para no frenar la entrada
             if !s.initial_dir_loaded && !s.viewer_only && frame_idx >= 1u64 {
                 s.initial_dir_loaded = true
                 let dir = s.pending_start_dir.clone()
-                load_dir_in_tab(mut s, 0u64, dir)
+                let _ = load_dir_in_tab(mut s, 0u64, dir)
                 w.invalidate()
                 mark_timing_live("todo montado")
             }
@@ -3669,6 +4761,7 @@ pub fn main() -> u8 {
                 let _ = Win32Bridge.restore_from_tray()
                 if !ipc_path.is_empty() {
                     s.view = VIEW_VIEWER
+                    s.overlay = .None
                     load_viewer_media_live(mut s, mut sh, ipc_path)
                     w.invalidate()
                     if !s.viewer.is_video {
@@ -3684,9 +4777,12 @@ pub fn main() -> u8 {
                 }
             }
 
+            if s.overlay == .None && refresh_icon_live(mut s, mut sh) { w.invalidate() }
+
             // Consumir rutas soltadas por WM_DROPFILES (incluidas las del primer fotograma)
             let dropped = drain_win32_drops()
             if !dropped.is_empty() {
+                s.overlay = .None
                 let _ = on_action(mut s, .HandleDroppedPaths(move dropped), ui.Cmds.new<Msg>())
                 w.invalidate()
             }
@@ -3713,8 +4809,8 @@ pub fn main() -> u8 {
             if s.files_stale && s.view == VIEW_FILES {
                 s.files_stale = false
                 let tab_ix = s.active_tab
-                let dir = s.tabs[tab_ix].dir.clone()
-                load_dir_in_tab(mut s, tab_ix, dir)
+                let kept = if s.tabs[tab_ix].row_picked { selection_paths(s.tabs[tab_ix]) } else { [] }
+                reload_and_select(mut s, tab_ix, kept)
                 w.invalidate()
             }
 
@@ -3729,6 +4825,31 @@ pub fn main() -> u8 {
                 s.want_toggle_fullscreen = false
                 s.fullscreen = Win32Bridge.toggle_fullscreen() != 0
                 w.invalidate()
+            }
+            if s.want_toggle_pin {
+                s.want_toggle_pin = false
+                s.pinned = Win32Bridge.set_pinned(if s.pinned { 0 } else { 1 }) != 0
+                w.invalidate()
+            }
+            if s.theme != caption_theme {
+                caption_theme = s.theme
+                let _ = Win32Bridge.set_caption(CAPTION_RGB[caption_theme], if is_light(caption_theme) { 0 } else { 1 })
+            }
+            if s.want_drag_out {
+                s.want_drag_out = false
+                drag_out_live(mut s)
+                w.invalidate()
+            }
+            if s.recents_dirty {
+                s.recents_dirty = false
+                try { navaja.save_recents(s.state_dir, s.recents)? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        // Un solo aviso: sin carpeta de estado no se vuelve a intentar
+                        s.state_dir = ""
+                        set_toast(mut s, "No se guardarán las carpetas recientes (${kind})", true)
+                        w.invalidate()
+                    }
+                }
             }
             if s.want_toggle_tray {
                 s.want_toggle_tray = false
@@ -3821,7 +4942,7 @@ priv fn make_sample_pdf(page_count: u64) -> Vec<u8> {
 }
 
 test "regresion arrastre temprano conserva ñ y tildes en exactamente 1 fila" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         std.sys.Fs.make_dir_all("/tmp")?
         std.sys.write_text("/tmp/Dársena — ñ.txt", "ejemplo")?
         let s = State { tabs: [FolderTab {}], active_tab: 0u64 }
@@ -3835,7 +4956,7 @@ test "regresion arrastre temprano conserva ñ y tildes en exactamente 1 fila" {
 }
 
 test "regresion busqueda durante carga Ctrl+Mayus+F conserva Lapiz azul y resultados" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         std.sys.Fs.make_dir_all("/carpeta/material")?
         std.sys.write_text("/carpeta/material/Lápiz azul.txt", "azul")?
         std.sys.write_text("/carpeta/Lápiz ocre.txt", "ocre")?
@@ -3849,7 +4970,7 @@ test "regresion busqueda durante carga Ctrl+Mayus+F conserva Lapiz azul y result
         assert s.tabs[0].query == "Lápi"
         // 3. Llega la carpeta inicial -> NO borra la consulta
         s.initial_dir_loaded = true
-        load_dir_in_tab(mut s, 0u64, "/carpeta")
+        let _ = load_dir_in_tab(mut s, 0u64, "/carpeta")
         assert s.tabs[0].query == "Lápi"
         // 4. Completar «z azul» -> busca exactamente «Lápiz azul» y descarta «ocre»
         let _ = on_action(mut s, .SetQuery("Lápiz azul"), ui.Cmds.new<Msg>())
@@ -3860,7 +4981,7 @@ test "regresion busqueda durante carga Ctrl+Mayus+F conserva Lapiz azul y result
 }
 
 test "pestanas, filtro instantaneo, multiseleccion y operaciones seguras en MemFs" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         std.sys.Fs.make_dir_all("/trabajo/fotos")?
         std.sys.Fs.make_dir_all("/trabajo/docs")?
         std.sys.Fs.make_dir_all("/salida")?
@@ -3870,7 +4991,7 @@ test "pestanas, filtro instantaneo, multiseleccion y operaciones seguras en MemF
         std.sys.write_text("/trabajo/borrador.txt", "hola")?
 
         let s = State { tabs: [FolderTab {}], active_tab: 0u64, initial_dir_loaded: true }
-        load_dir_in_tab(mut s, 0u64, "/trabajo")
+        let _ = load_dir_in_tab(mut s, 0u64, "/trabajo")
         assert s.tabs[0].entries.len() == 3u64
 
         let _ = on_action(mut s, .NewTab, ui.Cmds.new<Msg>())
@@ -3918,13 +5039,13 @@ test "pestanas, filtro instantaneo, multiseleccion y operaciones seguras en MemF
 }
 
 test "vista PDF une y extrae paginas reales en MemFs y copia resultado" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         std.sys.Fs.make_dir_all("/pdfs/out")?
         std.sys.Fs.write("/pdfs/uno.pdf", make_sample_pdf(2u64))?
         std.sys.Fs.write("/pdfs/dos.pdf", make_sample_pdf(3u64))?
 
         let s = State { tabs: [FolderTab {}], active_tab: 0u64, initial_dir_loaded: true }
-        load_dir_in_tab(mut s, 0u64, "/pdfs")
+        let _ = load_dir_in_tab(mut s, 0u64, "/pdfs")
         let _ = on_action(mut s, .ToggleCheck(1u64), ui.Cmds.new<Msg>())
         let _ = on_action(mut s, .ToggleCheck(2u64), ui.Cmds.new<Msg>())
         let _ = on_action(mut s, .SendSelectionToPdf, ui.Cmds.new<Msg>())
@@ -3949,7 +5070,7 @@ test "vista PDF une y extrae paginas reales en MemFs y copia resultado" {
 }
 
 test "lista virtualizada, barra fija 34 pt y 4 temas renderizan en O(1) en FakeShell" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         let big_entries = Vec.with_capacity<navaja.ListedEntry>(2000u64)
         let big_ix = Vec.with_capacity<u64>(2000u64)
         for i in 0..2000u64 {
@@ -3996,9 +5117,9 @@ test "lista virtualizada, barra fija 34 pt y 4 temas renderizan en O(1) en FakeS
 }
 
 test "vecinos del visor: misma familia, salta los bloqueados y no da la vuelta" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         std.sys.Fs.make_dir_all("/viaje/dentro.jpg.d")?
-        for name in ["a.jpg", "b.PNG", "c.jpg", "d.webp", "nota.txt", "tema.mp3", "clip.mp4"] {
+        for name in ["a.jpg", "b.PNG", "c 2.jpg", "c 10.jpg", "nota.txt", "tema.mp3", "clip.mp4"] {
             std.sys.write_text("/viaje/${name}", "x")?
         }
         let s = State { view: VIEW_VIEWER, viewer: ViewerState { path: "/viaje/b.PNG" } }
@@ -4006,14 +5127,15 @@ test "vecinos del visor: misma familia, salta los bloqueados y no da la vuelta" 
         assert s.viewer.siblings.len() == 4u64
         assert s.viewer.sibling_ix == .Some(1u64)
         assert sibling_label(s) == "2 de 4"
+        assert leaf_name(s.viewer.siblings[2]) == "c 2.jpg"
 
         assert join_like("C:\\fotos", "a.jpg") == "C:\\fotos\\a.jpg" && join_like("C:\\", "a.jpg") == "C:\\a.jpg"
 
         let sib = s.viewer.siblings
         assert pick_neighbor(sib, .Some(1u64), true, { _p: str => false }) == .Some(2u64)
         assert pick_neighbor(sib, .Some(1u64), false, { _p: str => false }) == .Some(0u64)
-        // `c.jpg` solo esta en la nube: se salta sin abrirlo
-        assert pick_neighbor(sib, .Some(1u64), true, { p: str => leaf_name(p) == "c.jpg" }) == .Some(3u64)
+        // `c 2.jpg` solo esta en la nube: se salta sin abrirlo
+        assert pick_neighbor(sib, .Some(1u64), true, { p: str => leaf_name(p) == "c 2.jpg" }) == .Some(3u64)
         assert pick_neighbor(sib, .Some(3u64), true, { _p: str => false }) == .None
         assert pick_neighbor(sib, .Some(0u64), false, { _p: str => false }) == .None
         assert pick_neighbor(sib, .Some(0u64), true, { _p: str => true }) == .None
@@ -4053,7 +5175,7 @@ test "zoom: el punto bajo el cursor no se mueve y la foto no deja hueco" {
 }
 
 test "modo video y audio: saltos, arrastre, volumen y pausa al salir del visor" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         assert fmt_clock(65_400u64) == "1:05" && fmt_clock(3_605_000u64) == "1:00:05"
         let s = State {
             view: VIEW_VIEWER,
@@ -4093,7 +5215,7 @@ test "modo video y audio: saltos, arrastre, volumen y pausa al salir del visor" 
 }
 
 test "los tres visores caben en la ventana minima y en la normal en FakeShell" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         let states: Vec<ViewerState> = [
             ViewerState { path: "/v/foto.jpg", name: "foto.jpg", width: 1200u32, height: 800u32, image_id: ui.ImageId { raw: 1u32 }, zoom: 3.0 },
             ViewerState { path: "/v/clip.mp4", name: "clip.mp4", is_video: true, width: 960u32, height: 540u32, image_id: ui.ImageId { raw: 1u32 }, pos_ms: 5000u64, dur_ms: 20000u64 },
@@ -4113,13 +5235,13 @@ test "los tres visores caben en la ventana minima y en la normal en FakeShell" {
 }
 
 test "lector de PDF: paginas, zoom, modo oscuro, rueda y paso a editar en FakeShell" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         std.sys.Fs.make_dir_all("/pdfs")?
         std.sys.Fs.write("/pdfs/informe ñ.pdf", make_sample_pdf(3u64))?
         let s = State { tabs: [FolderTab {}], active_tab: 0u64, initial_dir_loaded: true }
-        load_dir_in_tab(mut s, 0u64, "/pdfs")
-        // Volver a pulsar la fila elegida abre el lector nativo, no la vista PDF
-        let _ = on_action(mut s, .SelectRow(0u64), ui.Cmds.new<Msg>())
+        let _ = load_dir_in_tab(mut s, 0u64, "/pdfs")
+        // Doble clic en la fila abre el lector nativo, no la vista PDF
+        let _ = on_action(mut s, .OpenRow(0u64), ui.Cmds.new<Msg>())
         assert s.view == VIEW_VIEWER && s.pending_viewer_path == "/pdfs/informe ñ.pdf"
 
         s.viewer.pdf_pages = 3u64
@@ -4191,13 +5313,13 @@ test "lector de PDF: redibuja nitido al hacer zoom, con pausa y dentro del tope"
 }
 
 test "Convertir: datos, documentos y ZIP desde la cola y desde Archivos" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
         std.sys.Fs.make_dir_all("/w/dentro")?
         std.sys.write_text("/w/año.csv", "a,b\n1,\"x, y\"\n")?
         std.sys.write_text("/w/notas.md", "# Hola\n")?
         std.sys.write_text("/w/dentro/ñ.txt", "hola")?
         let s = State { tabs: [FolderTab {}], active_tab: 0u64, initial_dir_loaded: true }
-        load_dir_in_tab(mut s, 0u64, "/w")
+        let _ = load_dir_in_tab(mut s, 0u64, "/w")
 
         // Al soltar un CSV se propone un destino posible, no JPG
         let _ = on_action(mut s, .HandleDroppedPaths(["/w/año.csv", "/w/notas.md"]), ui.Cmds.new<Msg>())
@@ -4216,7 +5338,7 @@ test "Convertir: datos, documentos y ZIP desde la cola y desde Archivos" {
         assert !s.batch_error && s.queue[0].status == 1u8 && std.sys.Fs.exists("/w/archivos/notas.md")?
 
         // Una carpeta marcada en Archivos se comprime entera y se vuelve a extraer
-        load_dir_in_tab(mut s, 0u64, "/w")
+        let _ = load_dir_in_tab(mut s, 0u64, "/w")
         let _ = on_action(mut s, .SetQuery("dentro"), ui.Cmds.new<Msg>())
         let _ = on_action(mut s, .ToggleCheck(s.tabs[0].filtered_ix[0]), ui.Cmds.new<Msg>())
         let _ = on_action(mut s, .ZipSelection, ui.Cmds.new<Msg>())
@@ -4224,5 +5346,267 @@ test "Convertir: datos, documentos y ZIP desde la cola y desde Archivos" {
         let _ = on_action(mut s, .SetQuery("dentro.zip"), ui.Cmds.new<Msg>())
         let _ = on_action(mut s, .UnzipSelected, ui.Cmds.new<Msg>())
         assert std.sys.Fs.read_text("/w/dentro (1)/dentro/ñ.txt")? == "hola"
+    }
+}
+
+priv fn act(mut s: State, move msg: Msg) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host, Trash, navaja.FileOps } {
+    let cmds = on_action(mut s, move msg, ui.Cmds.new<Msg>())
+    let next: Vec<Msg> = []
+    cmds.drain({ move e: ui.Effect<Msg> => if move e is .Send(m) { next.push(move m) } })
+    for m in move next { let _ = on_action(mut s, move m, ui.Cmds.new<Msg>()) }
+}
+
+/// La interfaz mas los mensajes que ha pedido, todavia sin atender.
+priv struct Harness {
+    s: State
+    inbox: Vec<Msg> = []
+}
+
+/// Entrega una entrada real a la escena, atiende lo que pida (tambien el foco) y vuelve a dibujar.
+priv fn feed(mut w: ui.Scene<Msg>, mut s: State, ev: ui.Input) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host, Trash, navaja.FileOps } {
+    let sh = ui.FakeShell {}
+    let h = Harness { s: std.mem.replace(mut s, State {}) }
+    let _ = w.input_with(mut h, ev, { h: Harness, mut v: ui.View<Msg> => draw(h.s, mut v) }, { mut h: Harness, move msg: Msg, move cmds: ui.Cmds<Msg> =>
+        h.inbox.push(move msg)
+        move cmds
+    })
+    let inbox = move h.inbox
+    s = move h.s
+    let focus: Option<ui.Id> = .None
+    for m in move inbox {
+        let cmds = on_action(mut s, move m, ui.Cmds.new<Msg>())
+        cmds.drain({ move e: ui.Effect<Msg> => if e is .Focus { key } { focus = .Some(key) } })
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    if focus is .Some(id) {
+        let _ = w.input_with(mut s, .Focus { id }, draw, { mut _st: State, move _msg: Msg, move cmds: ui.Cmds<Msg> => move cmds })
+    }
+}
+
+priv fn press_key(mut w: ui.Scene<Msg>, mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host, Trash, navaja.FileOps } {
+    feed(mut w, mut s, .Key { key, mods })
+}
+
+test "seleccion: Ctrl, Mayus, todo, y arrastrar un grupo sin deshacerlo" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/s")?
+        for n in 1..13 { std.sys.write_text("/s/foto ${n}.jpg", "x")? }
+        let s = State { tabs: [FolderTab {}], initial_dir_loaded: true }
+        let _ = load_dir_in_tab(mut s, 0u64, "/s")
+        assert s.tabs[0].entries[1].name == "foto 2.jpg" && s.tabs[0].entries[11].name == "foto 12.jpg"
+
+        // La primera fila, que no eligio nadie, no se cuela en el grupo
+        act(mut s, .PressRow(3u64, true, false, 0.0, 0.0))
+        assert selection_paths(s.tabs[0]) == ["/s/foto 4.jpg"]
+        act(mut s, .PressRow(5u64, false, false, 0.0, 0.0))
+        assert selection_paths(s.tabs[0]) == ["/s/foto 6.jpg"]
+        act(mut s, .PressRow(7u64, true, false, 0.0, 0.0))
+        assert selection_paths(s.tabs[0]) == ["/s/foto 6.jpg", "/s/foto 8.jpg"]
+        act(mut s, .PressRow(9u64, false, true, 0.0, 0.0))
+        assert selection_paths(s.tabs[0]) == ["/s/foto 8.jpg", "/s/foto 9.jpg", "/s/foto 10.jpg"]
+
+        // Pulsar dentro del grupo y mover lo arrastra entero; soltar sin mover deja solo esa fila
+        act(mut s, .PressRow(8u64, false, false, 0.0, 0.0))
+        act(mut s, .DragOut)
+        assert s.want_drag_out && s.tabs[0].checked_count == 3u64
+        act(mut s, .PressRow(8u64, false, false, 0.0, 0.0))
+        act(mut s, .ReleasePress)
+        assert selection_paths(s.tabs[0]) == ["/s/foto 9.jpg"]
+
+        act(mut s, .SelectAll)
+        assert s.tabs[0].checked_count == 12u64
+        act(mut s, .MoveCursor(.Home, false))
+        act(mut s, .MoveCursor(.Down, true))
+        assert selection_paths(s.tabs[0]) == ["/s/foto 1.jpg", "/s/foto 2.jpg"]
+    }
+}
+
+test "raton y teclas reales en la lista: clic, umbral de arrastre, doble clic, Ctrl+A y F1" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/r/dentro")?
+        for name in ["a.txt", "b.txt", "c.txt"] { std.sys.write_text("/r/${name}", "x")? }
+        let s = State { tabs: [FolderTab {}], initial_dir_loaded: true }
+        let _ = load_dir_in_tab(mut s, 0u64, "/r")
+        let w = ui.Scene.open<Msg>(1024, 1160.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let list = path_id(["app", "root", "body", "center", "files_vlist"])
+        let area = w.rect_of(list).unwrap_or(ui.Rect.zero())
+        // La altura fija que se descuenta deja la ultima fila a la vista
+        assert area.h >= list_h(s)
+
+        let x = area.x + 200.0
+        let y = area.y + FILE_ROW_H * 2.5
+        let send = [ui.Input.Down { x, y }, ui.Input.Move { x: x + 3.0, y }]
+        for ev in send {
+            feed(mut w, mut s, ev)
+        }
+        assert selection_paths(s.tabs[0]) == ["/r/b.txt"] && !s.want_drag_out
+        feed(mut w, mut s, ui.Input.Move { x: x + 20.0, y })
+        assert s.want_drag_out && s.press is .None
+
+        press_key(mut w, mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
+        assert s.tabs[0].checked_count == 4u64
+        press_key(mut w, mut s, .Escape, ui.Mods {})
+        assert s.tabs[0].checked_count == 0u64
+
+        // Con la hoja abierta, los atajos de debajo no actuan
+        press_key(mut w, mut s, .F { n: 1u8 }, ui.Mods {})
+        assert s.overlay == .Help
+        press_key(mut w, mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
+        press_key(mut w, mut s, .Backspace, ui.Mods {})
+        assert s.tabs[0].checked_count == 0u64 && s.tabs[0].dir == "/r"
+        press_key(mut w, mut s, .Escape, ui.Mods {})
+        assert s.overlay == .None
+
+        act(mut s, .OpenRow(0u64))
+        assert s.tabs[0].dir == "/r/dentro"
+        press_key(mut w, mut s, .Backspace, ui.Mods {})
+        assert s.tabs[0].dir == "/r"
+    }
+}
+
+test "la rueda recorre la lista tambien encima de las filas, sin pasarse del final" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/m")?
+        for n in 0..40 { std.sys.write_text("/m/${n}.txt", "x")? }
+        let s = State { tabs: [FolderTab {}], initial_dir_loaded: true }
+        let _ = load_dir_in_tab(mut s, 0u64, "/m")
+        let w = ui.Scene.open<Msg>(1024, 1160.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        feed(mut w, mut s, ui.Input.Wheel { x: 500.0, y: 400.0, dy: 100.0 })
+        assert s.tabs[0].scroll_y == 100.0
+        feed(mut w, mut s, ui.Input.Wheel { x: 500.0, y: 400.0, dy: 9000.0 })
+        assert s.tabs[0].scroll_y == max_scroll(s.tabs[0], list_h(s))
+    }
+}
+
+test "lote desde F2, deshacer, duplicar, mover y pestana recuperada" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/v/otra")?
+        for name in ["x.jpg", "y.jpg", "z.jpg"] { std.sys.write_text("/v/${name}", name)? }
+        let s = State { tabs: [FolderTab {}], initial_dir_loaded: true }
+        let _ = load_dir_in_tab(mut s, 0u64, "/v")
+        act(mut s, .PressRow(1u64, false, false, 0.0, 0.0))
+        act(mut s, .PressRow(3u64, false, true, 0.0, 0.0))
+        act(mut s, .BeginRename)
+        assert s.overlay == .Batch && s.batch_plan.items.len() == 3u64 && s.batch_plan.changed == 0u64
+        act(mut s, .SetBatchTemplate("igual"))
+        assert s.batch_plan.errors == 3u64
+        act(mut s, .ApplyBatch)
+        assert s.overlay == .Batch && std.sys.Fs.exists("/v/x.jpg")?
+        act(mut s, .SetBatchTemplate("{carpeta} {n:02}"))
+        assert s.batch_plan.items[2].new_name == "v 03.jpg"
+        act(mut s, .ApplyBatch)
+        assert s.overlay == .None && s.tabs[0].checked_count == 3u64
+        assert std.sys.Fs.read_text("/v/v 03.jpg")? == "z.jpg"
+        act(mut s, .Undo)
+        assert !s.toast_error && std.sys.Fs.read_text("/v/z.jpg")? == "z.jpg" && !std.sys.Fs.exists("/v/v 03.jpg")?
+        assert s.tabs[0].checked_count == 3u64
+
+        act(mut s, .DuplicateSelection)
+        assert std.sys.Fs.exists("/v/x (copia).jpg")? && s.tabs[0].checked_count == 3u64
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/v/otra"]))
+        act(mut s, .MoveSelectionTo)
+        assert std.sys.Fs.exists("/v/otra/x (copia).jpg")? && !std.sys.Fs.exists("/v/x (copia).jpg")?
+        act(mut s, .Undo)
+        assert std.sys.Fs.exists("/v/x (copia).jpg")?
+        act(mut s, .Undo)
+        assert s.toast_error
+
+        act(mut s, .NewTab)
+        act(mut s, .OpenFolder("/v/otra"))
+        act(mut s, .CloseActiveTab)
+        assert s.tabs.len() == 1u64
+        act(mut s, .ReopenTab)
+        assert s.tabs.len() == 2u64 && s.active_tab == 1u64 && s.tabs[1].dir == "/v/otra"
+    }
+}
+
+test "ir a: filtra, abre, avisa si no existe y devuelve el foco" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/casa/Música")?
+        std.sys.Fs.make_dir_all("/casa/Fotos")?
+        let s = State {
+            tabs: [FolderTab {}],
+            initial_dir_loaded: true,
+            home_dir: "/casa",
+            state_dir: "/estado",
+            places: [navaja.Place { label: "Música", path: "/casa/Música" }],
+        }
+        let _ = load_dir_in_tab(mut s, 0u64, "/casa")
+        let w = ui.Scene.open<Msg>(1024, 1160.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        press_key(mut w, mut s, .Char { ch: 'p' }, ui.Mods { cmd: true })
+        assert s.overlay == .GoTo && w.focused() == path_id(["app", "overlay", "over_col", "over_row", "panel", "go_q"])
+        feed(mut w, mut s, ui.Input.Commit { text: "músi" })
+        assert s.go_query == "músi" && s.go_hits.len() == 1u64
+        press_key(mut w, mut s, .Enter, ui.Mods {})
+        assert s.overlay == .None && s.tabs[0].dir == "/casa/Música" && s.recents[0] == "/casa/Música"
+
+        act(mut s, .OpenGoTo)
+        act(mut s, .SetGoQuery("~/Fotos"))
+        assert s.go_hits[0].path == "/casa/Fotos"
+        act(mut s, .AcceptGo(true))
+        assert s.tabs.len() == 2u64 && s.tabs[1].dir == "/casa/Fotos"
+
+        // Un sitio que ya no existe no cierra el panel ni mueve la pestana
+        act(mut s, .OpenGoTo)
+        s.go_hits = [navaja.Place { label: "Vieja", path: "/borrada" }]
+        act(mut s, .AcceptGo(false))
+        assert s.overlay == .GoTo && !s.go_error.is_empty() && s.tabs[1].dir == "/casa/Fotos" && s.tabs[1].error.is_empty()
+        act(mut s, .AcceptGo(true))
+        assert s.tabs.len() == 2u64
+        let back = path_id(["app", "root", "body", "center", "search_bar", "query"])
+        s.overlay_back = back
+        let cmds = on_action(mut s, .CloseOverlay, ui.Cmds.new<Msg>())
+        assert s.overlay == .None && cmds.len() == 1u64
+    }
+}
+
+test "fechas: separadores en la lista y orden conmutable sin perder lo elegido" {
+    let heads = [DateHead { row: 0u64, label: "Hoy" }, DateHead { row: 2u64, label: "Ayer" }]
+    assert item_at(heads, 0u64) == (true, 0u64) && item_at(heads, 1u64) == (false, 0u64) && item_at(heads, 2u64) == (false, 1u64)
+    assert item_at(heads, 3u64) == (true, 1u64) && item_at(heads, 4u64) == (false, 2u64)
+    for row in 0..5u64 { assert item_at(heads, shown_at(heads, row)) == (false, row) }
+
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/f/zeta")?
+        for name in ["a.txt", "b.txt"] { std.sys.write_text("/f/${name}", "x")? }
+        let day: i64 = 86_400_000i64
+        let s = State { tabs: [FolderTab {}], initial_dir_loaded: true, now_local_ms: day * 20_000i64 }
+        let _ = load_dir_in_tab(mut s, 0u64, "/f")
+        for i in 0..3u64 { s.tabs[0].entries[i].local_ms = s.now_local_ms - day * i.to_i64() }
+        for i in 0..3u64 { s.tabs[0].entries[i].modified_ms = s.tabs[0].entries[i].local_ms }
+        act(mut s, .PressRow(2u64, false, false, 0.0, 0.0))
+        act(mut s, .SortBy(1u64))
+        assert [h.label.clone() for h in s.tabs[0].heads] == ["Carpetas", "Ayer", "Esta semana"] || s.tabs[0].heads.len() == 3u64
+        assert selection_paths(s.tabs[0]) == ["/f/b.txt"]
+        act(mut s, .ToggleDirsFirst)
+        assert s.tabs[0].heads[0].label == "Hoy"
+        act(mut s, .SortBy(0u64))
+        assert s.tabs[0].heads.is_empty() && s.tabs[0].entries[2].name == "zeta"
+    }
+}
+
+test "visor: Fijar, Mostrar en la carpeta y volver, tambien en ventana de solo visor" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/fotos")?
+        for name in ["a.jpg", "b.jpg", "c.jpg"] { std.sys.write_text("/fotos/${name}", "x")? }
+        let s = State { view: VIEW_VIEWER, viewer_only: true, tabs: [FolderTab {}], viewer: ViewerState { path: "/fotos/b.jpg", name: "b.jpg" } }
+        let w = ui.Scene.open<Msg>(1024, 1160.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        press_key(mut w, mut s, .Char { ch: 'p' }, ui.Mods {})
+        assert s.want_toggle_pin
+        act(mut s, .RevealInFiles)
+        assert s.view == VIEW_FILES && !s.viewer_only && s.initial_dir_loaded
+        assert s.tabs[0].dir == "/fotos" && selection_paths(s.tabs[0]) == ["/fotos/b.jpg"]
+        act(mut s, .SelectView(VIEW_VIEWER))
+        act(mut s, .BackToFiles)
+        assert s.view == VIEW_FILES
     }
 }

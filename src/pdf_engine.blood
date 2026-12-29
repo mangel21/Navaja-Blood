@@ -10,6 +10,8 @@ pub enum PdfEngineError {
     Io { kind: std.sys.IoKind, path: str }
     Pdf { path: str, msg: str }
     InvalidPages { msg: str }
+    /// Leerlo obligaria a descargarlo de OneDrive.
+    CloudOnly { path: str }
 }
 
 /// Resumen estructural de un documento PDF validado con `pdf.check_doc`.
@@ -41,6 +43,7 @@ pub fn format_pdf_engine_error(e: PdfEngineError) -> str {
         .Io { kind, path } => "Error de E/S en «${path}» (${kind})."
         .Pdf { path, msg } => "PDF invalido en «${path}»: ${msg}"
         .InvalidPages { msg } => msg.clone()
+        .CloudOnly { path } => cloud_only_message(path)
     }
 }
 
@@ -64,11 +67,16 @@ priv fn ensure_parent_dir(out_path: str) needs { std.sys.Fs } fails { PdfEngineE
     }
 }
 
-/// Inspecciona y valida la estructura completa de un archivo PDF (`check_doc`).
-pub fn pdf_info(path: str) -> PdfInfo needs { std.sys.Fs } fails { PdfEngineError } {
-    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+priv fn read_pdf(path: str) -> Vec<u8> needs { FileOps, std.sys.Fs } fails { PdfEngineError } {
+    if FileOps.is_cloud_only(path) { fail .CloudOnly { path: path.clone() } }
+    try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
     }
+}
+
+/// Inspecciona y valida la estructura completa de un archivo PDF (`check_doc`).
+pub fn pdf_info(path: str) -> PdfInfo needs { FileOps, std.sys.Fs } fails { PdfEngineError } {
+    let raw = read_pdf(path)?
     let bytes = raw.len()
     let doc = try { pdf.parse_doc(raw)? } catch {
         e => fail .Pdf { path: path.clone(), msg: pdf.format_pdf_error(e) }
@@ -89,7 +97,7 @@ pub fn pdf_info(path: str) -> PdfInfo needs { std.sys.Fs } fails { PdfEngineErro
 }
 
 /// Une varios archivos PDF en un unico documento de salida usando reserva atomica `unique_path`.
-pub fn pdf_merge(paths: [str], out_path: str, overwrite: bool) -> PdfOutcome needs { std.sys.Fs } fails { PdfEngineError } {
+pub fn pdf_merge(paths: [str], out_path: str, overwrite: bool) -> PdfOutcome needs { FileOps, std.sys.Fs } fails { PdfEngineError } {
     if paths.is_empty() {
         fail .EmptyInput
     }
@@ -99,9 +107,7 @@ pub fn pdf_merge(paths: [str], out_path: str, overwrite: bool) -> PdfOutcome nee
 
     for i in 0..paths.len() {
         let p = paths[i]
-        let raw: Vec<u8> = try { std.sys.Fs.read(p)? } catch {
-            std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
-        }
+        let raw = read_pdf(p)?
         total_before += raw.len()
         let doc = try { pdf.parse_doc(raw)? } catch {
             e => fail .Pdf { path: p.clone(), msg: pdf.format_pdf_error(e) }
@@ -137,10 +143,8 @@ pub fn pdf_merge(paths: [str], out_path: str, overwrite: bool) -> PdfOutcome nee
 
 /// Extrae las paginas indicadas por `page_spec` (compatible con `parse_pages`: `"1-3, 5, 8-"`,
 /// `"impares"`, `"pares"`) en un nuevo documento PDF reservado atomicamente con `unique_path`.
-pub fn pdf_extract(src: str, page_spec: str, out_path: str, overwrite: bool) -> PdfOutcome needs { std.sys.Fs } fails { PdfEngineError } {
-    let raw: Vec<u8> = try { std.sys.Fs.read(src)? } catch {
-        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep }
-    }
+pub fn pdf_extract(src: str, page_spec: str, out_path: str, overwrite: bool) -> PdfOutcome needs { FileOps, std.sys.Fs } fails { PdfEngineError } {
+    let raw = read_pdf(src)?
     let before = raw.len()
     let doc = try { pdf.parse_doc(raw)? } catch {
         e => fail .Pdf { path: src.clone(), msg: pdf.format_pdf_error(e) }
@@ -241,7 +245,7 @@ priv fn make_test_pdf(page_count: u64) -> Vec<u8> {
 }
 
 test "pdf_info, pdf_merge y pdf_extract operan sobre PDFs reales en MemFs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, FileOps.Portable } {
         std.sys.Fs.make_dir_all("/docs/out")?
         std.sys.Fs.write("/docs/a.pdf", make_test_pdf(2u64))?
         std.sys.Fs.write("/docs/b.pdf", make_test_pdf(3u64))?
@@ -277,6 +281,7 @@ test "pdf_info, pdf_merge y pdf_extract operan sobre PDFs reales en MemFs" {
             PdfEngineError.EmptyInput => false
             PdfEngineError.Io { .. } => false
             PdfEngineError.Pdf { .. } => false
+            PdfEngineError.CloudOnly { .. } => false
         }
         assert oob
     }

@@ -241,6 +241,12 @@ pub struct ListedEntry {
     pub kind: std.sys.FileKind
     pub family: Option<Kind>
     pub hidden: bool
+    pub size: u64 = 0
+    /// Ultima modificacion en milisegundos Unix (UTC); 0 si no se sabe.
+    pub modified_ms: i64 = 0i64
+    /// La misma fecha en hora local, para mostrarla y agrupar por dias.
+    pub local_ms: i64 = 0i64
+    pub cloud_only: bool = false
 }
 
 /// Filtra en memoria las entradas de una carpeta por consulta (`*`, `?` o subcadena),
@@ -531,6 +537,8 @@ pub enum FileOpError {
     InvalidName { name: str, reason: str }
     AlreadyExists { path: str }
     Io { kind: std.sys.IoKind, path: str }
+    /// Fallo a mitad y tampoco se pudo volver atras: `path` se quedo a medio camino.
+    Incomplete { path: str }
 }
 
 priv fn is_win_reserved_stem(name: str) -> bool {
@@ -608,30 +616,163 @@ priv fn has_path_sep(path: str) -> bool {
     false
 }
 
-/// Renombra un archivo o carpeta dentro de su misma carpeta padre, validando `new_name`.
-pub fn rename_entry(path: str, new_name: str) -> str needs { std.sys.Fs } fails { FileOpError } {
+/// Renombra un archivo o carpeta dentro de su misma carpeta padre, validando `new_name`. Nunca
+/// reemplaza otro archivo; cambiar solo mayusculas si se puede.
+pub fn rename_entry(path: str, new_name: str) -> str needs { FileOps } fails { FileOpError } {
     let clean = validate_entry_name(new_name)?
-    let dst: str = if has_path_sep(path) {
-        std.path.join(parent_dir_of(path), clean)
-    } else {
-        clean.clone()
-    }
-    if dst == path {
-        return dst
-    }
-    let same_ci = ascii_lower(dst) == ascii_lower(path)
-    if !same_ci {
-        let exists: bool = try { std.sys.Fs.exists(dst)? } catch {
-            std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
-        }
-        if exists {
-            fail .AlreadyExists { path: dst }
-        }
-    }
-    try { std.sys.Fs.rename(path, dst)? } catch {
-        std.sys.IoError { kind, path: p } => fail .Io { kind, path: p }
-    }
+    let dst: str = if has_path_sep(path) { std.path.join(parent_dir_of(path), clean) } else { clean.clone() }
+    if dst != path { move_pairs_atomic([MovePair { src: path.clone(), dst: dst.clone() }])? }
     dst
+}
+
+// ---------------------------------------------------------------------------
+// Orden y grupos por fecha
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum SortKey { Name, Date, Size, Type }
+
+@derive(Copy, Eq)
+pub struct SortSpec {
+    pub key: SortKey = .Name
+    pub desc: bool = false
+    pub dirs_first: bool = true
+}
+
+/// Peso de un caracter: sin caja ni tildes, con la `ñ` entre la `n` y la `o`.
+priv fn collate(c: u32) -> u32 {
+    let lo: u32 = if c < 128u32 { ascii_low_byte(c.to_u8()).to_u32() } else { std.text.lower_char(std.text.Char(c)) + 0u32 }
+    let base: u32 = match lo {
+        0xE0u32 | 0xE1u32 | 0xE2u32 | 0xE3u32 | 0xE4u32 | 0xE5u32 => 'a'
+        0xE7u32 => 'c'
+        0xE8u32 | 0xE9u32 | 0xEAu32 | 0xEBu32 => 'e'
+        0xECu32 | 0xEDu32 | 0xEEu32 | 0xEFu32 => 'i'
+        0xF1u32 => return 'n' * 2u32 + 1u32
+        0xF2u32 | 0xF3u32 | 0xF4u32 | 0xF5u32 | 0xF6u32 => 'o'
+        0xF9u32 | 0xFAu32 | 0xFBu32 | 0xFCu32 => 'u'
+        _ => lo
+    }
+    base * 2u32
+}
+
+/// Orden natural: `foto 2` antes que `foto 10`, sin distinguir mayusculas ni tildes.
+pub fn natural_cmp(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < ab.len() && j < bb.len() {
+        if is_digit(ab[i]) && is_digit(bb[j]) {
+            while i < ab.len() && ab[i] == '0' { i += 1 }
+            while j < bb.len() && bb[j] == '0' { j += 1 }
+            let i0 = i
+            let j0 = j
+            while i < ab.len() && is_digit(ab[i]) { i += 1 }
+            while j < bb.len() && is_digit(bb[j]) { j += 1 }
+            let by_len = (i - i0).cmp(j - j0)
+            if by_len != .Equal { return by_len }
+            let by_digits = std.bytes.cmp(ab[i0..i], bb[j0..j])
+            if by_digits != .Equal { return by_digits }
+            continue
+        }
+        let ca: u32 = ab[i].to_u32()
+        let cb: u32 = bb[j].to_u32()
+        let ni = i + 1
+        let nj = j + 1
+        if ca >= 128u32 {
+            let d = std.text.decode_char(a, i)
+            ca = d.c + 0u32
+            ni = i + d.len
+        }
+        if cb >= 128u32 {
+            let d = std.text.decode_char(b, j)
+            cb = d.c + 0u32
+            nj = j + d.len
+        }
+        let by_char = collate(ca).cmp(collate(cb))
+        if by_char != .Equal { return by_char }
+        i = ni
+        j = nj
+    }
+    let rest = (ab.len() - i).cmp(bb.len() - j)
+    if rest != .Equal { rest } else { std.bytes.cmp(ab, bb) }
+}
+
+/// Ordena las entradas. Las carpetas no tienen tamano ni tipo: entre ellas manda el nombre.
+pub fn sort_entries(mut entries: Vec<ListedEntry>, spec: SortSpec) {
+    entries.sort_by { a, b =>
+        let a_dir = a.kind is .Dir
+        let b_dir = b.kind is .Dir
+        if spec.dirs_first && a_dir != b_dir { return if a_dir { .Less } else { .Greater } }
+        let primary: std.Ordering = match spec.key {
+            .Name => natural_cmp(a.name, b.name)
+            .Date => a.modified_ms.cmp(b.modified_ms)
+            .Size => a.size.cmp(b.size)
+            .Type => if a_dir || b_dir { b_dir.cmp(a_dir) } else { ext_of(a.name).cmp(ext_of(b.name)) }
+        }
+        let directed = if spec.desc { primary.reverse() } else { primary }
+        if directed != .Equal { directed } else { natural_cmp(a.name, b.name) }
+    }
+}
+
+pub const DATE_GROUPS: [str; 5] = ["Hoy", "Ayer", "Esta semana", "Este mes", "Anterior"]
+
+priv const DAY_MS: i64 = 86_400_000i64
+
+/// Dia desde 1970 de un instante, tambien antes de esa fecha.
+priv fn day_of(ms: i64) -> i64 {
+    if ms >= 0i64 { ms / DAY_MS } else { (ms - DAY_MS + 1i64) / DAY_MS }
+}
+
+/// Ano, mes y dia de un dia desde 1970 (calendario gregoriano).
+priv fn civil_of(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = yoe + era * 400i64 + (if month <= 2i64 { 1i64 } else { 0i64 })
+    (year, month, doy - (153i64 * mp + 2i64) / 5i64 + 1i64)
+}
+
+/// Grupo de `DATE_GROUPS` de una fecha local. La semana empieza en lunes.
+pub fn date_group(local_ms: i64, now_local_ms: i64) -> u64 {
+    let day = day_of(local_ms)
+    let today = day_of(now_local_ms)
+    if day >= today { return 0 }
+    if day == today - 1i64 { return 1 }
+    // El 1 de enero de 1970 fue jueves
+    let monday = today - (today + 3i64) % 7i64
+    if day >= monday { return 2 }
+    let (y, m, _) = civil_of(day)
+    let (ty, tm, _) = civil_of(today)
+    if y == ty && m == tm { 3 } else { 4 }
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, n: i64) {
+    if n < 10i64 { out.push_byte('0') }
+    out.push_i64(n)
+}
+
+/// `09/03/2026 17:05`, o vacio si no se sabe la fecha.
+pub fn format_date(local_ms: i64) -> str {
+    if local_ms == 0i64 { return "" }
+    let day = day_of(local_ms)
+    let (y, m, d) = civil_of(day)
+    let minutes = (local_ms - day * DAY_MS) / 60_000i64
+    let out = std.bytes.Bytes.with_capacity(20)
+    push_pad2(mut out, d)
+    out.push_byte('/')
+    push_pad2(mut out, m)
+    out.push_byte('/')
+    out.push_i64(y)
+    out.push_byte(' ')
+    push_pad2(mut out, minutes / 60i64)
+    out.push_byte(':')
+    push_pad2(mut out, minutes % 60i64)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -695,7 +836,7 @@ test "list_dir, filter_entries y search_dir_par funcionan sobre MemFs omitiendo 
 }
 
 test "create_dir y rename_entry validan nombres y no pisan nada en MemFs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, FileOps.Portable } {
         std.sys.Fs.make_dir_all("/trabajo")?
         let created = create_dir("/trabajo", "Facturas 2026")?
         assert created == "/trabajo/Facturas 2026"
@@ -704,22 +845,19 @@ test "create_dir y rename_entry validan nombres y no pisan nada en MemFs" {
         // Rechazar nombres invalidos (separadores, reservados Windows, vacio, punto final)
         let bad_sep = try { let _ = create_dir("/trabajo", "a/b")?; false } catch {
             FileOpError.InvalidName { .. } => true
-            FileOpError.AlreadyExists { .. } => false
-            FileOpError.Io { .. } => false
+            _ => ?
         }
         assert bad_sep
 
         let bad_win = try { let _ = create_dir("/trabajo", "CON.txt")?; false } catch {
             FileOpError.InvalidName { .. } => true
-            FileOpError.AlreadyExists { .. } => false
-            FileOpError.Io { .. } => false
+            _ => ?
         }
         assert bad_win
 
         let bad_dot = try { let _ = create_dir("/trabajo", "carpeta.")?; false } catch {
             FileOpError.InvalidName { .. } => true
-            FileOpError.AlreadyExists { .. } => false
-            FileOpError.Io { .. } => false
+            _ => ?
         }
         assert bad_dot
 
@@ -733,9 +871,42 @@ test "create_dir y rename_entry validan nombres y no pisan nada en MemFs" {
 
         let dup = try { let _ = rename_entry("/trabajo/final.txt", "ocupado.txt")?; false } catch {
             FileOpError.AlreadyExists { .. } => true
-            FileOpError.InvalidName { .. } => false
-            FileOpError.Io { .. } => false
+            _ => ?
         }
         assert dup
     }
+}
+
+test "orden natural con numeros, tildes y ñ, y carpetas primero conmutable" {
+    let sorted: Vec<str> = ["foto 10", "Foto 2", "foto 002b", "árbol", "zeta", "nube", "ñu", "oso", "Azul", "foto"]
+    sorted.sort_by { a, b => natural_cmp(a, b) }
+    assert sorted == ["árbol", "Azul", "foto", "Foto 2", "foto 002b", "foto 10", "nube", "ñu", "oso", "zeta"]
+
+    let entries: Vec<ListedEntry> = []
+    for (name, size, date) in [("b.txt", 30u64, 3i64), ("a.zip", 10u64, 1i64), ("c.txt", 20u64, 2i64)] {
+        entries.push(ListedEntry { name: name.clone(), path: name.clone(), kind: .File, family: .None, hidden: false, size, modified_ms: date })
+    }
+    entries.push(ListedEntry { name: "bcarpeta", path: "bcarpeta", kind: .Dir, family: .None, hidden: false, modified_ms: 9i64 })
+    let cases: Vec<(SortSpec, str)> = [
+        (SortSpec {}, "bcarpeta a.zip b.txt c.txt"),
+        (SortSpec { dirs_first: false }, "a.zip b.txt bcarpeta c.txt"),
+        (SortSpec { desc: true }, "bcarpeta c.txt b.txt a.zip"),
+        (SortSpec { key: .Date, desc: true, dirs_first: false }, "bcarpeta b.txt c.txt a.zip"),
+        (SortSpec { key: .Size }, "bcarpeta a.zip c.txt b.txt"),
+        (SortSpec { key: .Type }, "bcarpeta b.txt c.txt a.zip"),
+    ]
+    for c in cases {
+        sort_entries(mut entries, c.0)
+        assert std.text.join([e.name.clone() for e in entries], " ") == c.1
+    }
+}
+
+test "grupos por fecha: hoy, ayer, esta semana desde el lunes, este mes y anterior" {
+    // Jueves 12/03/2026 a las 10:00
+    let now: i64 = 20_524i64 * DAY_MS + 36_000_000i64
+    assert format_date(now) == "12/03/2026 10:00"
+    let cases: Vec<(i64, u64)> = [(0i64, 0u64), (1i64, 1u64), (2i64, 2u64), (3i64, 2u64), (4i64, 3u64), (11i64, 3u64), (12i64, 4u64), (365i64, 4u64)]
+    for c in cases { assert date_group(now - c.0 * DAY_MS, now) == c.1 }
+    assert date_group(now + DAY_MS, now) == 0
+    assert format_date(951_782_400_000i64) == "29/02/2000 00:00" && format_date(0i64) == ""
 }

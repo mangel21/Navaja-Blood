@@ -6,6 +6,22 @@ Este repositorio combina un núcleo puro sin FFI (`navaja`, con capacidades expl
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería completo, las capacidades verificadas de Blood `v0.0.25`, las brechas reales en Windows y la hoja de ruta por fases.
 
+## Novedades en v0.9 (explorador completo: lote, duplicar, deshacer, arrastre fuera y ventana fijada)
+
+- **Operaciones de archivo (`src/file_ops.blood`):**
+  - **Renombrado por lotes** (`F2` con varios seleccionados) con vista previa y fichas `{nombre}`, `{ext}`, `{n}`, `{n:02}`…`{n:04}`, `{n+K}` y `{carpeta}`. Rechaza nombres no válidos, reservados o repetidos antes de tocar nada, y si algo falla a mitad vuelve atrás. Nunca reemplaza un archivo.
+  - **Duplicar** (`Ctrl+D`) numera las copias y se salta los archivos de OneDrive que solo están en la nube.
+  - **Deshacer** (`Ctrl+Z`), hasta 50 pasos: renombrar, renombrar por lotes, mover y crear carpeta.
+- **Archivos:** selección múltiple con `Ctrl` y `Mayús`, orden por nombre natural (2 antes que 10), fecha, tamaño o tipo, carpetas primero opcional y separadores por fecha.
+  - **`Ctrl+P`** abre «Ir a…» con los lugares habituales, las carpetas recientes (`src/places.blood`) o una ruta escrita. **`F1`** muestra los atajos y **`Ctrl+Mayús+T`** reabre la última pestaña cerrada.
+  - **Arrastrar fuera:** la selección se suelta en otra aplicación con `DoDragDrop`.
+  - El inspector muestra el icono de Windows del archivo, con una caché de 64. No lo pide para los archivos que solo están en la nube.
+- **Visor:** barra de 34 px con «Fijar» (`P`, siempre visible sin recrear la ventana), «Mostrar en la carpeta» y «Volver a Navaja».
+- **Barra de título** del color del tema: Negro `#0B0B0B`, Grafito `#18181A`, Claro `#F7F7F5` y Crema `#F3EEE4`.
+- **OneDrive:** convertir, unir PDF y crear ZIP rechazan con un aviso los archivos que solo están en la nube, en vez de descargarlos.
+- **Corregido:** `Ctrl+1/2/3`, `Ctrl+Mayús+F` y `Ctrl`+rueda no respondían en Windows, porque Blood entrega `Ctrl` como `Mods.cmd`.
+- **Límites:** duplicar no se deshace; mover a otra unidad se rechaza con un aviso; copiar y convertir ocupan la interfaz mientras duran.
+
 ## Novedades en v0.8 (lector de PDF nativo en GPU, datos, documentos, ZIP y borrado reversible)
 
 - **Lector de PDF (`ui_spike/win32_bridge.c` + `ui_spike/main.blood`):** dibuja las páginas con `Windows.Data.Pdf`, el motor que ya trae Windows, y las pinta como textura en Direct3D 12. Sin dependencias externas. Se abre desde Archivos o con `--abrir documento.pdf`, en la misma ventana.
@@ -92,10 +108,10 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el análisis de ingeniería com
 - **Entorno verificado:** Windows 11 x86-64 (16 hilos), LLVM 23.1.7 + Blood `v0.0.25`, `--release --opt 3 --lto thin`.
 - `blood check`: **OK** en todo el workspace.
 - `blood lint`: **0 avisos** (`ok: 0 lint findings`) en todo el workspace (`navaja` + `navaja.ui_spike`).
-- `blood test`: **41/41 pruebas en verde** (28 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, `pkg/zip`, conversión de datos y documentos, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 13 pruebas deterministas de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` lista virtualizada de 2.000 filas sobre los 4 temas, vecinos, giro, zoom y modos audio/vídeo/PDF del visor).
+- `blood test`: **78/78 pruebas en verde** (58 pruebas del núcleo con `MemFs`, `Tasks.Deterministic`, `pkg/image` + EXIF-6, `pkg/pdf`, `pkg/zip`, conversión de datos y documentos, renombrado por lotes, duplicado y deshacer, decodificador binario `Win32FastFs` + `agent.blood` y propiedad `std.Tape` + 20 pruebas deterministas de la interfaz con `Host.Memory`, `ui.Scene` y `ui.FakeShell`, incluyendo arrastre temprano con `Dársena — ñ.txt`, búsqueda durante carga `Lápiz azul` lista virtualizada de 2.000 filas sobre los 4 temas, vecinos, giro, zoom y modos audio/vídeo/PDF del visor).
 - **Binarios compilados (`--release --opt 3 --lto thin`):**
-  - `navaja-blood.exe`: **2,58 MiB** (2.702.848 bytes, CLI nativa con `FindFirstFileExW` en un pase, protección contra bucles de enlaces y OneDrive `CLOUD_ONLY`).
-  - `ui_spike/navaja-blood-ui.exe`: **3,88 MiB** (4.072.448 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation + WASAPI nativos, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
+  - `navaja-blood.exe`: **2,58 MiB** (2.710.016 bytes, CLI nativa con `FindFirstFileExW` en un pase, protección contra bucles de enlaces y OneDrive `CLOUD_ONLY`).
+  - `ui_spike/navaja-blood-ui.exe`: **4,09 MiB** (4.285.440 bytes, PE `SUBSYSTEM:WINDOWS` sin consola, Direct3D 12 + DirectWrite + Windows Media Foundation + WASAPI nativos, Job Objects, Inicio rápido autenticado `--precargar`, cero WebView2).
 - **Benchmarks gráficos v0.6 en esta máquina (CPU en reposo, perfiles independientes, alternancia A/B y B/A, mediana y pico máximo):**
   - Proceso creado: **22,6 ms** (pico 27,5 ms).
   - Ventana principal · entrada disponible / todo montado: **570,0 ms** (pico 580,5) / **589,0 ms** (pico 622,9) · desde lanzador `ShellExecuteExW`: **599,2 ms** / **626,0 ms** (vs 2.640 ms Python).
@@ -144,7 +160,7 @@ Desde la raíz del repositorio (`Navaja-Blood`):
 blood check
 blood lint
 
-# Ejecutar las 41 pruebas deterministas (núcleo + interfaz headless)
+# Ejecutar las 78 pruebas deterministas (núcleo + interfaz headless)
 blood test
 
 # Compilar CLI y aplicación de escritorio nativa GPU
@@ -199,6 +215,8 @@ blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja
 | [`src/registry.blood`](src/registry.blood) | Familias de archivo (`Kind`), `ext_of`, `kind_of`, `viewer_kind`, `parse_pages` y pruebas (`std.Tape`) |
 | [`src/jobs.blood`](src/jobs.blood) | `human_size`, `size_change` y reserva atómica `unique_path` sobre `std.sys.Fs` |
 | [`src/explorer.blood`](src/explorer.blood) | Comodines `*`/`?`, `list_dir`, `filter_entries`, `search_dir_par` (`par_map_dynamic`), `create_dir` y `rename_entry` |
+| [`src/file_ops.blood`](src/file_ops.blood) | Renombrado por lotes en dos fases, duplicado, `UndoStack` y primitivas que nunca reemplazan (`FileOps`) |
+| [`src/places.blood`](src/places.blood) | Lugares de «Ir a…», rutas escritas y carpetas recientes en disco |
 | [`src/image_engine.blood`](src/image_engine.blood) | Conversión de imágenes en lote paralelo con `pkg/image` puro |
 | [`src/pdf_engine.blood`](src/pdf_engine.blood) | Motor PDF puro (`pdf_info`, `pdf_merge`, `pdf_extract`) con `pkg/pdf` sin FFI |
 | [`src/convert_engine.blood`](src/convert_engine.blood) | Conversión de datos (CSV, JSON, TSV, Markdown, HTML), documentos y ZIP con `pkg/zip`, sin FFI |

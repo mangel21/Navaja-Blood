@@ -236,7 +236,10 @@ priv fn resize_if_needed(move img: image.Image, max_side: u32) -> image.Image fa
 }
 
 /// Convierte una sola imagen en Blood puro respetando orientacion EXIF.
-pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { std.sys.Fs } {
+pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { FileOps, std.sys.Fs } {
+    if FileOps.is_cloud_only(src) {
+        return ConvertOutcome { src: src.clone(), dst: "", before: 0, after: 0, ok: false, error: cloud_only_message(src) }
+    }
     let ext = target_ext(opts.target)
     let raw: Vec<u8> = try { std.sys.Fs.read(src)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -276,7 +279,7 @@ pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { std
 }
 
 /// Convierte un lote de imagenes en paralelo en todos los nucleos de CPU.
-pub fn convert_batch_par(paths: [str], opts: ConvertOptions) -> Vec<ConvertOutcome> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn convert_batch_par(paths: [str], opts: ConvertOptions) -> Vec<ConvertOutcome> needs { FileOps, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if !opts.out_dir.is_empty() {
         std.sys.Fs.make_dir_all(opts.out_dir)?
     }
@@ -284,7 +287,7 @@ pub fn convert_batch_par(paths: [str], opts: ConvertOptions) -> Vec<ConvertOutco
 }
 
 test "convert_batch_par convierte PNG a JPG y QOI en paralelo sobre MemFs" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, FileOps.Portable, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/in")?
         std.sys.Fs.make_dir_all("/out")?
         let pixels = Vec.filled<u8>(8 * 8 * 4, 200u8)
@@ -304,7 +307,7 @@ test "convert_batch_par convierte PNG a JPG y QOI en paralelo sobre MemFs" {
 }
 
 test "decode_oriented y convert_one respetan la orientacion EXIF 6 (rotacion 90 horario)" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, FileOps.Portable } {
         std.sys.Fs.make_dir_all("/exif")?
         // Imagen 16x8 con mitad superior roja y mitad inferior azul
         let pixels = Vec.filled<u8>(16u64 * 8u64 * 4u64, 255u8)

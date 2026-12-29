@@ -4,6 +4,10 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <ole2.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <dwmapi.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <shcore.h>
@@ -35,6 +39,11 @@ static int g_hidden_in_tray = 0;
 static int g_close_requested = 0;
 static int g_fullscreen = 0;
 static int g_key_repeat = 0;
+static int g_pinned = 0;
+static int g_dropped_by_us = 0; /* 1 mientras dura un arrastre nuestro: su propia suelta se descarta */
+static int g_caption_set = 0;
+static BOOL g_caption_dark = TRUE;
+static COLORREF g_caption_color = 0;
 static LONG_PTR g_saved_style = 0;
 static LONG_PTR g_saved_exstyle = 0;
 static WINDOWPLACEMENT g_saved_placement;
@@ -138,9 +147,21 @@ static void tray_remove(void) {
     g_tray_added = 0;
 }
 
+/* Windows 10 no conoce el color de barra (35) y algunas versiones tampoco el modo oscuro (20): se ignora. */
+static int32_t caption_apply(HWND hwnd) {
+    int32_t accepted = 0;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, 20, &g_caption_dark, sizeof(g_caption_dark)))) accepted |= 1;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, 35, &g_caption_color, sizeof(g_caption_color)))) accepted |= 2;
+    return accepted;
+}
+
 static LRESULT CALLBACK navaja_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_DROPFILES) {
         HDROP hdrop = (HDROP)wp;
+        if (g_dropped_by_us) {
+            DragFinish(hdrop);
+            return 0;
+        }
         UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, NULL, 0);
         for (UINT i = 0; i < count; i++) {
             UINT wlen = DragQueryFileW(hdrop, i, NULL, 0);
@@ -190,7 +211,10 @@ static LRESULT CALLBACK navaja_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
         tray_remove();
     }
     if (g_orig_proc) {
-        return CallWindowProcW(g_orig_proc, hwnd, msg, wp, lp);
+        LRESULT res = CallWindowProcW(g_orig_proc, hwnd, msg, wp, lp);
+        /* Al cambiar el tema de Windows, la ventana recupera el modo oscuro de fabrica */
+        if (msg == WM_SETTINGCHANGE && g_caption_set) caption_apply(hwnd);
+        return res;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -249,61 +273,12 @@ int32_t navaja_win32_pop_ipc_open(uint8_t *out, size_t cap) {
     return res;
 }
 
-/* UTF-8 -> ruta absoluta con prefijo \\?\ o \\?\UNC\ (rutas largas). La libera quien llama; NULL si no se puede. */
-static wchar_t *extended_path_from_utf8(const uint8_t *path_utf8, size_t len) {
-    if (!path_utf8 || len == 0 || len > 0x7FFFFFFF) return NULL;
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, NULL, 0);
-    if (wlen <= 0 || wlen >= 32000) return NULL;
-    wchar_t *raw = (wchar_t *)malloc((size_t)(wlen + 1) * sizeof(wchar_t));
-    if (!raw) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, (const char *)path_utf8, (int)len, raw, wlen);
-    raw[wlen] = L'\0';
-    for (int i = 0; i < wlen; i++) {
-        if (raw[i] == L'/') raw[i] = L'\\';
-    }
+/* Definidas en `src/win32_fs.c` del nucleo, que siempre se enlaza con la app. */
+extern wchar_t *navaja_fs_extended_path(const uint8_t *path_utf8, size_t len);
+extern int32_t navaja_fs_is_cloud_only(const uint8_t *path_utf8, size_t len);
 
-    DWORD cap = GetFullPathNameW(raw, 0, NULL, NULL);
-    wchar_t *full = (cap > 0 && cap < 32700) ? (wchar_t *)malloc((size_t)(cap + 1) * sizeof(wchar_t)) : NULL;
-    DWORD n = full ? GetFullPathNameW(raw, cap + 1, full, NULL) : 0;
-    free(raw);
-    if (n == 0 || n > cap) {
-        free(full);
-        return NULL;
-    }
-
-    const wchar_t *prefix = L"\\\\?\\";
-    const wchar_t *rest = full;
-    if (wcsncmp(full, L"\\\\?\\", 4) == 0 || wcsncmp(full, L"\\\\.\\", 4) == 0) return full;
-    if (full[0] == L'\\' && full[1] == L'\\') {
-        prefix = L"\\\\?\\UNC\\";
-        rest = full + 2;
-    }
-    size_t out_cap = wcslen(prefix) + wcslen(rest) + 1;
-    wchar_t *out = (wchar_t *)malloc(out_cap * sizeof(wchar_t));
-    if (out) {
-        wcscpy_s(out, out_cap, prefix);
-        wcscat_s(out, out_cap, rest);
-    }
-    free(full);
-    return out;
-}
-
-/* Proteccion OneDrive fail-closed: si no se puede saber, se trata como solo en la nube. */
 int32_t navaja_win32_is_cloud_only(const uint8_t *path_utf8, size_t len) {
-    if (!path_utf8 || len == 0) return 0;
-    wchar_t *query = extended_path_from_utf8(path_utf8, len);
-    if (!query) return 1;
-    DWORD attrs = GetFileAttributesW(query);
-    DWORD err = (attrs == INVALID_FILE_ATTRIBUTES) ? GetLastError() : 0;
-    free(query);
-
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME) {
-            return 0;
-        }
-        return 1; /* fail-closed ante errores de atributos */
-    }
-    return (attrs & NAVAJA_CLOUD_ONLY) != 0 ? 1 : 0;
+    return navaja_fs_is_cloud_only(path_utf8, len);
 }
 
 int32_t navaja_win32_set_tray_mode(int32_t enabled) {
@@ -378,6 +353,7 @@ int32_t navaja_win32_toggle_fullscreen(void) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
         );
         g_fullscreen = 0;
+        if (g_pinned) SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     return g_fullscreen;
 }
@@ -2786,7 +2762,7 @@ static int32_t pdf_run(PdfJob job) {
 int32_t navaja_win32_pdf_open(const uint8_t *path_utf8, size_t len) {
     if (!path_utf8 || len == 0) return PDF_ERR;
     if (navaja_win32_is_cloud_only(path_utf8, len) != 0) return PDF_ERR_CLOUD_ONLY;
-    wchar_t *path = extended_path_from_utf8(path_utf8, len);
+    wchar_t *path = navaja_fs_extended_path(path_utf8, len);
     if (!path) return PDF_ERR;
     PdfJob job = {.kind = PDF_JOB_OPEN, .path = path};
     int32_t pages = pdf_run(job);
@@ -2823,8 +2799,11 @@ static void pdf_shutdown(void) {
     g_pdf_done = NULL;
 }
 
+static void icon_shutdown(void);
+
 /* Al salir (ventana ya cerrada): cierra todo y da un margen acotado a los hilos para soltar MF/WASAPI. */
 int32_t navaja_win32_media_shutdown(void) {
+    icon_shutdown();
     pdf_shutdown();
     navaja_win32_video_close();
     navaja_win32_audio_close();
@@ -2862,4 +2841,294 @@ int32_t navaja_win32_trash_file(const uint8_t *path_utf8, size_t len) {
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING;
     if (SHFileOperationW(&op) != 0 || op.fAnyOperationsAborted) return 0;
     return GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES ? 1 : 0;
+}
+
+/* =========================================================================
+ * Fijar delante, barra de titulo y carpetas conocidas
+ * ========================================================================= */
+
+/* Fija o suelta la misma ventana, sin recrearla. Devuelve el estado real (WS_EX_TOPMOST). */
+int32_t navaja_win32_set_pinned(int32_t on) {
+    if (!g_hwnd) return 0;
+    SetWindowPos(g_hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_pinned = (GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) ? 1 : 0;
+    return g_pinned;
+}
+
+/* `rgb` es 0xRRGGBB. Devuelve lo aceptado: 1 modo oscuro, 2 color de la barra. */
+int32_t navaja_win32_set_caption(uint32_t rgb, int32_t dark) {
+    if (!g_hwnd) return 0;
+    g_caption_dark = dark ? TRUE : FALSE;
+    g_caption_color = RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+    g_caption_set = 1;
+    return caption_apply(g_hwnd);
+}
+
+/* Ruta real de una carpeta conocida, aunque OneDrive o el usuario la hayan movido.
+ * 0 Escritorio, 1 Descargas, 2 Documentos, 3 Imagenes, 4 Videos, 5 Musica, 6 Inicio. */
+int32_t navaja_win32_known_folder(uint32_t which, uint8_t *out, size_t cap) {
+    static const GUID ids[7] = {
+        {0xB4BFCC3A, 0xDB2C, 0x424C, {0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41}},
+        {0x374DE290, 0x123F, 0x4565, {0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B}},
+        {0xFDD39AD0, 0x238F, 0x46AF, {0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7}},
+        {0x33E28130, 0x4E1E, 0x4676, {0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB}},
+        {0x18989B1D, 0x99B5, 0x455B, {0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC}},
+        {0x4BD8D571, 0x6D19, 0x48D3, {0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43}},
+        {0x5E6C858F, 0x0E22, 0x4760, {0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73}},
+    };
+    if (which >= 7 || !out || cap == 0) return 0;
+    PWSTR wide = NULL;
+    int32_t res = 0;
+    if (SUCCEEDED(SHGetKnownFolderPath(&ids[which], 0, NULL, &wide)) && wide) {
+        int wlen = (int)wcslen(wide);
+        int n = WideCharToMultiByte(CP_UTF8, 0, wide, wlen, NULL, 0, NULL, NULL);
+        if (n > 0 && (size_t)n <= cap) res = WideCharToMultiByte(CP_UTF8, 0, wide, wlen, (char *)out, n, NULL, NULL);
+    }
+    CoTaskMemFree(wide);
+    return res;
+}
+
+/* =========================================================================
+ * Arrastrar archivos hacia otras aplicaciones
+ * ========================================================================= */
+
+static const GUID BHID_DATA_OBJECT = {0xb8c0bd9f, 0xed24, 0x455c, {0x83, 0xe6, 0xd5, 0x39, 0x0c, 0x4f, 0xe8, 0xc4}};
+static const IID IID_NAVAJA_UNKNOWN = {0x00000000, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
+static const IID IID_NAVAJA_DROP_SOURCE = {0x00000121, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
+static const IID IID_NAVAJA_DATA_OBJECT = {0x0000010e, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
+
+static HRESULT STDMETHODCALLTYPE drop_source_qi(IDropSource *self, REFIID riid, void **out) {
+    if (IsEqualIID(riid, &IID_NAVAJA_UNKNOWN) || IsEqualIID(riid, &IID_NAVAJA_DROP_SOURCE)) {
+        *out = self;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+/* Unico y estatico: vive tanto como el proceso */
+static ULONG STDMETHODCALLTYPE drop_source_ref(IDropSource *self) { (void)self; return 1; }
+static HRESULT STDMETHODCALLTYPE drop_source_continue(IDropSource *self, BOOL esc, DWORD keys) {
+    (void)self;
+    if (esc || (keys & MK_RBUTTON)) return DRAGDROP_S_CANCEL;
+    return (keys & MK_LBUTTON) ? S_OK : DRAGDROP_S_DROP;
+}
+static HRESULT STDMETHODCALLTYPE drop_source_feedback(IDropSource *self, DWORD effect) {
+    (void)self; (void)effect;
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+}
+static IDropSourceVtbl g_drop_source_vtbl = {
+    drop_source_qi, drop_source_ref, drop_source_ref, drop_source_continue, drop_source_feedback
+};
+static IDropSource g_drop_source = { &g_drop_source_vtbl };
+
+/* UTF-8 (no terminado en 0) -> ruta absoluta sin prefijo, que es la que entiende la Shell. */
+static int shell_path(const uint8_t *path_utf8, size_t len, wchar_t *out, DWORD cap) {
+    wchar_t raw[2048];
+    if (!copy_utf8_path(path_utf8, len, raw, 2048)) return 0;
+    DWORD n = GetFullPathNameW(raw, cap, out, NULL);
+    return n > 0 && n < cap;
+}
+
+/* `paths` lleva `count` rutas UTF-8 separadas por un byte 0. Bloquea hasta soltar o cancelar.
+ * 1 soltado, 0 cancelado, -1 no se pudo empezar. */
+int32_t navaja_win32_drag_out(const uint8_t *paths, size_t len, uint32_t count) {
+    if (!g_hwnd || !paths || len == 0 || count == 0 || count > 4096 || g_dropped_by_us) return -1;
+    /* Sin el boton pulsado, Windows soltaria al instante donde estuviera el puntero */
+    if (!(GetKeyState(VK_LBUTTON) & 0x8000)) return 0;
+    static int ole_ready = 0;
+    if (!ole_ready) {
+        if (FAILED(OleInitialize(NULL))) return -1;
+        ole_ready = 1;
+    }
+    PIDLIST_ABSOLUTE *ids = (PIDLIST_ABSOLUTE *)calloc(count, sizeof(PIDLIST_ABSOLUTE));
+    if (!ids) return -1;
+
+    UINT ready = 0;
+    size_t pos = 0;
+    while (pos < len && ready < count) {
+        size_t end = pos;
+        while (end < len && paths[end] != 0) end++;
+        wchar_t full[2048];
+        if (!shell_path(paths + pos, end - pos, full, 2048) ||
+            FAILED(SHParseDisplayName(full, NULL, &ids[ready], 0, NULL)) || !ids[ready]) break;
+        ready++;
+        pos = end + 1;
+    }
+
+    int32_t res = -1;
+    IShellItemArray *items = NULL;
+    IDataObject *data = NULL;
+    /* Todos o ninguno: soltar solo una parte de la seleccion pasaria desapercibido */
+    if (ready == count && SUCCEEDED(SHCreateShellItemArrayFromIDLists(count, (LPCITEMIDLIST *)ids, &items)) &&
+        SUCCEEDED(IShellItemArray_BindToHandler(items, NULL, &BHID_DATA_OBJECT, &IID_NAVAJA_DATA_OBJECT, (void **)&data))) {
+        DWORD effect = 0;
+        g_dropped_by_us = 1;
+        HRESULT hr = DoDragDrop(data, &g_drop_source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
+        /* Si se solto sobre nosotros, el aviso puede seguir en la cola */
+        MSG m;
+        while (PeekMessageW(&m, g_hwnd, WM_DROPFILES, WM_DROPFILES, PM_REMOVE)) DispatchMessageW(&m);
+        g_dropped_by_us = 0;
+        res = hr == DRAGDROP_S_DROP ? 1 : (hr == DRAGDROP_S_CANCEL ? 0 : -1);
+        /* El arrastre se trago el fin de la pulsacion: que la interfaz no crea que sigue apretada */
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(g_hwnd, &pt);
+        PostMessageW(g_hwnd, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+    }
+    if (data) IDataObject_Release(data);
+    if (items) IShellItemArray_Release(items);
+    for (UINT i = 0; i < count; i++) CoTaskMemFree((void *)ids[i]);
+    free(ids);
+    return res;
+}
+
+/* =========================================================================
+ * Iconos reales de Windows (.exe, .lnk, .msi, .url, .ico) en un hilo aparte
+ * ========================================================================= */
+
+#define ICON_PX 48
+#define ICON_BYTES (ICON_PX * ICON_PX * 4)
+#define ICON_SLOTS 64
+
+static const IID IID_NAVAJA_IMAGE_FACTORY = {0xbcc18b79, 0xba16, 0x442f, {0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b}};
+
+typedef enum { ICON_EMPTY = 0, ICON_WAITING, ICON_READY, ICON_FAILED } IconState;
+typedef struct {
+    wchar_t *path;
+    IconState state;
+    uint64_t used;
+    uint8_t rgba[ICON_BYTES];
+} IconSlot;
+
+static IconSlot *g_icons = NULL; /* ICON_SLOTS; se reserva con el primer icono pedido */
+static uint64_t g_icon_clock = 0;
+static HANDLE g_icon_wake = NULL;
+static HANDLE g_icon_thread = NULL;
+static volatile LONG g_icon_stop = 0;
+
+static int icon_extract(const wchar_t *path, uint8_t *rgba) {
+    IShellItemImageFactory *factory = NULL;
+    if (FAILED(SHCreateItemFromParsingName(path, NULL, &IID_NAVAJA_IMAGE_FACTORY, (void **)&factory)) || !factory) return 0;
+    SIZE want = { ICON_PX, ICON_PX };
+    HBITMAP bmp = NULL;
+    HRESULT hr = IShellItemImageFactory_GetImage(factory, want, SIIGBF_ICONONLY, &bmp);
+    IShellItemImageFactory_Release(factory);
+    if (FAILED(hr) || !bmp) return 0;
+
+    int ok = 0;
+    BITMAP bm;
+    HDC dc = GetDC(NULL);
+    if (dc && GetObjectW(bmp, sizeof(bm), &bm) > 0 && bm.bmWidth == ICON_PX && bm.bmHeight == ICON_PX) {
+        BITMAPINFO bi;
+        ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = ICON_PX;
+        bi.bmiHeader.biHeight = -ICON_PX;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        ok = GetDIBits(dc, bmp, 0, ICON_PX, rgba, &bi, DIB_RGB_COLORS) == ICON_PX;
+    }
+    if (dc) ReleaseDC(NULL, dc);
+    DeleteObject(bmp);
+    if (!ok) return 0;
+
+    int any_alpha = 0;
+    for (size_t i = 3; i < ICON_BYTES; i += 4) any_alpha |= rgba[i];
+    for (size_t i = 0; i < ICON_BYTES; i += 4) {
+        uint32_t a = any_alpha ? rgba[i + 3] : 255;
+        uint8_t blue = rgba[i];
+        rgba[i] = rgba[i + 2];
+        rgba[i + 2] = blue;
+        rgba[i + 3] = (uint8_t)a;
+        /* La Shell entrega el color ya multiplicado por la opacidad */
+        for (size_t c = 0; a > 0 && a < 255 && c < 3; c++) {
+            uint32_t v = (rgba[i + c] * 255u + a / 2) / a;
+            rgba[i + c] = (uint8_t)(v > 255 ? 255 : v);
+        }
+    }
+    return 1;
+}
+
+static DWORD WINAPI icon_worker(LPVOID param) {
+    (void)param;
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    static uint8_t rgba[ICON_BYTES];
+    while (!g_icon_stop) {
+        wchar_t *path = NULL;
+        EnterCriticalSection(&g_lock);
+        for (int i = 0; i < ICON_SLOTS && !path; i++) {
+            if (g_icons[i].state == ICON_WAITING) path = _wcsdup(g_icons[i].path);
+        }
+        LeaveCriticalSection(&g_lock);
+        if (path) {
+            int ok = icon_extract(path, rgba);
+            EnterCriticalSection(&g_lock);
+            for (int i = 0; i < ICON_SLOTS; i++) {
+                IconSlot *slot = &g_icons[i];
+                if (slot->state != ICON_WAITING || wcscmp(slot->path, path) != 0) continue;
+                if (ok) memcpy(slot->rgba, rgba, ICON_BYTES);
+                slot->state = ok ? ICON_READY : ICON_FAILED;
+            }
+            LeaveCriticalSection(&g_lock);
+            free(path);
+            continue;
+        }
+        if (MsgWaitForMultipleObjects(1, &g_icon_wake, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+            MSG m;
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        }
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return 0;
+}
+
+/* Icono de 48x48 en RGBA. 1 copiado en `out_rgba`, 0 en camino (volver a pedirlo), -1 no lo hay.
+ * Nunca toca un archivo que solo este en OneDrive. */
+int32_t navaja_win32_shell_icon(const uint8_t *path_utf8, size_t len, uint8_t *out_rgba, size_t cap) {
+    wchar_t full[2048];
+    if (!out_rgba || cap < ICON_BYTES || !shell_path(path_utf8, len, full, 2048)) return -1;
+    if (navaja_fs_is_cloud_only(path_utf8, len)) return -1;
+    ensure_lock();
+    if (!g_icons) {
+        g_icons = (IconSlot *)calloc(ICON_SLOTS, sizeof(IconSlot));
+        g_icon_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (g_icons && g_icon_wake) g_icon_thread = CreateThread(NULL, 0, icon_worker, NULL, 0, NULL);
+    }
+    if (!g_icon_thread) return -1;
+
+    int32_t res = 0;
+    EnterCriticalSection(&g_lock);
+    IconSlot *slot = NULL;
+    IconSlot *oldest = &g_icons[0];
+    for (int i = 0; i < ICON_SLOTS && !slot; i++) {
+        if (g_icons[i].path && wcscmp(g_icons[i].path, full) == 0) slot = &g_icons[i];
+        if (g_icons[i].used < oldest->used) oldest = &g_icons[i];
+    }
+    if (!slot) {
+        slot = oldest;
+        free(slot->path);
+        slot->path = _wcsdup(full);
+        slot->state = slot->path ? ICON_WAITING : ICON_EMPTY;
+        SetEvent(g_icon_wake);
+    }
+    slot->used = ++g_icon_clock;
+    if (slot->state == ICON_READY) {
+        memcpy(out_rgba, slot->rgba, ICON_BYTES);
+        res = 1;
+    } else if (slot->state != ICON_WAITING) {
+        res = -1;
+    }
+    LeaveCriticalSection(&g_lock);
+    return res;
+}
+
+static void icon_shutdown(void) {
+    if (!g_icon_thread) return;
+    InterlockedExchange(&g_icon_stop, 1);
+    SetEvent(g_icon_wake);
+    /* Un disco de red parado puede retener el hilo: el proceso sale igual */
+    WaitForSingleObject(g_icon_thread, 1000);
+    CloseHandle(g_icon_thread);
+    g_icon_thread = NULL;
 }

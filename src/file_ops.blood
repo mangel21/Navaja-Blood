@@ -1,0 +1,731 @@
+/// Operaciones reversibles del explorador: renombrado en lote, duplicar y deshacer.
+///
+/// Todo lo que mueve o copia pasa por `FileOps`, que nunca reemplaza un archivo existente: en
+/// Windows lo garantiza el propio sistema en la misma llamada, sin hueco entre mirar y mover.
+namespace navaja
+
+/// Lo que el explorador necesita del disco y `std.sys.Fs` no ofrece.
+pub shareable service FileOps {
+    fn list(dir: str, include_hidden: bool) -> Vec<ListedEntry> fails { std.sys.IoError }
+    /// Hora local, en milisegundos desde 1970, de un instante UTC.
+    fn local_ms(utc_ms: i64) -> i64
+    fn is_cloud_only(path: str) -> bool
+    /// Mueve o renombra; falla con `Exists` si el destino esta ocupado.
+    fn move_new(src: str, dst: str) fails { std.sys.IoError }
+    /// Copia un archivo; falla con `Exists` si el destino esta ocupado.
+    fn copy_new(src: str, dst: str) fails { std.sys.IoError }
+    fn remove_empty_dir(path: str) fails { std.sys.IoError }
+    fn drives() -> Vec<str>
+}
+
+priv fn check_win_code(code: i32, path: str) fails { std.sys.IoError } {
+    if code == 0 { return }
+    let kind: std.sys.IoKind = match code {
+        2 | 3 => .NotFound
+        5 | 32 | 33 => .Denied
+        80 | 183 => .Exists
+        145 => .NotEmpty
+        123 | 206 => .Invalid
+        _ => .Other { code }
+    }
+    fail std.sys.IoError { kind, path: path.clone() }
+}
+
+/// Windows en un solo pase, con tamano, fecha y marca de OneDrive.
+pub layer FileOps.Win32: FileOps needs { Win32FastFs, std.sys.Fs } {
+    fn list(dir: str, include_hidden: bool) -> Vec<ListedEntry> fails { std.sys.IoError } {
+        let buf = Vec.filled<u8>(65536, 0u8)
+        let used: i64 = Win32FastFs.list_dir_raw(dir, mut buf)
+        while used < -1i64 {
+            // Si la carpeta crece entre dos intentos, se vuelve a pedir con mas sitio
+            buf = Vec.filled<u8>((0i64 - used).to_u64() + 4096, 0u8)
+            used = Win32FastFs.list_dir_raw(dir, mut buf)
+        }
+        // La biblioteca estandar admite rutas largas y da el motivo del fallo
+        if used < 0i64 { return list_dir(dir, include_hidden)? }
+        let raw = decode_fast_dir_entries(buf, used.to_u64())
+        let out = Vec.with_capacity<ListedEntry>(raw.len())
+        for e in move raw {
+            if e.hidden && !include_hidden { continue }
+            let kind: std.sys.FileKind = if e.is_link { .Symlink } else if e.is_dir { .Dir } else { .File }
+            let family: Option<Kind> = if kind is .File { kind_of(e.name) } else { .None }
+            let path = std.path.join(dir, e.name)
+            out.push(ListedEntry {
+                name: move e.name,
+                path: move path,
+                kind,
+                family,
+                hidden: e.hidden,
+                size: e.size,
+                modified_ms: e.modified_ms,
+                local_ms: Win32FastFs.local_ms(e.modified_ms),
+                cloud_only: e.cloud_only,
+            })
+        }
+        out
+    }
+    fn local_ms(utc_ms: i64) -> i64 { Win32FastFs.local_ms(utc_ms) }
+    fn is_cloud_only(path: str) -> bool { Win32FastFs.is_cloud_only_raw(path) != 0 }
+    fn move_new(src: str, dst: str) fails { std.sys.IoError } {
+        check_win_code(Win32FastFs.move_new_raw(src, dst), src)?
+    }
+    fn copy_new(src: str, dst: str) fails { std.sys.IoError } {
+        check_win_code(Win32FastFs.copy_new_raw(src, dst), src)?
+    }
+    fn remove_empty_dir(path: str) fails { std.sys.IoError } {
+        check_win_code(Win32FastFs.remove_empty_dir_raw(path), path)?
+    }
+    fn drives() -> Vec<str> {
+        let mask = Win32FastFs.drive_mask()
+        let out: Vec<str> = []
+        for i in 0..26 {
+            if (mask >> i.to_u32()) & 1u32 == 0u32 { continue }
+            let root = std.bytes.Bytes.with_capacity(3)
+            root.push_byte('A' + i.to_u8())
+            root.push_str(":\\")
+            out.push(std.text.from_utf8_lossy(root.view_of()))
+        }
+        out
+    }
+}
+
+/// Aviso para un archivo que habria que descargar de OneDrive para poder leerlo.
+pub fn cloud_only_message(path: str) -> str {
+    "«${last_component(path)}» solo está en OneDrive. Descárgalo antes para no gastar datos sin querer."
+}
+
+/// Sobre `std.sys.Fs`, para las pruebas en memoria: mira y despues mueve.
+pub layer FileOps.Portable: FileOps needs { std.sys.Fs } {
+    fn list(dir: str, include_hidden: bool) -> Vec<ListedEntry> fails { std.sys.IoError } {
+        let out = list_dir(dir, include_hidden)?
+        for i in 0..out.len() {
+            let st: std.sys.Stat = try { std.sys.Fs.stat(out[i].path)? } catch { std.sys.IoError { .. } => continue }
+            out[i].size = if st.kind is .File { st.len } else { 0 }
+            out[i].modified_ms = st.modified.ns / 1_000_000i64
+            out[i].local_ms = out[i].modified_ms
+        }
+        out
+    }
+    fn local_ms(utc_ms: i64) -> i64 { utc_ms }
+    fn is_cloud_only(_path: str) -> bool { false }
+    fn move_new(src: str, dst: str) fails { std.sys.IoError } {
+        if std.sys.Fs.exists(dst)? { fail std.sys.IoError { kind: std.sys.IoKind.Exists, path: dst.clone() } }
+        std.sys.Fs.rename(src, dst)?
+    }
+    fn copy_new(src: str, dst: str) fails { std.sys.IoError } {
+        let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    }
+    fn remove_empty_dir(path: str) fails { std.sys.IoError } {
+        if !std.sys.Fs.list(path)?.is_empty() { fail std.sys.IoError { kind: std.sys.IoKind.NotEmpty, path: path.clone() } }
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn drives() -> Vec<str> { [] }
+}
+
+// ---------------------------------------------------------------------------
+// Mover un grupo entero o nada
+// ---------------------------------------------------------------------------
+
+/// Forma comun de una ruta para compararla: sin mayusculas y con un solo tipo de separador.
+pub fn path_key(path: str) -> str {
+    let low = std.text.lower(path)
+    let b: [u8] = low
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() { out.push_byte(if b[i] == '\\' { '/' } else { b[i] }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@derive(Eq, Show)
+pub struct MovePair {
+    pub src: str
+    pub dst: str
+}
+
+priv fn op_error(kind: std.sys.IoKind, path: str, dst: str) -> FileOpError {
+    if kind is .Exists { .AlreadyExists { path: dst.clone() } } else { .Io { kind, path: path.clone() } }
+}
+
+priv fn unwind_moves(journal: [MovePair]) needs { FileOps } fails { FileOpError } {
+    let i = journal.len()
+    while i > 0 {
+        i -= 1
+        try { FileOps.move_new(journal[i].dst, journal[i].src)? } catch {
+            std.sys.IoError { .. } => fail .Incomplete { path: journal[i].dst.clone() }
+        }
+    }
+}
+
+/// Un nombre temporal junto al original, que lo lleva dentro por si el equipo se apagara a medias.
+priv fn temp_beside(path: str, ix: u64) -> str {
+    let name = last_component(path)
+    std.path.join(parent_dir_of(path), if name.len() < 200 { ".navaja-tmp-${ix}-${name}" } else { ".navaja-tmp-${ix}" })
+}
+
+/// Mueve todos los pares o ninguno. Si un destino es a la vez origen de otro par (`a <-> b`), pasa
+/// primero todos a nombres temporales; si algo falla, deshace en orden inverso lo ya movido.
+pub fn move_pairs_atomic(pairs: [MovePair]) needs { FileOps } fails { FileOpError } {
+    let sources: Set<str> = Set.new()
+    for p in pairs { let _ = sources.insert(path_key(p.src)) }
+    let crossed = false
+    for p in pairs {
+        let dst = path_key(p.dst)
+        if dst != path_key(p.src) && sources.contains(dst) { crossed = true }
+        // Mover una carpeta invalidaria la ruta de lo que tambien se mueve dentro de ella
+        let dir = p.src.clone()
+        loop {
+            let up = parent_dir_of(dir)
+            if up == dir { break }
+            if sources.contains(path_key(up)) {
+                fail .InvalidName { name: last_component(p.src), reason: "tambien esta seleccionada la carpeta que lo contiene" }
+            }
+            dir = move up
+        }
+    }
+
+    let journal: Vec<MovePair> = []
+    let staged: Vec<str> = []
+    if crossed {
+        for i in 0..pairs.len() {
+            let src = pairs[i].src
+            let ix = i
+            loop {
+                let tmp = temp_beside(src, ix)
+                let kind: Option<std.sys.IoKind> = try { FileOps.move_new(src, tmp)?; .None } catch {
+                    std.sys.IoError { kind, .. } => .Some(kind)
+                }
+                match kind {
+                    .None => {
+                        journal.push(MovePair { src: src.clone(), dst: tmp.clone() })
+                        staged.push(move tmp)
+                        break
+                    }
+                    // Restos de otra tanda: probar el siguiente numero libre
+                    .Some(.Exists) if ix < 1_000_000 => ix += pairs.len()
+                    .Some(k) => {
+                        unwind_moves(journal)?
+                        fail op_error(k, src, tmp)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..pairs.len() {
+        let from = if crossed { staged[i].clone() } else { pairs[i].src.clone() }
+        let dst = pairs[i].dst
+        let kind: Option<std.sys.IoKind> = try { FileOps.move_new(from, dst)?; .None } catch {
+            std.sys.IoError { kind, .. } => .Some(kind)
+        }
+        if kind is .Some(k) {
+            unwind_moves(journal)?
+            fail op_error(k, pairs[i].src, dst)
+        }
+        journal.push(MovePair { src: move from, dst: dst.clone() })
+    }
+}
+
+/// Mueve `paths` a la carpeta `dest`, todos o ninguno, sin reemplazar nada.
+pub fn move_into(paths: [str], dest: str) -> Vec<MovePair> needs { FileOps } fails { FileOpError } {
+    let pairs = [MovePair { src: p.clone(), dst: std.path.join(dest, last_component(p)) } for p in paths]
+    move_pairs_atomic(pairs)?
+    pairs
+}
+
+// ---------------------------------------------------------------------------
+// Renombrar en lote
+// ---------------------------------------------------------------------------
+
+pub struct BatchSource {
+    pub path: str
+    pub is_dir: bool = false
+}
+
+pub struct BatchItem {
+    pub src: str
+    pub old_name: str
+    pub new_name: str
+    pub dst: str
+    /// Motivo por el que no se puede aplicar; vacio si esta bien.
+    pub error: str = ""
+}
+
+pub struct BatchPlan {
+    pub items: Vec<BatchItem> = []
+    pub changed: u64 = 0
+    pub errors: u64 = 0
+}
+
+/// `n`, `n:03`, `n+10` o `n+10:03`; `.None` si no es un contador.
+priv fn expand_counter(token: str, n: u64) -> Option<str> {
+    let b: [u8] = token
+    if b.len() == 0 || b[0] != 'n' { return .None }
+    let i: u64 = 1
+    let value = n
+    if i < b.len() && b[i] == '+' {
+        i += 1
+        let from = i
+        let add: u64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            add = add * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if i == from || i - from > 12 { return .None }
+        value += add
+    }
+    let width: u64 = 0
+    if i < b.len() && b[i] == ':' {
+        i += 1
+        let from = i
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            width = width * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if i == from || i - from > 2 || width > 12 { return .None }
+    }
+    if i != b.len() { return .None }
+    let digits = "${value}"
+    let out = std.bytes.Bytes.with_capacity(16)
+    for _ in digits.len()..(if width > digits.len() { width } else { digits.len() }) { out.push_byte('0') }
+    out.push_str(digits)
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Aplica la plantilla al elemento numero `n` (desde 1). Admite `{nombre}`, `{ext}`, `{carpeta}` y
+/// los contadores `{n}`, `{n:03}`, `{n+10}` y `{n+10:03}`. Sin `{ext}`, conserva la extension.
+pub fn expand_rename_template(template: str, source: BatchSource, n: u64) -> str fails { FileOpError } {
+    let name = last_component(source.path)
+    let (stem, suffix) = if source.is_dir { (name.clone(), "") } else { split_stem_suffix(name) }
+    let sb: [u8] = suffix
+    let ext: [u8] = if sb.len() > 0 { sb[1..sb.len()] } else { sb }
+    let b: [u8] = template
+    let out = std.bytes.Bytes.with_capacity(b.len() + name.len() + 16)
+    let saw_ext = false
+    let i: u64 = 0
+    while i < b.len() {
+        let close = i + 1
+        if b[i] == '{' {
+            while close < b.len() && b[close] != '}' { close += 1 }
+        }
+        if b[i] != '{' || close >= b.len() {
+            // Un archivo sin extension no debe acabar en el punto de `.{ext}`
+            if !(b[i] == '.' && ext.len() == 0 && template[i..b.len()].starts_with(".{ext}")) { out.push_byte(b[i]) }
+            i += 1
+            continue
+        }
+        let token = std.text.from_utf8_lossy(b[(i + 1)..close])
+        i = close + 1
+        match token {
+            "nombre" => out.push_str(stem)
+            "carpeta" => out.push_str(last_component(parent_dir_of(source.path)))
+            "ext" => {
+                out.push_bytes(ext)
+                saw_ext = true
+            }
+            _ => match expand_counter(token, n) {
+                .Some(digits) => out.push_str(digits)
+                .None => fail .InvalidName { name: "{${token}}", reason: "comodin desconocido" }
+            }
+        }
+    }
+    if !saw_ext { out.push_str(suffix) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Rutas ocupadas, en minusculas, de las carpetas donde estan los elementos del lote.
+pub fn batch_occupied(sources: [BatchSource]) -> Set<str> needs { FileOps } fails { std.sys.IoError } {
+    let dirs: Set<str> = Set.new()
+    let out: Set<str> = Set.new()
+    for s in sources {
+        let dir = parent_dir_of(s.path)
+        if !dirs.insert(dir.clone()) { continue }
+        for e in FileOps.list(dir, true)? { let _ = out.insert(path_key(e.path)) }
+    }
+    out
+}
+
+/// Calcula los nombres nuevos y marca los invalidos, los repetidos y los que ya existen.
+/// No toca el disco: `occupied` viene de `batch_occupied`.
+pub fn plan_batch_rename(sources: [BatchSource], template: str, occupied: Set<str>) -> BatchPlan {
+    let items = Vec.with_capacity<BatchItem>(sources.len())
+    let moving: Set<str> = Set.new()
+    let wanted: Map<str, u64> = Map.new()
+    for i in 0..sources.len() {
+        let path = sources[i].path
+        let old_name = last_component(path)
+        let error = ""
+        let new_name: str = try { validate_entry_name(expand_rename_template(template, sources[i], i + 1)?)? } catch {
+            FileOpError.InvalidName { name, reason } => {
+                error = "«${name}»: ${reason}"
+                old_name.clone()
+            }
+            e => {
+                error = "${e}"
+                old_name.clone()
+            }
+        }
+        let dst = if new_name == old_name { path.clone() } else { std.path.join(parent_dir_of(path), new_name) }
+        let _ = moving.insert(path_key(path))
+        let key = path_key(dst)
+        let seen = wanted.lookup(key).unwrap_or(0)
+        wanted.insert(move key, seen + 1)
+        items.push(BatchItem { src: path.clone(), old_name, new_name, dst, error })
+    }
+    let changed: u64 = 0
+    let errors: u64 = 0
+    for i in 0..items.len() {
+        let key = path_key(items[i].dst)
+        if items[i].error.is_empty() {
+            if wanted.lookup(key).unwrap_or(0) > 1 {
+                items[i].error = "dos elementos acabarian con este nombre"
+            } else if occupied.contains(key) && !moving.contains(key) {
+                items[i].error = "ya existe en la carpeta"
+            }
+        }
+        if !items[i].error.is_empty() { errors += 1 }
+        if items[i].src != items[i].dst { changed += 1 }
+    }
+    BatchPlan { items, changed, errors }
+}
+
+/// Aplica el plan entero o nada y devuelve lo renombrado, para poder deshacerlo.
+pub fn apply_batch_rename(plan: BatchPlan) -> Vec<MovePair> needs { FileOps } fails { FileOpError } {
+    for it in plan.items {
+        if !it.error.is_empty() { fail .InvalidName { name: it.new_name.clone(), reason: it.error.clone() } }
+    }
+    let pairs = [MovePair { src: it.src.clone(), dst: it.dst.clone() } for it in plan.items if it.src != it.dst]
+    move_pairs_atomic(pairs)?
+    pairs
+}
+
+// ---------------------------------------------------------------------------
+// Duplicar
+// ---------------------------------------------------------------------------
+
+pub struct CopyReport {
+    pub created: Vec<str> = []
+    pub skipped_cloud: u64 = 0
+    pub skipped_dirs: u64 = 0
+    /// Primer fallo, si lo hubo; los demas archivos se intentan igual.
+    pub error: str = ""
+}
+
+/// Copia `src` a su lado como `nombre (copia).ext`, `nombre (copia 2).ext`... La creacion exclusiva
+/// hace de reserva, como en `unique_path`, pero sin dejar antes un archivo vacio.
+priv fn duplicate_one(src: str) -> str needs { FileOps } fails { std.sys.IoError } {
+    let (stem, suffix) = split_stem_suffix(src)
+    loop (n: u64 = 1) {
+        let dst = if n == 1 { "${stem} (copia)${suffix}" } else { "${stem} (copia ${n})${suffix}" }
+        let made: bool = try { FileOps.copy_new(src, dst)?; true } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } if n < 100_000 => false
+            _ => ?
+        }
+        if made { break dst }
+        continue(n + 1)
+    }
+}
+
+/// Duplica archivos en su misma carpeta. Omite las carpetas y lo que solo esta en la nube, que
+/// copiar obligaria a descargar.
+pub fn duplicate_files(paths: [str]) -> CopyReport needs { FileOps, std.sys.Fs } {
+    let r = CopyReport {}
+    for p in paths {
+        if FileOps.is_cloud_only(p) {
+            r.skipped_cloud += 1
+            continue
+        }
+        try {
+            if std.sys.Fs.stat(p)?.kind is .Dir {
+                r.skipped_dirs += 1
+            } else {
+                r.created.push(duplicate_one(p)?)
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => if r.error.is_empty() { r.error = "${last_component(p)} (${kind})" }
+        }
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Deshacer
+// ---------------------------------------------------------------------------
+
+/// Operaciones que recuerda la pila de deshacer.
+pub const UNDO_LIMIT: u64 = 50
+
+pub enum UndoOp {
+    Rename(MovePair)
+    BatchRename(Vec<MovePair>)
+    Move(Vec<MovePair>)
+    CreateDir(str)
+}
+
+/// Lo hecho en esta sesion, de lo mas antiguo a lo mas reciente.
+pub struct UndoStack {
+    pub ops: Vec<UndoOp> = []
+}
+
+pub struct UndoReport {
+    pub label: str
+    /// Rutas recuperadas, para volver a seleccionarlas.
+    pub paths: Vec<str> = []
+}
+
+pub enum UndoError {
+    Empty
+    /// El nombre original lo ocupa ahora otro archivo. La operacion sigue en la pila.
+    Occupied { path: str }
+    /// Lo renombrado o creado ya no esta. La operacion se descarta.
+    Gone { path: str }
+    /// La carpeta creada ya tiene contenido. La operacion se descarta y la carpeta se queda.
+    NotEmpty { path: str }
+    Failed { error: FileOpError }
+}
+
+/// La misma lista sin su primer elemento.
+pub fn drop_oldest<T>(move list: Vec<T>) -> Vec<T> {
+    let out = Vec.with_capacity<T>(list.len())
+    let first = true
+    for x in move list {
+        if !first { out.push(move x) }
+        first = false
+    }
+    out
+}
+
+pub fn UndoStack.record(mut u: UndoStack, move op: UndoOp) {
+    if u.ops.len() >= UNDO_LIMIT { u.ops = drop_oldest(move u.ops) }
+    u.ops.push(move op)
+}
+
+priv fn undo_pairs(pairs: [MovePair]) -> Vec<str> needs { FileOps } fails { FileOpError } {
+    let back = [MovePair { src: p.dst.clone(), dst: p.src.clone() } for p in pairs]
+    move_pairs_atomic(back)?
+    [p.src.clone() for p in pairs]
+}
+
+/// Deshace la ultima operacion, entera o nada. Nunca reemplaza un archivo ajeno ni borra una
+/// carpeta con contenido.
+pub fn UndoStack.undo(mut u: UndoStack) -> UndoReport needs { FileOps } fails { UndoError } {
+    if u.ops.is_empty() { fail .Empty }
+    let last = u.ops.len() - 1
+    let report: UndoReport = try {
+        match u.ops[last] {
+            .Rename(p) => UndoReport { label: "«${last_component(p.dst)}» vuelve a ser «${last_component(p.src)}»", paths: undo_pairs([p.clone()])? }
+            .BatchRename(ps) => UndoReport { label: "${ps.len()} nombre(s) recuperado(s)", paths: undo_pairs(ps)? }
+            .Move(ps) => UndoReport { label: "${ps.len()} elemento(s) de vuelta en su carpeta", paths: undo_pairs(ps)? }
+            .CreateDir(dir) => {
+                try { FileOps.remove_empty_dir(dir)? } catch { std.sys.IoError { kind, path } => fail FileOpError.Io { kind, path } }
+                UndoReport { label: "Carpeta «${last_component(dir)}» retirada" }
+            }
+        }
+    } catch {
+        FileOpError.AlreadyExists { path } => fail .Occupied { path: path.clone() }
+        FileOpError.Io { kind: std.sys.IoKind.NotFound, path } => {
+            u.ops.truncate(last)
+            fail .Gone { path }
+        }
+        FileOpError.Io { kind: std.sys.IoKind.NotEmpty, path } => {
+            u.ops.truncate(last)
+            fail .NotEmpty { path }
+        }
+        e => fail .Failed { error: e }
+    }
+    u.ops.truncate(last)
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Pruebas
+// ---------------------------------------------------------------------------
+
+/// `FileOps.Portable` en la que todo lo que contiene `nube` esta solo en OneDrive.
+priv layer FileOps.Cloudy: FileOps needs { FileOps } {
+    fn list(dir: str, include_hidden: bool) -> Vec<ListedEntry> fails { std.sys.IoError } { FileOps.list(dir, include_hidden)? }
+    fn local_ms(utc_ms: i64) -> i64 { FileOps.local_ms(utc_ms) }
+    fn is_cloud_only(path: str) -> bool { path.contains("nube") }
+    fn move_new(src: str, dst: str) fails { std.sys.IoError } { FileOps.move_new(src, dst)? }
+    fn copy_new(src: str, dst: str) fails { std.sys.IoError } { FileOps.copy_new(src, dst)? }
+    fn remove_empty_dir(path: str) fails { std.sys.IoError } { FileOps.remove_empty_dir(path)? }
+    fn drives() -> Vec<str> { FileOps.drives() }
+}
+
+/// Niega el paso a cualquier destino que contenga `vetado`, para provocar un fallo a mitad.
+priv layer FileOps.Vetoed: FileOps needs { FileOps } {
+    fn list(dir: str, include_hidden: bool) -> Vec<ListedEntry> fails { std.sys.IoError } { FileOps.list(dir, include_hidden)? }
+    fn local_ms(utc_ms: i64) -> i64 { FileOps.local_ms(utc_ms) }
+    fn is_cloud_only(path: str) -> bool { FileOps.is_cloud_only(path) }
+    fn move_new(src: str, dst: str) fails { std.sys.IoError } {
+        if last_component(dst).starts_with("vetado") { fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: dst.clone() } }
+        FileOps.move_new(src, dst)?
+    }
+    fn copy_new(src: str, dst: str) fails { std.sys.IoError } { FileOps.copy_new(src, dst)? }
+    fn remove_empty_dir(path: str) fails { std.sys.IoError } { FileOps.remove_empty_dir(path)? }
+    fn drives() -> Vec<str> { FileOps.drives() }
+}
+
+priv fn sources_of(paths: [str]) -> Vec<BatchSource> { [BatchSource { path: p.clone() } for p in paths] }
+
+test "batch_rename expande nombre, ext, carpeta y contadores y conserva la extension" {
+    let foto = BatchSource { path: "C:\\Viajes\\Lisboa\\IMG_01.JPG" }
+    let cases: Vec<(str, str)> = [
+        ("{carpeta} {n:03}", "Lisboa 007.JPG"),
+        ("{nombre}_{n}.{ext}", "IMG_01_7.JPG"),
+        ("{n:02}-{nombre}", "07-IMG_01.JPG"),
+        ("{n:04}", "0007.JPG"),
+        ("{n+100}", "107.JPG"),
+        ("{n+3:03}", "010.JPG"),
+        ("año {nombre}", "año IMG_01.JPG"),
+        ("suelta { llave", "suelta { llave.JPG"),
+    ]
+    for c in cases { assert expand_rename_template(c.0, foto, 7)? == c.1 }
+    assert expand_rename_template("{nombre}.{ext}", BatchSource { path: "/a/LEEME" }, 1)? == "LEEME"
+    assert expand_rename_template("{n} {nombre}", BatchSource { path: "/a/v1.2", is_dir: true }, 1)? == "1 v1.2"
+    for bad in ["{nmbre}", "{n:}", "{n+}", "{n:3x}", "{}"] {
+        let refused = try { let _ = expand_rename_template(bad, foto, 1)?; false } catch { FileOpError.InvalidName { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "batch_rename rechaza nombres reservados, ilegales, repetidos y ocupados sin distinguir mayusculas" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/l")?
+        for name in ["a.txt", "b.txt", "OCUPADO1.txt", "Ñu 1.txt"] { std.sys.write_text("/l/${name}", name)? }
+        let src = sources_of(["/l/a.txt", "/l/b.txt"])
+        let busy = batch_occupied(src)?
+        for bad in ["CON", "com{n}", "LPT9", "a:{n}", "a/{n}", "que?{n}", "{n}\"", "igual", "{nope}{n}"] {
+            let plan = plan_batch_rename(src, bad, busy)
+            assert plan.errors == 2
+            let refused = try { let _ = apply_batch_rename(plan)?; false } catch { FileOpError.InvalidName { .. } => true, _ => ? }
+            assert refused
+        }
+        // Ocupado por archivos que no entran en el lote, tambien con otra caja
+        assert plan_batch_rename(src, "ocupado{n}", busy).errors == 1
+        assert plan_batch_rename(src, "ñU {n}", busy).errors == 1
+        assert plan_batch_rename(src, "libre {n}", busy).errors == 0
+        assert std.sys.Fs.read_text("/l/a.txt")? == "a.txt" && std.sys.Fs.read_text("/l/b.txt")? == "b.txt"
+    }
+}
+
+test "batch_rename intercambia nombres en dos fases y Deshacer los devuelve" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/c")?
+        for name in ["1.txt", "2.txt", "3.txt"] { std.sys.write_text("/c/${name}", "era ${name}")? }
+        // El contador corre los tres nombres: 2 -> 1, 3 -> 2 y 1 -> 3
+        let src = sources_of(["/c/2.txt", "/c/3.txt", "/c/1.txt"])
+        let plan = plan_batch_rename(src, "{n}", batch_occupied(src)?)
+        assert plan.errors == 0 && plan.changed == 3
+        let done = apply_batch_rename(plan)?
+        assert std.sys.Fs.read_text("/c/1.txt")? == "era 2.txt"
+        assert std.sys.Fs.read_text("/c/2.txt")? == "era 3.txt"
+        assert std.sys.Fs.read_text("/c/3.txt")? == "era 1.txt"
+
+        let swap = [MovePair { src: "/c/1.txt", dst: "/c/2.txt" }, MovePair { src: "/c/2.txt", dst: "/c/1.txt" }]
+        move_pairs_atomic(swap)?
+        assert std.sys.Fs.read_text("/c/1.txt")? == "era 3.txt" && std.sys.Fs.read_text("/c/2.txt")? == "era 2.txt"
+
+        let undo = UndoStack {}
+        undo.record(.BatchRename(move done))
+        undo.record(.BatchRename([swap[0].clone(), swap[1].clone()]))
+        let _ = undo.undo()?
+        let _ = undo.undo()?
+        for name in ["1.txt", "2.txt", "3.txt"] { assert std.sys.Fs.read_text("/c/${name}")? == "era ${name}" }
+        assert std.sys.Fs.list("/c")?.len() == 3
+    }
+}
+
+test "batch_rename revierte lo ya movido si falla a mitad, tambien en dos fases" {
+    provide { std.sys.MemFs, FileOps.Portable, FileOps.Vetoed } {
+        std.sys.Fs.make_dir_all("/r")?
+        for name in ["a.txt", "b.txt", "c.txt"] { std.sys.write_text("/r/${name}", name)? }
+        for pairs in [
+            [MovePair { src: "/r/a.txt", dst: "/r/x.txt" }, MovePair { src: "/r/b.txt", dst: "/r/vetado.txt" }],
+            [MovePair { src: "/r/a.txt", dst: "/r/b.txt" }, MovePair { src: "/r/b.txt", dst: "/r/vetado.txt" }],
+        ] {
+            let denied = try { move_pairs_atomic(pairs)?; false } catch { FileOpError.Io { .. } => true, _ => ? }
+            assert denied
+            assert std.sys.Fs.list("/r")?.len() == 3
+            for name in ["a.txt", "b.txt", "c.txt"] { assert std.sys.Fs.read_text("/r/${name}")? == name }
+        }
+        let nested = try { move_pairs_atomic([MovePair { src: "/r", dst: "/s" }, MovePair { src: "/r/a.txt", dst: "/r/z.txt" }])?; false } catch {
+            FileOpError.InvalidName { .. } => true
+            _ => ?
+        }
+        assert nested && std.sys.Fs.exists("/r/a.txt")?
+    }
+}
+
+test "duplicate_files numera las copias y omite carpetas y archivos solo en la nube" {
+    provide { std.sys.MemFs, FileOps.Portable, FileOps.Cloudy } {
+        std.sys.Fs.make_dir_all("/d/sub")?
+        std.sys.write_text("/d/foto.jpg", "foto")?
+        std.sys.write_text("/d/LEEME", "sin extension")?
+        std.sys.write_text("/d/nube.jpg", "no descargar")?
+        let r = duplicate_files(["/d/foto.jpg", "/d/LEEME", "/d/nube.jpg", "/d/sub", "/d/falta.txt"])
+        assert r.created == ["/d/foto (copia).jpg", "/d/LEEME (copia)"]
+        assert r.skipped_cloud == 1 && r.skipped_dirs == 1 && r.error.starts_with("falta.txt")
+        assert duplicate_files(["/d/foto.jpg"]).created == ["/d/foto (copia 2).jpg"]
+        assert std.sys.Fs.read_text("/d/foto (copia 2).jpg")? == "foto" && std.sys.Fs.read_text("/d/foto.jpg")? == "foto"
+        assert !std.sys.Fs.exists("/d/nube (copia).jpg")?
+    }
+}
+
+test "UndoStack nunca pisa archivos ajenos ni borra carpetas con contenido" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/u/otra")?
+        std.sys.write_text("/u/viejo.txt", "mio")?
+        let undo = UndoStack {}
+        assert (try { let _ = undo.undo()?; false } catch { UndoError.Empty => true, _ => ? })
+
+        undo.record(.Rename(MovePair { src: "/u/viejo.txt", dst: rename_entry("/u/viejo.txt", "nuevo.txt")? }))
+        // Alguien crea otro archivo con el nombre antiguo
+        std.sys.write_text("/u/viejo.txt", "ajeno")?
+        assert (try { let _ = undo.undo()?; false } catch { UndoError.Occupied { path } => path == "/u/viejo.txt", _ => ? })
+        assert std.sys.Fs.read_text("/u/viejo.txt")? == "ajeno" && std.sys.Fs.read_text("/u/nuevo.txt")? == "mio"
+        // Al quitarlo de en medio, se puede deshacer
+        std.sys.Fs.remove("/u/viejo.txt")?
+        assert undo.undo()?.paths == ["/u/viejo.txt"]
+        assert std.sys.Fs.read_text("/u/viejo.txt")? == "mio" && undo.ops.is_empty()
+
+        let moved = move_into(["/u/viejo.txt"], "/u/otra")?
+        assert std.sys.Fs.exists("/u/otra/viejo.txt")?
+        undo.record(.Move(move moved))
+        let _ = undo.undo()?
+        assert std.sys.Fs.read_text("/u/viejo.txt")? == "mio"
+
+        undo.record(.CreateDir(create_dir("/u", "vacia")?))
+        let _ = undo.undo()?
+        assert !std.sys.Fs.exists("/u/vacia")?
+        undo.record(.CreateDir(create_dir("/u", "llena")?))
+        std.sys.write_text("/u/llena/dentro.txt", "x")?
+        assert (try { let _ = undo.undo()?; false } catch { UndoError.NotEmpty { .. } => true, _ => ? })
+        assert std.sys.Fs.exists("/u/llena/dentro.txt")? && undo.ops.is_empty()
+
+        undo.record(.Rename(MovePair { src: "/u/a", dst: "/u/ya-no-esta" }))
+        assert (try { let _ = undo.undo()?; false } catch { UndoError.Gone { .. } => true, _ => ? })
+        for i in 0..60 { undo.record(.CreateDir("/u/${i}")) }
+        assert undo.ops.len() == UNDO_LIMIT && undo.ops[0] is .CreateDir("/u/10")
+    }
+}
+
+test "no lee de OneDrive sin permiso: convertir, ZIP y PDF lo rechazan" {
+    provide { std.sys.MemFs, FileOps.Portable, FileOps.Cloudy, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/n/dentro")?
+        std.sys.write_text("/n/dentro/nube.csv", "a,b\n1,2\n")?
+        std.sys.write_text("/n/local.csv", "a,b\n1,2\n")?
+
+        let done = convert_mixed_par(["/n/dentro/nube.csv", "/n/local.csv"], ConvertOptions { target: "json" })?
+        assert !done[0].ok && done[0].error.contains("OneDrive") && done[1].ok
+        let photo = convert_one("/n/nube.jpg", ConvertOptions { target: "png" })
+        assert !photo.ok && photo.error.contains("OneDrive")
+
+        let zip_refused = try { let _ = zip_create(["/n/dentro"], "/n/todo.zip", false)?; false } catch { ConvertError.CloudOnly { .. } => true, _ => ? }
+        assert zip_refused && !std.sys.Fs.exists("/n/todo.zip")?
+        let pdf_refused = try { let _ = pdf_info("/n/nube.pdf")?; false } catch { PdfEngineError.CloudOnly { .. } => true, _ => ? }
+        assert pdf_refused
+    }
+}
+
+test "path_key iguala mayusculas y separadores" {
+    assert path_key("C:/Fotos\\AÑO.jpg") == path_key("c:\\fotos/año.JPG")
+    assert path_key("/a/b") != path_key("/a/c")
+}
