@@ -3087,6 +3087,25 @@ priv fn drain_win32_drops() -> Vec<str> needs { Win32Bridge } {
     out
 }
 
+/// Decide si una ruta recibida por IPC abre carpeta en Archivos o archivo en el visor.
+priv fn open_ipc_path_state(mut s: State, ipc_path: str) -> bool needs { navaja.FileOps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    s.overlay = .None
+    let is_dir = try { std.sys.Fs.stat(ipc_path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if is_dir {
+        s.initial_dir_loaded = true
+        if s.tabs.is_empty() { s.tabs.push(FolderTab {}) }
+        let t = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
+        s.view = VIEW_FILES
+        s.viewer_only = false
+        s.tabs[t].search_mode = false
+        s.tabs[t].pending_deep_search = false
+        let _ = load_dir_in_tab(mut s, t, ipc_path)
+        return false
+    }
+    s.view = VIEW_VIEWER
+    true
+}
+
 priv fn poll_ipc_open_path() -> Option<str> needs { Win32Bridge } {
     let buf: [u8; 2048] = [0u8; 2048]
     let n = Win32Bridge.pop_ipc_open(mut buf)
@@ -3630,18 +3649,21 @@ pub fn main() -> u8 {
                     let _ = Win32Bridge.restore_from_tray()
                     hidden = false
                     if !ipc_path.is_empty() {
-                        s.view = VIEW_VIEWER
-                        s.overlay = .None
-                        load_viewer_media_live(mut s, mut sh, ipc_path)
-                        w.invalidate()
-                        dirty = true
-                        if !s.viewer.is_video {
-                            let ki = w.step_host_with(s, mut sh, draw)
-                            let _ = sh.present(mut w, ki, true)
-                            if !s.viewer.image_id.is_none() {
-                                mark_timing_live("foto visible")
-                                mark_timing_live("se ve ${s.viewer.name}")
+                        if open_ipc_path_state(mut s, ipc_path.clone()) {
+                            load_viewer_media_live(mut s, mut sh, ipc_path)
+                            w.invalidate()
+                            dirty = true
+                            if !s.viewer.is_video {
+                                let ki = w.step_host_with(s, mut sh, draw)
+                                let _ = sh.present(mut w, ki, true)
+                                if !s.viewer.image_id.is_none() {
+                                    mark_timing_live("foto visible")
+                                    mark_timing_live("se ve ${s.viewer.name}")
+                                }
                             }
+                        } else {
+                            w.invalidate()
+                            dirty = true
                         }
                     } else {
                         w.invalidate()

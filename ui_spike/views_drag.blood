@@ -413,6 +413,8 @@ priv fn read_pointer(ev: [ui.engine.HostEvent]) -> Pointer {
         if e.kind != ui.engine.EV_MOVE && e.kind != ui.engine.EV_UP { continue }
         // (-1, -1) no es un sitio: es el aviso de Windows de que el raton salio sin captura
         if e.kind == ui.engine.EV_MOVE && e.a == -16 && e.b == -16 { continue }
+        // Un movimiento posterior al soltar en la misma tanda no puede cambiar donde cayo el archivo
+        if e.kind == ui.engine.EV_MOVE && out.up { continue }
         out.x = e.a.to_f32() / 16.0
         out.y = e.b.to_f32() / 16.0
         out.moved = true

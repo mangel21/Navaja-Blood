@@ -1965,3 +1965,32 @@ test "textos: cantidades concordadas y acciones con el nombre de lo que tocan" {
         assert s.toast == "1 archivo soltado"
     }
 }
+
+test "arrastre: un EV_MOVE posterior a EV_UP en la misma tanda no cambia la carpeta destino" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        let (s, w) = drag_scene()?
+        grab_row(mut w, mut s, 2u64, 0u64)
+        let y0 = row_y(w, 0u64)
+        let y1 = row_y(w, 1u64)
+        let batch = [
+            ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: 8320i32, b: (y0 * 16.0).to_i32(), t_ns: 0u64 },
+            ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 8320i32, b: (y1 * 16.0).to_i32(), t_ns: 0u64 },
+        ]
+        assert pass_time(mut w, mut s, batch, 120u64 * MS)
+        assert s.drag is .None
+        assert std.sys.Fs.exists("/d/destino/a.txt")?
+        assert !std.sys.Fs.exists("/d/vacia/a.txt")?
+    }
+}
+
+test "instancia residente: IPC distingue carpetas (Archivos) y archivos (Visor)" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/fotos/viaje")?
+        std.sys.write_text("/fotos/viaje/a.jpg", "x")?
+        let s = State { view: VIEW_VIEWER, viewer_only: true, tabs: [FolderTab {}] }
+        assert !open_ipc_path_state(mut s, "/fotos/viaje")
+        assert s.view == VIEW_FILES && !s.viewer_only && s.tabs[0].dir == "/fotos/viaje"
+        assert open_ipc_path_state(mut s, "/fotos/viaje/a.jpg")
+        assert s.view == VIEW_VIEWER
+    }
+}
