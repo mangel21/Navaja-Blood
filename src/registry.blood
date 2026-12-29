@@ -56,7 +56,7 @@ pub fn Kind.extensions(k: Kind) -> str {
     match k {
         .Video => "mp4, mov, mkv, avi, webm, m4v, wmv, flv, mpg, mpeg, 3gp, 3g2, ts, mts, m2ts, vob, ogv, asf"
         .Audio => "mp3, wav, flac, aac, m4a, ogg, opus, wma, aiff, aif, alac, oga, m4b, weba, mka"
-        .Image => "jpg, jpeg, jfif, png, webp, avif, heic, heif, bmp, tif, tiff, gif, ico, svg, psd, tga, jpe, apng, jp2, j2k"
+        .Image => "jpg, jpeg, jfif, png, webp, avif, heic, heif, bmp, tif, tiff, gif, ico, svg, psd, tga, jpe, apng, jp2, j2k, qoi"
         .Pdf => "pdf"
         .Document => "docx, doc, odt, rtf, md, markdown, html, htm, txt, epub, pptx, tex"
         .Data => "csv, tsv, xlsx, xls, ods, json, jsonl, xml"
@@ -117,7 +117,7 @@ priv fn kind_of_lower_ext(ext: view str) -> Option<Kind> {
         "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "opus" | "wma" | "aiff" | "aif"
             | "alac" | "oga" | "m4b" | "weba" | "mka" => .Some(.Audio)
         "jpg" | "jpeg" | "jfif" | "png" | "webp" | "avif" | "heic" | "heif" | "bmp" | "tif"
-            | "tiff" | "gif" | "ico" | "svg" | "psd" | "tga" | "jpe" | "apng" | "jp2" | "j2k" => .Some(.Image)
+            | "tiff" | "gif" | "ico" | "svg" | "psd" | "tga" | "jpe" | "apng" | "jp2" | "j2k" | "qoi" => .Some(.Image)
         "pdf" => .Some(.Pdf)
         "docx" | "doc" | "odt" | "rtf" | "md" | "markdown" | "html" | "htm" | "txt" | "epub"
             | "pptx" | "tex" => .Some(.Document)

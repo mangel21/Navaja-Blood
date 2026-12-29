@@ -1,8 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define NAVAJA_CLOUD_ONLY (0x00001000u | 0x00040000u | 0x00400000u)
@@ -210,6 +213,78 @@ int64_t navaja_fs_local_ms(int64_t utc_ms) {
     return filetime_to_unix_ms(out);
 }
 
+/* SHFileOperationW no admite el prefijo largo y exige doble NUL. Solo se
+ * permiten archivos en volumenes fijos, sin comodines, ADS ni enlaces. */
+int32_t navaja_fs_trash_path(const uint8_t *path, size_t len, int32_t simulate) {
+    wchar_t *full = navaja_fs_extended_path(path, len);
+    if (!full) return ERROR_INVALID_NAME;
+    wchar_t from[MAX_PATH + 1] = {0};
+    size_t n = wcslen(full);
+    if (n < 8 || n - 4 >= MAX_PATH || wcsncmp(full, L"\\\\?\\", 4) ||
+        full[5] != L':' || full[6] != L'\\' || wcspbrk(full + 7, L"*?:") ||
+        full[n-1] == L'.' || full[n-1] == L' ') {
+        free(full);
+        return ERROR_INVALID_NAME;
+    }
+    wcscpy_s(from, MAX_PATH + 1, full + 4);
+    free(full);
+    wchar_t root[MAX_PATH];
+    if (!GetVolumePathNameW(from, root, MAX_PATH)) return (int32_t)GetLastError();
+    if (GetDriveTypeW(root) != DRIVE_FIXED) return ERROR_NOT_SUPPORTED;
+    WIN32_FIND_DATAW data;
+    HANDLE h = FindFirstFileW(from, &data);
+    if (h == INVALID_HANDLE_VALUE) return (int32_t)GetLastError();
+    FindClose(h);
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+         IsReparseTagNameSurrogate(data.dwReserved0))) return ERROR_ACCESS_DENIED;
+    if (simulate) return 0;
+    SHFILEOPSTRUCTW op = {0};
+    op.wFunc = FO_DELETE;
+    op.pFrom = from;
+    op.fFlags = FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+    int result = SHFileOperationW(&op);
+    return op.fAnyOperationsAborted ? ERROR_CANCELLED : result;
+}
+
+/* Solo se publica la copia completa, con un rename exclusivo en destino.
+ * No hay una transaccion entre volumenes: si falla el borrado se intenta
+ * retirar la copia y el original sigue intacto. */
+static DWORD move_across_volumes(const wchar_t *from, const wchar_t *to) {
+    WIN32_FIND_DATAW src;
+    HANDLE find = FindFirstFileW(from, &src);
+    if (find == INVALID_HANDLE_VALUE) return GetLastError();
+    FindClose(find);
+    if ((src.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | NAVAJA_CLOUD_ONLY)) ||
+        ((src.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+         IsReparseTagNameSurrogate(src.dwReserved0))) return ERROR_NOT_SUPPORTED;
+    const wchar_t *leaf = wcsrchr(to, L'\\');
+    if (!leaf || !leaf[1]) return ERROR_INVALID_NAME;
+    size_t prefix = (size_t)(leaf + 1 - to);
+    wchar_t *tmp = malloc((prefix + 64) * sizeof(*tmp));
+    if (!tmp) return ERROR_OUTOFMEMORY;
+    memcpy(tmp, to, prefix * sizeof(*tmp));
+    swprintf_s(tmp + prefix, 64, L".navaja-%lu-%lu-%llu.tmp",
+               GetCurrentProcessId(), GetCurrentThreadId(), GetTickCount64());
+    DWORD err = 0;
+    WIN32_FILE_ATTRIBUTE_DATA copy;
+    if (!CopyFileW(from, tmp, TRUE)) {
+        err = GetLastError();
+    } else {
+        if (!GetFileAttributesExW(tmp, GetFileExInfoStandard, &copy)) err = GetLastError();
+        else if (src.nFileSizeHigh != copy.nFileSizeHigh || src.nFileSizeLow != copy.nFileSizeLow)
+            err = ERROR_WRITE_FAULT;
+        else if (!MoveFileExW(tmp, to, 0)) err = GetLastError();
+        if (err) DeleteFileW(tmp);
+        else if (!DeleteFileW(from)) {
+            err = GetLastError();
+            DeleteFileW(to);
+        }
+    }
+    free(tmp);
+    return err;
+}
+
 typedef enum { PAIR_MOVE, PAIR_COPY } PairOp;
 
 static int32_t run_pair(PairOp op, const uint8_t *src, size_t src_len, const uint8_t *dst, size_t dst_len) {
@@ -221,6 +296,8 @@ static int32_t run_pair(PairOp op, const uint8_t *src, size_t src_len, const uin
             ? MoveFileExW(from, to, 0)
             : CopyFileExW(from, to, NULL, NULL, NULL, COPY_FILE_FAIL_IF_EXISTS);
         err = ok ? 0 : (int32_t)GetLastError();
+        if (op == PAIR_MOVE && err == ERROR_NOT_SAME_DEVICE)
+            err = (int32_t)move_across_volumes(from, to);
     }
     free(from);
     free(to);
@@ -248,3 +325,34 @@ int32_t navaja_fs_remove_empty_dir(const uint8_t *path, size_t len) {
 uint32_t navaja_fs_drive_mask(void) {
     return GetLogicalDrives();
 }
+
+#ifdef NAVAJA_TEST_CROSS_VOLUME
+/* Prueba el fallback con E/S real incluso en CI con una sola unidad.
+ * Ejecutar en una carpeta de pruebas, con -DNAVAJA_TEST_CROSS_VOLUME. */
+#include <assert.h>
+int main(void) {
+    wchar_t src[MAX_PATH], dst[MAX_PATH];
+    assert(GetTempFileNameW(L".", L"nvs", 0, src));
+    assert(GetTempFileNameW(L".", L"nvd", 0, dst));
+    HANDLE file = CreateFileW(src, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    assert(file != INVALID_HANDLE_VALUE);
+    DWORD written;
+    assert(WriteFile(file, "abc", 3, &written, NULL) && written == 3);
+    CloseHandle(file);
+    DWORD err = move_across_volumes(src, dst);
+    assert(err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS);
+    WIN32_FILE_ATTRIBUTE_DATA attrs;
+    assert(GetFileAttributesExW(dst, GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow == 0);
+    assert(DeleteFileW(dst));
+    file = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    assert(file != INVALID_HANDLE_VALUE);
+    assert(move_across_volumes(src, dst) != ERROR_SUCCESS);
+    CloseHandle(file);
+    assert(GetFileAttributesW(dst) == INVALID_FILE_ATTRIBUTES);
+    assert(move_across_volumes(src, dst) == ERROR_SUCCESS);
+    assert(GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES);
+    assert(GetFileAttributesExW(dst, GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow == 3);
+    assert(DeleteFileW(dst));
+    return 0;
+}
+#endif

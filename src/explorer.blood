@@ -361,45 +361,22 @@ pub fn parent_dir_of(path: str) -> str {
     path.clone()
 }
 
-priv fn search_subtree_leaf(start: str, q: CompiledQuery, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs } {
-    let results: Vec<ListedEntry> = []
-    let stack: Vec<str> = [start.clone()]
-    while stack.len() > 0 && results.len() < limit {
-        let cur = stack.pop() catch { NotFound {} => break }
-        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
-            std.sys.IoError { .. } => continue
-        }
-        for e in move entries {
-            let hidden = entry_is_hidden(e)
-            if !include_hidden && hidden { continue }
-            let is_dir = e.kind is .Dir
-            let matched = results.len() < limit && matches_compiled(q, e.name)
-            if is_dir && !is_skipped_dir(e.name) {
-                let full = std.path.join(cur, e.name)
-                if matched {
-                    results.push(ListedEntry {
-                        name: move e.name,
-                        path: full.clone(),
-                        kind: e.kind,
-                        family: .None,
-                        hidden,
-                    })
-                }
-                stack.push(move full)
-            } else if matched {
-                let full = std.path.join(cur, e.name)
-                let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
-                results.push(ListedEntry {
-                    name: move e.name,
-                    path: move full,
-                    kind: e.kind,
-                    family,
-                    hidden,
-                })
-            }
-        }
-    }
-    results
+pub struct SearchFilters {
+    pub include_hidden: bool = false
+    pub local_only: bool = false
+    pub extensions: Vec<str> = []
+    pub min_bytes: u64 = 0
+    pub max_bytes: u64 = 18_446_744_073_709_551_615u64
+}
+
+priv fn matches_filters(e: ListedEntry, filters: SearchFilters) -> bool {
+    if filters.local_only && e.cloud_only { return false }
+    if e.size < filters.min_bytes || e.size > filters.max_bytes { return false }
+    if filters.extensions.is_empty() { return true }
+    if !(e.kind is .File) { return false }
+    let ext = ext_of(e.name)
+    for wanted in filters.extensions { if wanted == ext { return true } }
+    false
 }
 
 priv struct LevelChunk {
@@ -407,84 +384,52 @@ priv struct LevelChunk {
     subdirs: Vec<str>
 }
 
-priv fn expand_one_level(dir: str, q: CompiledQuery, include_hidden: bool, limit: u64) -> LevelChunk needs { std.sys.Fs } {
+/// Filtra durante el recorrido, antes de consumir el cupo de cada rama.
+priv fn search_level(dir: str, q: CompiledQuery, filters: SearchFilters, limit: u64) -> LevelChunk needs { FileOps } fails { std.sys.IoError } {
     let hits: Vec<ListedEntry> = []
     let subdirs: Vec<str> = []
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
-        std.sys.IoError { .. } => return LevelChunk { hits, subdirs }
-    }
+    let entries = FileOps.list(dir, filters.include_hidden)?
     for e in move entries {
-        let hidden = entry_is_hidden(e)
-        if !include_hidden && hidden { continue }
-        let is_dir = e.kind is .Dir
-        let matched = hits.len() < limit && matches_compiled(q, e.name)
-        if is_dir && !is_skipped_dir(e.name) {
-            let full = std.path.join(dir, e.name)
-            if matched {
-                hits.push(ListedEntry {
-                    name: move e.name,
-                    path: full.clone(),
-                    kind: e.kind,
-                    family: .None,
-                    hidden,
-                })
-            }
-            subdirs.push(move full)
-        } else if matched {
-            let full = std.path.join(dir, e.name)
-            let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
-            hits.push(ListedEntry {
-                name: move e.name,
-                path: move full,
-                kind: e.kind,
-                family,
-                hidden,
-            })
+        if filters.local_only && e.cloud_only { continue }
+        if e.kind is .Dir && !is_skipped_dir(e.name) { subdirs.push(e.path.clone()) }
+        if matches_filters(e, filters) && matches_compiled(q, e.name) {
+            hits.push(move e)
+            if hits.len() >= limit { break }
         }
     }
     LevelChunk { hits, subdirs }
 }
 
-/// Busca entradas en `root` y sus subcarpetas en paralelo con work-stealing dinamico
-/// (`std.tasks.par_map_dynamic`), sin barrera intermedia cuando hay >= 4 subcarpetas raiz
-/// y moviendo resultados sin clonar.
-pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let results: Vec<ListedEntry> = []
-    if limit == 0 { return results }
-
-    let q = compile_query(query)
-    let first = std.sys.Fs.list(root)?
-    let frontier: Vec<str> = []
-    for e in move first {
-        let hidden = entry_is_hidden(e)
-        if !include_hidden && hidden { continue }
-        let is_dir = e.kind is .Dir
-        let matched = results.len() < limit && matches_compiled(q, e.name)
-        if is_dir && !is_skipped_dir(e.name) {
-            let full = std.path.join(root, e.name)
-            if matched {
-                results.push(ListedEntry {
-                    name: move e.name,
-                    path: full.clone(),
-                    kind: e.kind,
-                    family: .None,
-                    hidden,
-                })
-            }
-            frontier.push(move full)
-        } else if matched {
-            let full = std.path.join(root, e.name)
-            let family: Option<Kind> = if e.kind is .File { kind_of(e.name) } else { .None }
-            results.push(ListedEntry {
-                name: move e.name,
-                path: move full,
-                kind: e.kind,
-                family,
-                hidden,
-            })
-        }
+priv fn expand_one_level(dir: str, q: CompiledQuery, filters: SearchFilters, limit: u64) -> LevelChunk needs { FileOps } {
+    try { search_level(dir, q, filters, limit)? } catch {
+        std.sys.IoError { .. } => LevelChunk { hits: [], subdirs: [] }
     }
+}
 
+priv fn search_subtree_leaf(start: str, q: CompiledQuery, filters: SearchFilters, limit: u64) -> Vec<ListedEntry> needs { FileOps } {
+    let results: Vec<ListedEntry> = []
+    let stack: Vec<str> = [start.clone()]
+    while stack.len() > 0 && results.len() < limit {
+        let cur = stack.pop() catch { NotFound {} => break }
+        let chunk = expand_one_level(cur, q, filters, limit - results.len())
+        for e in move chunk.hits { results.push(move e) }
+        for d in move chunk.subdirs { stack.push(move d) }
+    }
+    results
+}
+
+pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -> Vec<ListedEntry> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { FileOps.Portable } {
+        search_filtered(root, query, SearchFilters { include_hidden }, limit)?
+    }
+}
+
+pub fn search_filtered(root: str, query: str, filters: SearchFilters, limit: u64) -> Vec<ListedEntry> needs { FileOps, std.tasks.Tasks } fails { std.sys.IoError } {
+    if limit == 0 { return [] }
+    let q = compile_query(query)
+    let first = search_level(root, q, filters, limit)?
+    let results = move first.hits
+    let frontier = move first.subdirs
     if frontier.is_empty() || results.len() >= limit {
         return results
     }
@@ -493,7 +438,7 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
     if frontier.len() < 16 {
         let rem1 = limit - results.len()
         let wave1: Vec<LevelChunk> = std.tasks.par_map_dynamic(frontier, 1, { sub: str =>
-            expand_one_level(sub, q, include_hidden, rem1)
+            expand_one_level(sub, q, filters, rem1)
         })
         for chunk in move wave1 {
             for item in move chunk.hits {
@@ -515,7 +460,7 @@ pub fn search_dir_par(root: str, query: str, include_hidden: bool, limit: u64) -
     let rem = limit - results.len()
     let tile: u64 = if work_dirs.len() >= 64 { 4 } else { 1 }
     let chunks: Vec<Vec<ListedEntry>> = std.tasks.par_map_dynamic(work_dirs, tile, { sub: str =>
-        search_subtree_leaf(sub, q, include_hidden, rem)
+        search_subtree_leaf(sub, q, filters, rem)
     })
     for chunk in move chunks {
         for item in move chunk {
@@ -909,4 +854,16 @@ test "grupos por fecha: hoy, ayer, esta semana desde el lunes, este mes y anteri
     for c in cases { assert date_group(now - c.0 * DAY_MS, now) == c.1 }
     assert date_group(now + DAY_MS, now) == 0
     assert format_date(951_782_400_000i64) == "29/02/2000 00:00" && format_date(0i64) == ""
+}
+
+test "buscar filtra antes del limite y sigue recorriendo subcarpetas" {
+    provide { std.sys.MemFs, FileOps.Portable, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/d/sub")?
+        std.sys.write_text("/d/a.pdf", "x")?
+        std.sys.write_text("/d/b.txt", "abc")?
+        std.sys.write_text("/d/sub/c.PDF", "abc")?
+        let filters = SearchFilters { extensions: ["pdf"], min_bytes: 3, max_bytes: 3, local_only: true }
+        let hits = search_filtered("/d", "*", filters, 1)?
+        assert hits.len() == 1 && hits[0].name == "c.PDF" && hits[0].size == 3
+    }
 }

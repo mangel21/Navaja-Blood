@@ -9,26 +9,34 @@ Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para el diseño completo, [CHANGELOG
 ## Empezar a usar en 1 minuto (sin instalar Python, Node, WebView2 ni programas externos)
 
 1. **Opción más rápida (portable):** descarga `Navaja-Blood-win64-portable.zip` desde [Releases](https://github.com/mangel21/Navaja-Blood/releases), descomprímelo donde quieras y abre `navaja-blood-ui.exe`.
-2. **Instalar en tu cuenta de Windows (sin permisos de administrador):**
-   ```powershell
-   pwsh -File scripts\instalar.ps1 -Escritorio -MenuContextual -InicioRapido
-   ```
-   - Instala `navaja-blood.exe` y `navaja-blood-ui.exe` en `%LOCALAPPDATA%\Programs\Navaja-Blood`, añade la CLI al `PATH` del usuario, crea accesos directos, registra «Abrir con Navaja (Blood)» en el menú contextual y (opcionalmente) activa `--precargar` en bandeja.
-   - Usa `-SoloCarpeta -Destino <ruta>` para una copia portátil sin tocar el `PATH` ni el Menú Inicio, o `-Desinstalar` para retirarlo limpiamente.
+2. **Instalar en tu cuenta de Windows (sin permisos de administrador ni `pwsh`):**
+   - Doble clic en `scripts\instalar.cmd`, o desde consola normal:
+     ```powershell
+     scripts\instalar.cmd -Escritorio -MenuContextual -InicioRapido
+     ```
+   - Funciona con el **Windows PowerShell 5.1** de serie (y con PowerShell 7). Instala `navaja-blood.exe` y `navaja-blood-ui.exe` en `%LOCALAPPDATA%\Programs\Navaja-Blood`, añade la CLI al `PATH` del usuario, crea accesos directos, registra «Abrir con Navaja (Blood)» en el menú contextual y (opcionalmente) activa `--precargar` en bandeja.
+   - Usa `-SoloCarpeta -Destino <ruta>` para una copia portátil, `-Idioma en` para inglés, o `-Desinstalar` para retirarlo limpiamente.
 
 ### Qué funciona 100 % sin dependencias externas (solo Windows 10/11)
 
-| Función | Navaja-Blood v1.0 |
+| Función | Navaja-Blood v1.1 |
 |---|---|
-| Explorador Win32 `FindFirstFileExW`, pestañas, búsqueda paralela, `Ctrl+P`, `F1`, `F2` lote atómico, `Ctrl+Z`, `Ctrl+D`, `DoDragDrop`, iconos del Shell | 100 % nativo GPU D3D12 |
+| Explorador Win32 `FindFirstFileExW`, pestañas, búsqueda paralela con filtros, `Ctrl+P`, `F1`, `F2` lote atómico, `Ctrl+Z`, `Ctrl+D` no bloqueante, mover entre unidades, `DoDragDrop`, iconos del Shell | 100 % nativo GPU D3D12 |
 | Visor de fotos nivel Zeiger (EXIF puro en Blood, zoom, rotación `R`, vecinos sin descargar OneDrive `CLOUD_ONLY`, Papelera) | 100 % nativo GPU D3D12 |
 | Reproductor de audio (MP3/WAV/M4A/AAC/FLAC/WMA, forma de onda, cola de carpeta, pausa/seek) | 100 % nativo (MF + WASAPI, cero `ffplay`) |
 | Reproductor de vídeo H.264 en NV12 + audio sincronizado + *seek* | 100 % nativo (MF + WASAPI + D3D12) |
 | Lector y editor de PDF (renderizado nítido hasta 16 Mpx, claro/oscuro `T`, zoom, unir/extraer) | 100 % nativo (`Windows.Data.Pdf` + `pkg/pdf`) |
-| Conversión de imágenes en lote paralelo | 100 % nativo (`pkg/image`, 6 formatos) |
+| Conversión y edición de imágenes en lote (6 formatos + giro 90/180/270°, volteo y recorte, ejecución no bloqueante en UI con Cancelar) | 100 % nativo (`pkg/image`) |
 | Conversión de datos y documentos (`CSV ⇄ JSON ⇄ TSV ⇄ Markdown ⇄ HTML`) y `ZIP` (anti *zip-slip*) | 100 % nativo (`convert_engine.blood`, cero FFI) |
-| CLI para agentes de IA (`mapa`, `duplicados` BLAKE3, `mover --simular`, `datos`, `doc`, `zip`, `--json`) | 100 % nativo |
+| CLI para agentes de IA (`--json` global, `mapa`, `duplicados` BLAKE3, `info`, `hash`, `ls` paginado, `buscar` con filtros, `mover`/`renombrar`/`papelera --simular`, alias EN) | 100 % nativo |
 | *Opcional (solo si está en `PATH`):* vídeos HEVC/MKV/WebM sin códec nativo de Windows | Fallback automático a `ffmpeg` en Job Object |
+
+## Novedades en v1.1.0 (CLI 10/10 con `--json` global, giro/recorte de imágenes, UI no bloqueante e instalador PS 5.1)
+
+- **CLI 10/10 para agentes (`src/main.blood` + `skills/navaja/SKILL.md`):** `--json` global en todos los subcomandos y errores, nuevos `info`, `hash` (BLAKE3), `renombrar --simular` y `papelera --simular`, paginación en `ls`, filtros (`--ext`, `--min-kb`, `--max-kb`, `--solo-local`) en `buscar` y alias en inglés.
+- **Edición de imágenes en Blood puro (`src/image_engine.blood`):** giro (0°/90°/180°/270°), volteo H/V y recorte (`--rotar`, `--voltear-h`, `--voltear-v`, `--recortar`), más controles de giro/volteo en la vista Convertir.
+- **UI D3D12 no bloqueante + mover entre unidades:** conversión y duplicado paso a paso con progreso vivo y botón **Cancelar** (sin congelar D3D12), más fallback seguro al mover archivos entre unidades distintas (`ERROR_NOT_SAME_DEVICE`).
+- **Instalador cero fricción:** `scripts/instalar.cmd` + `scripts/instalar.ps1` compatible con PowerShell 5.1 (incluido en el ZIP de CI/Release).
 
 ## Novedades en v1.0.0 (entrega portable cero fricción, CI/Release y cierre)
 

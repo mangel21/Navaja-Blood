@@ -8,6 +8,7 @@
 #>
 param(
     [string]$Destino = "$env:LOCALAPPDATA\Programs\Navaja-Blood",
+    [ValidateSet("es", "en")][string]$Idioma = "es",
     [switch]$Escritorio,
     [switch]$MenuContextual,
     [switch]$InicioRapido,
@@ -21,28 +22,65 @@ $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 $StartupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
 $DesktopDir = [Environment]::GetFolderPath("Desktop")
 
-function Remove-FromUserPath([string]$Dir) {
-    $cur = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not $cur) { return }
-    $parts = $cur -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $Dir.TrimEnd('\')) }
-    [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "User")
+$Destino = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destino)
+$guiDst = Join-Path $Destino "navaja-blood-ui.exe"
+$cliDst = Join-Path $Destino "navaja-blood.exe"
+$MenuKeys = @("Software\Classes\*\shell\NavajaBloodOpen", "Software\Classes\Directory\shell\NavajaBloodOpen")
+
+function Get-Message([string]$Es, [string]$En) {
+    if ($Idioma -eq "en") { return $En }
+    return $Es
 }
 
-function Add-ToUserPath([string]$Dir) {
-    $cur = [Environment]::GetEnvironmentVariable("Path", "User")
-    $parts = @()
-    if ($cur) { $parts = $cur -split ';' | Where-Object { $_ } }
-    if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $Dir.TrimEnd('\') })) {
-        $parts += $Dir
-        [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "User")
+function Update-UserPath([bool]$Remove) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    try {
+        $raw = $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($key.GetValueNames() -contains "Path") { $kind = $key.GetValueKind("Path") }
+        $parts = @($raw -split ';' | Where-Object { $_ -and $_.Trim().Trim('"').TrimEnd('\') -ine $Destino.TrimEnd('\') })
+        if ($Remove) {
+            if ($parts.Count -eq @($raw -split ';' | Where-Object { $_ }).Count) { return }
+        } else {
+            if ($parts.Count -lt @($raw -split ';' | Where-Object { $_ }).Count) { return }
+            $parts += $Destino
+        }
+        $key.SetValue("Path", ($parts -join ';'), $kind)
+    } finally { $key.Dispose() }
+    if (-not ("NavajaBlood.EnvironmentChange" -as [type])) {
+        Add-Type -Namespace NavajaBlood -Name EnvironmentChange -MemberDefinition '
+            [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+            public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, UIntPtr w, string text, uint flags, uint ms, out UIntPtr result);'
+    }
+    $result = [UIntPtr]::Zero
+    [void][NavajaBlood.EnvironmentChange]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, "Environment", 2, 2000, [ref]$result)
+}
+
+function Stop-InstalledGui {
+    foreach ($proc in Get-Process -Name "navaja-blood-ui" -ErrorAction SilentlyContinue) {
+        if ($proc.Path -ine $guiDst) { continue }
+        [void]$proc.CloseMainWindow()
+        if (-not $proc.WaitForExit(3000)) {
+            $proc.Kill()
+            $proc.WaitForExit()
+        }
     }
 }
 
-function New-Shortcut([string]$LnkPath, [string]$Target, [string]$Args, [string]$WorkDir, [string]$Desc) {
+function Remove-OwnShortcut([string]$Link) {
+    if (Test-Path -LiteralPath $Link -PathType Leaf) {
+        $shell = New-Object -ComObject WScript.Shell
+        if ($shell.CreateShortcut($Link).TargetPath -ieq $guiDst) {
+            Remove-Item -LiteralPath $Link -Force
+        }
+    }
+}
+
+function New-Shortcut([string]$LnkPath, [string]$Target, [string]$Argumentos, [string]$WorkDir, [string]$Desc) {
     $shell = New-Object -ComObject WScript.Shell
     $sc = $shell.CreateShortcut($LnkPath)
     $sc.TargetPath = $Target
-    if ($Args) { $sc.Arguments = $Args }
+    if ($Argumentos) { $sc.Arguments = $Argumentos }
     if ($WorkDir) { $sc.WorkingDirectory = $WorkDir }
     $sc.Description = $Desc
     $sc.IconLocation = "$Target,0"
@@ -50,18 +88,27 @@ function New-Shortcut([string]$LnkPath, [string]$Target, [string]$Args, [string]
 }
 
 if ($Desinstalar) {
+    Stop-InstalledGui
     if (-not $SoloCarpeta) {
-        Remove-FromUserPath $Destino
-        Remove-Item (Join-Path $StartMenuDir "Navaja (Blood).lnk") -Force -ErrorAction SilentlyContinue
-        Remove-Item (Join-Path $DesktopDir "Navaja (Blood).lnk") -Force -ErrorAction SilentlyContinue
-        Remove-Item (Join-Path $StartupDir "Navaja (Blood) - Inicio rapido.lnk") -Force -ErrorAction SilentlyContinue
-        Remove-Item "HKCU:\Software\Classes\*\shell\NavajaBloodOpen" -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item "HKCU:\Software\Classes\Directory\shell\NavajaBloodOpen" -Recurse -Force -ErrorAction SilentlyContinue
+        Update-UserPath $true
+        Remove-OwnShortcut (Join-Path $StartMenuDir "Navaja (Blood).lnk")
+        Remove-OwnShortcut (Join-Path $DesktopDir "Navaja (Blood).lnk")
+        Remove-OwnShortcut (Join-Path $StartupDir "Navaja (Blood) - Inicio rapido.lnk")
+        foreach ($name in $MenuKeys) {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$name\command")
+            if ($null -eq $key) { continue }
+            try { $own = $key.GetValue("") -eq ('"{0}" --abrir "%1"' -f $guiDst) } finally { $key.Dispose() }
+            if ($own) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($name, $false) }
+        }
     }
-    if (Test-Path $Destino) {
-        Remove-Item $Destino -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($file in @($cliDst, $guiDst)) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
     }
-    Write-Host "Navaja-Blood desinstalada limpiamente." -ForegroundColor Green
+    if ((Test-Path -LiteralPath $Destino -PathType Container) -and
+        -not (Get-ChildItem -LiteralPath $Destino -Force | Select-Object -First 1)) {
+        [IO.Directory]::Delete($Destino, $false)
+    }
+    Write-Host (Get-Message "Navaja-Blood desinstalada." "Navaja-Blood uninstalled.") -ForegroundColor Green
     exit 0
 }
 
@@ -73,56 +120,60 @@ $candidatesGui = @(
     (Join-Path $PSScriptRoot "navaja-blood-ui.exe"),
     (Join-Path $RepoRoot "ui_spike\navaja-blood-ui.exe")
 )
-$cliSrc = $candidatesCli | Where-Object { Test-Path $_ } | Select-Object -First 1
-$guiSrc = $candidatesGui | Where-Object { Test-Path $_ } | Select-Object -First 1
+$cliSrc = $candidatesCli | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+$guiSrc = $candidatesGui | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 
 if (-not $cliSrc -or -not $guiSrc) {
     $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
     if (Get-Command blood -ErrorAction SilentlyContinue) {
-        Write-Host "Compilando Navaja-Blood en modo release..." -ForegroundColor Cyan
+        Write-Host (Get-Message "Compilando Navaja-Blood en modo release..." "Building Navaja-Blood in release mode...") -ForegroundColor Cyan
         Push-Location $RepoRoot
         try {
             blood pkg fetch
-            if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch fallo" }
+            if ($LASTEXITCODE -ne 0) { throw (Get-Message "blood pkg fetch fallo" "blood pkg fetch failed") }
             blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
-            if ($LASTEXITCODE -ne 0) { throw "blood build navaja.main fallo" }
+            if ($LASTEXITCODE -ne 0) { throw (Get-Message "blood build navaja.main fallo" "blood build navaja.main failed") }
             blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
-            if ($LASTEXITCODE -ne 0) { throw "blood build navaja.ui_spike.main fallo" }
+            if ($LASTEXITCODE -ne 0) { throw (Get-Message "blood build navaja.ui_spike.main fallo" "blood build navaja.ui_spike.main failed") }
         } finally {
             Pop-Location
         }
         $cliSrc = Join-Path $RepoRoot "navaja-blood.exe"
         $guiSrc = Join-Path $RepoRoot "ui_spike\navaja-blood-ui.exe"
     } else {
-        throw "No se encontraron navaja-blood.exe / navaja-blood-ui.exe ni blood en PATH. Descarga la release portable o ejecuta scripts\setup-blood-windows.ps1."
+        throw (Get-Message "No se encontraron navaja-blood.exe / navaja-blood-ui.exe ni blood en PATH. Descarga la release portable o ejecuta scripts\setup-blood-windows.ps1." "Missing binaries and Blood compiler. Download the portable release or run scripts\setup-blood-windows.ps1.")
     }
 }
 
-New-Item -ItemType Directory -Path $Destino -Force | Out-Null
-Copy-Item $cliSrc (Join-Path $Destino "navaja-blood.exe") -Force
-Copy-Item $guiSrc (Join-Path $Destino "navaja-blood-ui.exe") -Force
+[void][IO.Directory]::CreateDirectory($Destino)
+Stop-InstalledGui
+if ($cliSrc -ine $cliDst) { Copy-Item -LiteralPath $cliSrc -Destination $cliDst -Force }
+if ($guiSrc -ine $guiDst) { Copy-Item -LiteralPath $guiSrc -Destination $guiDst -Force }
 
-$guiDst = Join-Path $Destino "navaja-blood-ui.exe"
 if (-not $SoloCarpeta) {
-    Add-ToUserPath $Destino
-    New-Shortcut (Join-Path $StartMenuDir "Navaja (Blood).lnk") $guiDst "" $Destino "Navaja (Blood) - App nativa GPU D3D12 sin WebView2"
-
+    Update-UserPath $false
+    New-Shortcut (Join-Path $StartMenuDir "Navaja (Blood).lnk") $guiDst "" $Destino "Navaja (Blood)"
     if ($Escritorio) {
         New-Shortcut (Join-Path $DesktopDir "Navaja (Blood).lnk") $guiDst "" $Destino "Navaja (Blood)"
     }
     if ($InicioRapido) {
-        New-Shortcut (Join-Path $StartupDir "Navaja (Blood) - Inicio rapido.lnk") $guiDst "--precargar" $Destino "Precarga en bandeja de Navaja (Blood)"
+        New-Shortcut (Join-Path $StartupDir "Navaja (Blood) - Inicio rapido.lnk") $guiDst "--precargar" $Destino (Get-Message "Precarga en bandeja de Navaja (Blood)" "Preload Navaja (Blood) in the system tray")
     }
     if ($MenuContextual) {
-        foreach ($rootKey in @("HKCU:\Software\Classes\*\shell\NavajaBloodOpen", "HKCU:\Software\Classes\Directory\shell\NavajaBloodOpen")) {
-            New-Item -Path "$rootKey\command" -Force | Out-Null
-            Set-ItemProperty -Path $rootKey -Name "(default)" -Value "Abrir con Navaja (Blood)"
-            Set-ItemProperty -Path $rootKey -Name "Icon" -Value "`"$guiDst`",0"
-            Set-ItemProperty -Path "$rootKey\command" -Name "(default)" -Value "`"$guiDst`" --abrir `"%1`""
+        foreach ($name in $MenuKeys) {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($name)
+            try {
+                $key.SetValue("", (Get-Message "Abrir con Navaja (Blood)" "Open with Navaja (Blood)"))
+                $key.SetValue("Icon", ('"{0}",0' -f $guiDst))
+                $command = $key.CreateSubKey("command")
+                try { $command.SetValue("", ('"{0}" --abrir "%1"' -f $guiDst)) } finally { $command.Dispose() }
+            } finally { $key.Dispose() }
         }
     }
 }
 
-Write-Host "Navaja-Blood instalada en: $Destino" -ForegroundColor Green
-Write-Host "  CLI: navaja-blood formatos (abre una terminal nueva para refrescar PATH)"
-Write-Host "  GUI: $guiDst"
+Write-Host (Get-Message "Navaja-Blood instalada en $Destino" "Navaja-Blood installed in $Destino") -ForegroundColor Green
+if (-not $SoloCarpeta) {
+    Write-Host (Get-Message "Abre una terminal nueva y ejecuta navaja-blood formatos." "Open a new terminal and run navaja-blood formats.")
+}
+Write-Host "GUI: $guiDst"

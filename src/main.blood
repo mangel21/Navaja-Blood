@@ -1,647 +1,521 @@
-/// Punto de entrada de la linea de comandos de Navaja-Blood.
-/// Usa `std.tasks.PoolTasks` (work-stealing en todos los nucleos) y escritura tamponada.
-/// Codigos de salida compatibles con Navaja: 0 (correcto), 1 (error de ejecucion), 2 (uso incorrecto).
+/// CLI de Navaja-Blood. Codigos: 0 correcto, 1 fallo de ejecucion, 2 uso incorrecto.
 namespace navaja
 
-priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(
-        "Navaja-Blood v1.0.0 (Blood v0.0.25 · FindFirstFileExW · paralelo · EXIF · PDF puro)\n\n"
-    )?
-    std.sys.Stdio.write_out(
-        "Uso:\n  navaja formatos [familia]\n  navaja paginas <especificacion> <total>\n  navaja ls [ruta] [--ocultos]\n  navaja buscar <ruta> <consulta> [--ocultos]\n  navaja mapa <carpeta> [--top 15] [--json]\n  navaja duplicados <carpeta> [--min-kb 1] [--limite 200] [--json]\n  navaja mover <rutas...> -d <destino> [--simular] [--reemplazar] [--json]\n  navaja convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif> [-o carpeta] [--calidad 85] [--max-lado 0] [--reemplazar]\n  navaja datos <entrada> -a <csv|json|tsv|md|html> [-o salida] [--reemplazar]\n  navaja doc <entrada> -a <html|txt> [-o salida] [--reemplazar]\n  navaja zip crear <rutas...> -o <salida.zip> [--reemplazar]\n  navaja zip extraer <archivo.zip> [-o carpeta]\n  navaja pdf info <archivo.pdf>\n  navaja pdf unir <archivos...> -o <salida.pdf> [--reemplazar]\n  navaja pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]\n  navaja visor <ruta...>\n  navaja reservar <ruta> [--reemplazar]\n  navaja cambio <antes_bytes> <despues_bytes>\n"
-    )?
+priv const HELP: str = "Navaja-Blood v1.1\nUso: navaja-blood [--json] <orden> ...\n  formatos [familia]\n  paginas <especificacion> <total>\n  ls [ruta] [--ocultos] [--orden nombre|tamano|fecha] [--limite N] [--offset N] [--solo-local]\n  buscar <ruta> <consulta> [--ocultos] [--limite 500] [--ext pdf,csv] [--min-kb N] [--max-kb N] [--solo-local]\n  info <rutas...>\n  hash <archivo>\n  mapa [carpeta] [--top 15]\n  duplicados [carpeta] [--min-kb 1] [--limite 200]\n  mover <rutas...> -d <destino> [--simular] [--reemplazar]\n  renombrar <ruta> <nuevo_nombre> [--simular]\n  papelera <archivos...> [--simular]\n  convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif> [-o carpeta] [--calidad 85] [--max-lado 0] [--recortar x,y,w,h] [--voltear-h] [--voltear-v] [--rotar 0|90|180|270] [--reemplazar]\n  datos <entrada> -a <csv|json|tsv|md|html> [-o salida] [--reemplazar]\n  doc <entrada> -a <html|txt> [-o salida] [--reemplazar]\n  zip crear <rutas...> -o <salida.zip> [--reemplazar]\n  zip extraer <archivo.zip> [-o carpeta]\n  pdf info <archivo.pdf>\n  pdf unir <archivos...> -o <salida.pdf> [--reemplazar]\n  pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]\n  visor <ruta...>\n  reservar <ruta> [--reemplazar]\n  cambio <antes_bytes> <despues_bytes>\n"
+
+@derive(Show)
+priv struct CliError {
+    msg: str
+    code: u8 = 2
 }
 
-priv fn cmd_formatos(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() == 1 {
-        let out = std.bytes.Bytes.with_capacity(512)
-        for k in ALL_KINDS {
-            out.push_str(k.slug())
-            out.push_str(" (")
-            out.push_str(k.label())
-            out.push_str("): ")
-            out.push_str(k.extensions())
-            out.push_byte('\n')
-        }
-        std.sys.Stdio.write_out(out.view_of())?
-        return 0
-    }
-    let .Some(k) = kind_from_name(args[1]) else {
-        std.sys.Stdio.eprintln("Familia desconocida: ${args[1]}")
-        return 2
-    }
-    let line = "${k.label()} (${k.slug()}): ${k.extensions()}\n"
-    std.sys.Stdio.write_out(line)?
-    0
+@derive(std.Json)
+priv struct Failure {
+    ok: bool = false
+    error: str
 }
 
-priv fn cmd_paginas(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() < 3 {
-        std.sys.Stdio.eprintln("Uso: navaja paginas <especificacion> <total>")
-        return 2
-    }
-    let count: u64 = try { std.num.parse_u64(args[2])? } catch {
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("Total de paginas invalido: ${args[2]}")
-            return 2
-        }
-        std.Overflow { .. } => {
-            std.sys.Stdio.eprintln("Total de paginas fuera de rango: ${args[2]}")
-            return 2
-        }
-    }
-    let pages: Vec<u64> = try { parse_pages(args[1], count)? } catch {
-        PageError.EmptyDocument => {
-            std.sys.Stdio.eprintln("El PDF no tiene paginas.")
-            return 1
-        }
-        PageError.InvalidToken { token } => {
-            std.sys.Stdio.eprintln("No entiendo «${token}» en las paginas.")
-            return 2
-        }
-        PageError.OutOfRange { token, count: n } => {
-            std.sys.Stdio.eprintln("Las paginas «${token}» no existen: el PDF tiene ${n}.")
-            return 2
-        }
-        PageError.NoMatches { spec, count: n } => {
-            std.sys.Stdio.eprintln("Ninguna pagina coincide con «${spec}» en un PDF de ${n} pagina(s).")
-            return 1
-        }
-    }
-    let out = std.bytes.Bytes.new()
-    for i in 0..pages.len() {
-        if i > 0 { out.push_str(", ") }
-        out.push_u64(pages[i] + 1)
-    }
-    out.push_byte('\n')
-    std.sys.Stdio.write_out(out.view_of())?
-    0
+priv struct Options {
+    cmd: str
+    json: bool
+    paths: Vec<str> = []
+    dest: str = ""
+    dry_run: bool = false
+    portable: bool = false
+    top: u64 = 15
+    limit: u64 = 18_446_744_073_709_551_615u64
+    offset: u64 = 0
+    sort: SortSpec = SortSpec {}
+    filters: SearchFilters = SearchFilters {}
+    image_opts: ConvertOptions = ConvertOptions { target: "" }
 }
 
-priv fn push_entry_line(mut out: std.bytes.Bytes, e: ListedEntry, show_full_path: bool) {
-    let tag: str = match e.kind {
-        .Dir => "DIR"
-        .Symlink => "LINK"
-        .Other => "OTRO"
-        .File => match e.family {
-            .Some(k) => k.label()
-            .None => "Archivo"
-        }
+priv fn command(name: str) -> str {
+    match name {
+        "formats" => "formatos"
+        "map" => "mapa"
+        "search" => "buscar"
+        "dupes" | "duplicates" => "duplicados"
+        "move" | "mv" => "mover"
+        "rename" => "renombrar"
+        "trash" => "papelera"
+        "convert" => "convertir"
+        "data" => "datos"
+        "pages" => "paginas"
+        "-h" | "--help" | "help" => "ayuda"
+        _ => name.clone()
     }
-    out.push_byte('[')
-    out.push_str(tag)
-    out.push_str("] ")
-    if show_full_path { out.push_str(e.path) } else { out.push_str(e.name) }
-    out.push_byte('\n')
 }
 
-priv fn cmd_ls(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let dir: str = "."
-    let include_hidden = false
-    for i in 1..args.len() {
-        if args[i] == "--ocultos" || args[i] == "-a" {
-            include_hidden = true
-        } else {
-            dir = args[i].clone()
-        }
-    }
-    let out = std.bytes.Bytes.with_capacity(65536)
-    format_list_dir_into(dir, include_hidden, mut out)?
-    if !out.is_empty() {
-        std.sys.Stdio.write_out(out.view_of())?
-    }
-    0
+priv fn number(value: str, flag: str) -> u64 fails { CliError } {
+    let .Some(n) = parse_digits_u64(value) else { fail CliError { msg: "Numero invalido para ${flag}: ${value}" } }
+    n
 }
 
-priv fn cmd_buscar(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let root: str = ""
-    let query: str = ""
-    let include_hidden = false
-    for i in 1..args.len() {
-        if args[i] == "--ocultos" || args[i] == "-a" {
-            include_hidden = true
-        } else if root.is_empty() {
-            root = args[i].clone()
-        } else if query.is_empty() {
-            query = args[i].clone()
-        } else {
-            query.push(" ")
-            query.push(args[i])
-        }
-    }
-    if root.is_empty() || query.is_empty() {
-        std.sys.Stdio.eprintln("Uso: navaja buscar <ruta> <consulta> [--ocultos]")
-        return 2
-    }
-    let hits = search_dir_par(root, query, include_hidden, 1000)?
-    let out = std.bytes.Bytes.with_capacity(hits.len() * 64)
-    for e in hits {
-        push_entry_line(mut out, e, true)
-    }
-    if !out.is_empty() {
-        std.sys.Stdio.write_out(out.view_of())?
-    }
-    0
+priv fn small_number(value: str, flag: str) -> u32 fails { CliError } {
+    let n = number(value, flag)?
+    if n > 4_294_967_295 { fail CliError { msg: "Fuera de rango: ${flag}" } }
+    n.to_u32()
 }
 
-priv fn cmd_convertir(args: Vec<str>) -> u8 needs { FileOps, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let paths: Vec<str> = []
-    let target: str = ""
-    let out_dir: str = ""
-    let quality: u32 = 85
-    let max_side: u32 = 0
-    let overwrite = false
+priv fn parse_options(args: [str], json: bool) -> Options fails { CliError } {
+    let cmd = if args.is_empty() { "ayuda" } else { command(args[0]) }
+    let opt = Options { cmd: cmd.clone(), json }
+    let search = cmd == "buscar"
+    let listing = cmd == "ls"
+    let dupes = cmd == "duplicados"
+    let images = cmd == "convertir"
+    let transform = images || cmd == "datos" || cmd == "doc" || cmd == "pdf" || cmd == "zip"
+    if dupes {
+        opt.limit = 200
+        opt.filters.min_bytes = 1024
+    }
+    if search { opt.limit = 500 }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if (a == "-a" || a == "--a") && i + 1 < args.len() {
-            target = args[i + 1].clone()
-            i += 2
-        } else if (a == "-o" || a == "--salida") && i + 1 < args.len() {
-            out_dir = args[i + 1].clone()
-            i += 2
-        } else if a == "--calidad" && i + 1 < args.len() {
-            let parsed: u64 = try { std.num.parse_u64(args[i + 1])? } catch {
-                std.Malformed { .. } => { std.sys.Stdio.eprintln("Calidad invalida"); return 2 }
-                std.Overflow { .. } => { std.sys.Stdio.eprintln("Calidad fuera de rango"); return 2 }
+        i += 1
+        if !a.starts_with("-") || cmd == "paginas" || (cmd == "pdf" && !a.starts_with("--") && a != "-o") {
+            opt.paths.push(a.clone())
+            continue
+        }
+        match a {
+            "--simular" | "--dry-run" if cmd == "mover" || cmd == "renombrar" || cmd == "papelera" => opt.dry_run = true
+            "--reemplazar" | "--overwrite" if transform || cmd == "mover" || cmd == "reservar" => opt.image_opts.overwrite = true
+            "--ocultos" | "-a" if listing || search => opt.filters.include_hidden = true
+            "--solo-local" | "--local-only" if listing || search => opt.filters.local_only = true
+            "--portable" if dupes || cmd == "mapa" => opt.portable = true
+            "--voltear-h" | "--flip-h" if images => opt.image_opts.flip_h = true
+            "--voltear-v" | "--flip-v" if images => opt.image_opts.flip_v = true
+            _ => {
+                if i >= args.len() || args[i].starts_with("--") { fail CliError { msg: "Opcion desconocida o sin valor: ${a}" } }
+                let v = args[i]
+                i += 1
+                match a {
+                    "-d" | "--destino" | "--dest" if cmd == "mover" => opt.dest = v.clone()
+                    "-o" | "--salida" | "--output" if transform => opt.image_opts.out_dir = v.clone()
+                    "-a" | "--a" if images || cmd == "datos" || cmd == "doc" => opt.image_opts.target = v.clone()
+                    "--calidad" | "--quality" if images => {
+                        let n = small_number(v, a)?
+                        if n < 1 || n > 100 { fail CliError { msg: "Calidad fuera del rango 1..100" } }
+                        opt.image_opts.quality = n
+                    }
+                    "--max-lado" | "--max-side" if images => opt.image_opts.max_side = small_number(v, a)?
+                    "--rotar" | "--rotate" if images => {
+                        let n = small_number(v, a)?
+                        if n > 270 || n % 90 != 0 { fail CliError { msg: "Giro permitido: 0, 90, 180 o 270" } }
+                        opt.image_opts.rotate = n
+                    }
+                    "--recortar" | "--crop" if images => {
+                        let parts: Vec<u32> = []
+                        for part in v.split(",") { parts.push(small_number(part.trim(), a)?) }
+                        if parts.len() != 4 { fail CliError { msg: "Recorte esperado: x,y,w,h" } }
+                        opt.image_opts.crop_x = parts[0]
+                        opt.image_opts.crop_y = parts[1]
+                        opt.image_opts.crop_w = parts[2]
+                        opt.image_opts.crop_h = parts[3]
+                    }
+                    "--orden" | "--sort" if listing => opt.sort = match v {
+                        "nombre" | "name" => SortSpec {}
+                        "tamano" | "tamaño" | "size" => SortSpec { key: .Size, desc: true, dirs_first: false }
+                        "fecha" | "date" => SortSpec { key: .Date, desc: true, dirs_first: false }
+                        _ => fail CliError { msg: "Orden desconocido: ${v}" }
+                    }
+                    "--top" if cmd == "mapa" => opt.top = number(v, a)?
+                    "--limite" | "--limit" if listing || search || dupes => opt.limit = number(v, a)?
+                    "--offset" if listing => opt.offset = number(v, a)?
+                    "--ext" if search => {
+                        for part in v.split(",") {
+                            let ext = ascii_lower(part.trim())
+                            if ext.is_empty() { fail CliError { msg: "Extension vacia" } }
+                            opt.filters.extensions.push(move ext)
+                        }
+                    }
+                    "--min-kb" | "--max-kb" if search || (dupes && a == "--min-kb") => {
+                        let n = number(v, a)?
+                        if n > 18_014_398_509_481_983u64 { fail CliError { msg: "Fuera de rango: ${a}" } }
+                        if a == "--min-kb" { opt.filters.min_bytes = n * 1024 } else { opt.filters.max_bytes = n * 1024 }
+                    }
+                    _ => fail CliError { msg: "Opcion desconocida para ${cmd}: ${a}" }
+                }
             }
-            if parsed < 1 || parsed > 100 {
-                std.sys.Stdio.eprintln("Calidad debe estar entre 1 y 100")
-                return 2
-            }
-            quality = parsed.to_u32()
-            i += 2
-        } else if a == "--max-lado" && i + 1 < args.len() {
-            let parsed: u64 = try { std.num.parse_u64(args[i + 1])? } catch {
-                std.Malformed { .. } => { std.sys.Stdio.eprintln("max-lado invalido"); return 2 }
-                std.Overflow { .. } => { std.sys.Stdio.eprintln("max-lado fuera de rango"); return 2 }
-            }
-            max_side = parsed.to_u32()
-            i += 2
-        } else if a == "--reemplazar" {
-            overwrite = true
-            i += 1
-        } else {
-            paths.push(a.clone())
-            i += 1
         }
     }
-    if paths.is_empty() || target.is_empty() {
-        std.sys.Stdio.eprintln("Uso: navaja convertir <rutas...> -a <jpg|png|webp|bmp|qoi|gif> [-o carpeta] [--calidad 85] [--reemplazar]")
-        return 2
-    }
-    let opts = ConvertOptions { target, quality, max_side, out_dir, overwrite }
-    let outcomes = convert_batch_par(paths, opts)?
-    let out = std.bytes.Bytes.with_capacity(outcomes.len() * 64)
-    let any_err = false
-    for r in outcomes {
-        if r.ok {
-            out.push_str("OK  ")
-            out.push_str(r.dst)
-            out.push_str("  ")
-            out.push_str(size_change(r.before, r.after))
-            out.push_byte('\n')
-        } else {
-            any_err = true
-            out.push_str("ERR ")
-            out.push_str(r.src)
-            out.push_str("  ")
-            out.push_str(r.error)
-            out.push_byte('\n')
-        }
-    }
-    if !out.is_empty() {
-        std.sys.Stdio.write_out(out.view_of())?
-    }
-    if any_err { 1 } else { 0 }
+    if opt.filters.min_bytes > opt.filters.max_bytes { fail CliError { msg: "El minimo supera al maximo" } }
+    opt
 }
 
-priv fn cmd_pdf(args: Vec<str>) -> u8 needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("Uso: navaja pdf <info|unir|extraer> ...")
-        return 2
+priv fn join_args(paths: [str], start: u64) -> str {
+    let text = ""
+    for i in start..paths.len() {
+        if i > start { text.push(" ") }
+        text.push(paths[i])
     }
-    match args[1] {
-        "info" => {
-            if args.len() < 3 {
-                std.sys.Stdio.eprintln("Uso: navaja pdf info <archivo.pdf>")
-                return 2
-            }
-            let info: PdfInfo = try { pdf_info(args[2])? } catch {
-                e => {
-                    std.sys.Stdio.eprintln(format_pdf_engine_error(e))
-                    return 1
-                }
-            }
-            let status = if info.valid { "OK" } else { "ERR" }
-            std.sys.Stdio.write_out(
-                "${info.path}\n  Estado:   ${status} (PDF ${info.version_major}.${info.version_minor})\n  Paginas:  ${info.pages}\n  Tamano:   ${human_size(info.bytes)} (${info.bytes} B)\n  Objetos:  ${info.objects} (${info.streams} streams)\n"
-            )?
-            0
-        }
-        "unir" => {
-            let paths: Vec<str> = []
-            let out_path: str = ""
-            let overwrite = false
-            let i: u64 = 2
-            while i < args.len() {
-                let a = args[i]
-                if (a == "-o" || a == "--salida") && i + 1 < args.len() {
-                    out_path = args[i + 1].clone()
-                    i += 2
-                } else if a == "--reemplazar" {
-                    overwrite = true
-                    i += 1
-                } else {
-                    paths.push(a.clone())
-                    i += 1
-                }
-            }
-            if paths.is_empty() || out_path.is_empty() {
-                std.sys.Stdio.eprintln("Uso: navaja pdf unir <archivos...> -o <salida.pdf> [--reemplazar]")
-                return 2
-            }
-            let res: PdfOutcome = try { pdf_merge(paths, out_path, overwrite)? } catch {
-                e => {
-                    std.sys.Stdio.eprintln(format_pdf_engine_error(e))
-                    return 1
-                }
-            }
-            std.sys.Stdio.write_out(
-                "OK  ${res.dst}  ${res.pages} pagina(s)  ${size_change(res.before, res.after)}\n"
-            )?
-            0
-        }
-        "extraer" => {
-            let src: str = ""
-            let spec: str = ""
-            let out_path: str = ""
-            let overwrite = false
-            let i: u64 = 2
-            while i < args.len() {
-                let a = args[i]
-                if (a == "-o" || a == "--salida") && i + 1 < args.len() {
-                    out_path = args[i + 1].clone()
-                    i += 2
-                } else if a == "--reemplazar" {
-                    overwrite = true
-                    i += 1
-                } else if src.is_empty() {
-                    src = a.clone()
-                    i += 1
-                } else if spec.is_empty() {
-                    spec = a.clone()
-                    i += 1
-                } else {
-                    spec.push(" ")
-                    spec.push(a)
-                    i += 1
-                }
-            }
-            if src.is_empty() || spec.is_empty() || out_path.is_empty() {
-                std.sys.Stdio.eprintln("Uso: navaja pdf extraer <archivo.pdf> <paginas> -o <salida.pdf> [--reemplazar]")
-                return 2
-            }
-            let res: PdfOutcome = try { pdf_extract(src, spec, out_path, overwrite)? } catch {
-                e => {
-                    std.sys.Stdio.eprintln(format_pdf_engine_error(e))
-                    return 1
-                }
-            }
-            std.sys.Stdio.write_out(
-                "OK  ${res.dst}  ${res.pages} pagina(s)  ${size_change(res.before, res.after)}\n"
-            )?
-            0
-        }
-        other => {
-            std.sys.Stdio.eprintln("Suborden pdf desconocida: ${other}. Usa info, unir o extraer.")
-            2
-        }
-    }
+    text
 }
 
-/// `datos` y `doc`: una entrada, un formato de destino y una salida opcional.
-priv fn cmd_texto(args: Vec<str>, is_doc: bool) -> u8 needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let usage = if is_doc {
-        "Uso: navaja doc <entrada> -a <html|txt> [-o salida] [--reemplazar]"
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${line}\n")?
+}
+
+@derive(std.Json)
+priv struct FormatRow {
+    family: str
+    label: str
+    extensions: str
+}
+
+priv fn formats(opt: Options) needs { std.sys.Stdio } fails { std.sys.IoError, CliError } {
+    if opt.paths.len() > 1 { fail CliError { msg: "Uso: formatos [familia]" } }
+    let rows: Vec<FormatRow> = []
+    for k in ALL_KINDS {
+        if !opt.paths.is_empty() && kind_from_name(opt.paths[0]) != .Some(k) { continue }
+        rows.push(FormatRow { family: k.slug(), label: k.label(), extensions: k.extensions() })
+        if !opt.json { emit("${k.slug()} (${k.label()}): ${k.extensions()}")? }
+    }
+    if rows.is_empty() { fail CliError { msg: "Familia desconocida: ${opt.paths[0]}" } }
+    if opt.json { emit(std.json.encode(rows))? }
+}
+
+@derive(std.Json)
+priv struct EntryRow {
+    path: str
+    name: str
+    kind: str
+    family: str
+    size: u64
+    modified_ms: i64
+    cloud_only: bool
+}
+
+priv fn entries_output(move entries: Vec<ListedEntry>, opt: Options) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rows: Vec<EntryRow> = []
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let skipped: u64 = 0
+    let count: u64 = 0
+    for e in move entries {
+        if count >= opt.limit { break }
+        if opt.filters.local_only && e.cloud_only { continue }
+        if skipped < opt.offset { skipped += 1; continue }
+        count += 1
+        if opt.json {
+            let kind = match e.kind { .Dir => "dir", .File => "file", .Symlink => "link", .Other => "other" }
+            let family = match e.family { .Some(k) => k.slug(), .None => "other" }
+            rows.push(EntryRow { path: move e.path, name: move e.name, kind, family, size: e.size, modified_ms: e.modified_ms, cloud_only: e.cloud_only })
+        } else {
+            let tag = tag_for_kind(e.kind, e.name)
+            let path = if opt.cmd == "ls" { e.name.clone() } else { e.path.clone() }
+            out.push_str("[${tag}] ${path}\n")
+        }
+    }
+    if opt.json { emit(std.json.encode(rows))? } else { std.sys.Stdio.write_out(out.view_of())? }
+}
+
+@derive(std.Json)
+priv struct FileInfo {
+    path: str
+    family: str
+    size: u64
+    cloud_only: bool
+    width: Option<u32> = .None
+    height: Option<u32> = .None
+    pages: Option<u64> = .None
+}
+
+priv fn inspect_files(opt: Options) needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
+    if opt.paths.is_empty() { fail CliError { msg: "Uso: info <rutas...>" } }
+    let rows: Vec<FileInfo> = []
+    for p in opt.paths {
+        let st = std.sys.Fs.stat(p)?
+        let family = if st.kind is .Dir { "dir" } else { match kind_of(p) { .Some(k) => k.slug(), .None => "other" } }
+        let row = FileInfo { path: p.clone(), family, size: st.len, cloud_only: FileOps.is_cloud_only(p) }
+        let extra = ""
+        if row.cloud_only {
+            extra = " CLOUD_ONLY"
+        } else if row.family == "image" {
+            let raw = std.sys.Fs.read(p)?
+            let (img, _) = try { decode_oriented(raw)? } catch {
+                e => fail CliError { msg: "Imagen invalida o no compatible: ${p} (${e})", code: 1 }
+            }
+            row.width = .Some(img.w)
+            row.height = .Some(img.h)
+            extra = " ${img.w}x${img.h}"
+        } else if row.family == "pdf" {
+            let pdf = try { pdf_info(p)? } catch { e => fail CliError { msg: format_pdf_engine_error(e), code: 1 } }
+            row.pages = .Some(pdf.pages)
+            extra = " ${pdf.pages} pagina(s)"
+        }
+        if !opt.json { emit("${p}  ${row.family}  ${st.len} B${extra}")? }
+        rows.push(move row)
+    }
+    if opt.json { emit(std.json.encode(rows))? }
+}
+
+@derive(std.Json)
+priv struct HashRow {
+    path: str
+    blake3: str
+}
+
+@derive(std.Json)
+priv struct TrashStep {
+    path: str
+    dry_run: bool
+}
+
+priv fn organize(opt: Options) needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
+    let paths = opt.paths
+    let steps: Vec<AgentMoveStep> = []
+    if opt.cmd == "papelera" {
+        if paths.is_empty() { fail CliError { msg: "Uso: papelera <archivos...> [--simular]" } }
+        let rows: Vec<TrashStep> = []
+        for p in paths { FileOps.trash(p, true)? }
+        for p in paths {
+            if !opt.dry_run { FileOps.trash(p, false)? }
+            rows.push(TrashStep { path: p.clone(), dry_run: opt.dry_run })
+            if !opt.json {
+                let action = if opt.dry_run { "[SIMULACION] Papelera" } else { "Papelera" }
+                emit("${action}  ${p}")?
+            }
+        }
+        if opt.json { emit(std.json.encode(rows))? }
+        return
+    }
+    if opt.cmd == "renombrar" {
+        if paths.len() != 2 { fail CliError { msg: "Uso: renombrar <ruta> <nuevo_nombre> [--simular]" } }
+        let src = paths[0]
+        let _ = std.sys.Fs.stat(src)?
+        let clean = try { validate_entry_name(paths[1])? } catch { e => fail CliError { msg: "${e}" } }
+        let dst = if has_path_sep(src) { std.path.join(parent_dir_of(src), clean) } else { clean.clone() }
+        if opt.dry_run {
+            if path_key(src) != path_key(dst) && std.sys.Fs.exists(dst)? { fail CliError { msg: "Ya existe ${dst}", code: 1 } }
+        } else {
+            let _ = try { rename_entry(src, clean)? } catch { e => fail CliError { msg: "${e}", code: 1 } }
+        }
+        steps.push(AgentMoveStep { from: src.clone(), to: move dst, collision_renamed: false, dry_run: opt.dry_run })
     } else {
-        "Uso: navaja datos <entrada> -a <csv|json|tsv|md|html> [-o salida] [--reemplazar]"
+        if paths.is_empty() || opt.dest.is_empty() { fail CliError { msg: "Uso: mover <rutas...> -d <destino> [--simular] [--reemplazar]" } }
+        steps = move_entries_with_ops(paths, opt.dest, MoveOptions { overwrite: opt.image_opts.overwrite, dry_run: opt.dry_run })?
     }
-    let src: str = ""
-    let target: str = ""
-    let out_path: str = ""
-    let overwrite = false
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        if (a == "-a" || a == "--a") && i + 1 < args.len() {
-            target = args[i + 1].clone()
-            i += 2
-        } else if (a == "-o" || a == "--salida") && i + 1 < args.len() {
-            out_path = args[i + 1].clone()
-            i += 2
-        } else if a == "--reemplazar" {
-            overwrite = true
-            i += 1
-        } else if src.is_empty() && !a.starts_with("-") {
-            src = a.clone()
-            i += 1
-        } else {
-            std.sys.Stdio.eprintln(usage)
-            return 2
-        }
-    }
-    if src.is_empty() || target.is_empty() {
-        std.sys.Stdio.eprintln(usage)
-        return 2
-    }
-    try {
-        let r = if is_doc { convert_doc(src, target, out_path, overwrite)? } else { convert_data(src, target, out_path, overwrite)? }
-        std.sys.Stdio.write_out("OK  ${r.dst}  ${size_change(r.before, r.after)}\n")?
-        0
-    } catch {
-        ConvertError.Unsupported { msg } => {
-            std.sys.Stdio.eprintln(msg)
-            2
-        }
-        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
-        e => {
-            std.sys.Stdio.eprintln(format_convert_error(e))
-            1
-        }
-    }
-}
-
-priv fn cmd_zip(args: Vec<str>) -> u8 needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let usage = "Uso: navaja zip crear <rutas...> -o <salida.zip> [--reemplazar]\n     navaja zip extraer <archivo.zip> [-o carpeta]"
-    let paths: Vec<str> = []
-    let out_path: str = ""
-    let overwrite = false
-    let i: u64 = 2
-    while i < args.len() {
-        let a = args[i]
-        if (a == "-o" || a == "--salida") && i + 1 < args.len() {
-            out_path = args[i + 1].clone()
-            i += 2
-        } else if a == "--reemplazar" {
-            overwrite = true
-            i += 1
-        } else {
-            paths.push(a.clone())
-            i += 1
-        }
-    }
-    let creating = args.len() > 1 && args[1] == "crear"
-    let extracting = args.len() > 1 && args[1] == "extraer"
-    let valid = (creating && !paths.is_empty() && !out_path.is_empty()) || (extracting && paths.len() == 1 && !overwrite)
-    if !valid {
-        std.sys.Stdio.eprintln(usage)
-        return 2
-    }
-    try {
-        let r = if creating { zip_create(paths, out_path, overwrite)? } else { zip_extract(paths[0], out_path)? }
-        std.sys.Stdio.write_out("OK  ${r.dst}  ${r.files} archivo(s)  ${size_change(r.before, r.after)}\n")?
-        0
-    } catch {
-        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
-        e => {
-            std.sys.Stdio.eprintln(format_convert_error(e))
-            1
-        }
-    }
-}
-
-priv fn cmd_visor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("Uso: navaja visor <ruta...>")
-        return 2
-    }
-    let paths: Vec<str> = []
-    for i in 1..args.len() {
-        paths.push(args[i].clone())
-    }
-    let .Some(k) = viewer_kind_existing(paths)? else {
-        std.sys.Stdio.write_out("ninguno\n")?
-        return 1
-    }
-    std.sys.Stdio.write_out("${k.slug()}\n")?
-    0
-}
-
-priv fn cmd_reservar(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("Uso: navaja reservar <ruta> [--reemplazar]")
-        return 2
-    }
-    let overwrite = args.len() >= 3 && args[2] == "--reemplazar"
-    let chosen = unique_path(args[1], overwrite)?
-    std.sys.Stdio.write_out("${chosen}\n")?
-    0
-}
-
-priv fn cmd_cambio(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() < 3 {
-        std.sys.Stdio.eprintln("Uso: navaja cambio <antes_bytes> <despues_bytes>")
-        return 2
-    }
-    let before: u64 = try { std.num.parse_u64(args[1])? } catch {
-        std.Malformed { .. } => { return 2 }
-        std.Overflow { .. } => { return 2 }
-    }
-    let after: u64 = try { std.num.parse_u64(args[2])? } catch {
-        std.Malformed { .. } => { return 2 }
-        std.Overflow { .. } => { return 2 }
-    }
-    std.sys.Stdio.write_out("${size_change(before, after)}\n")?
-    0
-}
-
-priv fn cmd_mapa(args: Vec<str>) -> u8 needs { Win32FastFs, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let dir: str = "."
-    let top_n: u64 = 15u64
-    let as_json = false
-    let portable = false
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--json" {
-            as_json = true
-            i += 1u64
-        } else if a == "--portable" {
-            portable = true
-            i += 1u64
-        } else if a == "--top" && i + 1u64 < args.len() {
-            top_n = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { return 2 }
-                std.Overflow { .. } => { return 2 }
-            }
-            i += 2u64
-        } else {
-            dir = a.clone()
-            i += 1u64
-        }
-    }
-    let t0 = std.perf.now_ns()
-    let report = if portable { map_folder_par(dir, top_n)? } else { map_folder_fast(dir, top_n) }
-    report.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-    if as_json {
-        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
-    } else {
-        let out = std.bytes.Bytes.with_capacity(512u64)
-        out.push_str("${report.root}  [${report.files} archivos · ${report.dirs} carpetas · ${report.total_human} · nube ${report.cloud_only_files}]\n")
-        for b in report.by_kind {
-            out.push_str("  ${b.kind}: ${b.count} archivos (${b.human})\n")
-        }
-        std.sys.Stdio.write_out(out.view_of())?
-    }
-    0
-}
-
-priv fn cmd_duplicados(args: Vec<str>) -> u8 needs { Win32FastFs, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let dir: str = "."
-    let min_kb: u64 = 1u64
-    let limit: u64 = 200u64
-    let as_json = false
-    let portable = false
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--json" {
-            as_json = true
-            i += 1u64
-        } else if a == "--portable" {
-            portable = true
-            i += 1u64
-        } else if a == "--min-kb" && i + 1u64 < args.len() {
-            min_kb = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { return 2 }
-                std.Overflow { .. } => { return 2 }
-            }
-            i += 2u64
-        } else if a == "--limite" && i + 1u64 < args.len() {
-            limit = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { return 2 }
-                std.Overflow { .. } => { return 2 }
-            }
-            i += 2u64
-        } else {
-            dir = a.clone()
-            i += 1u64
-        }
-    }
-    let t0 = std.perf.now_ns()
-    let report = if portable { find_duplicates_par(dir, min_kb * 1024u64, limit)? } else { find_duplicates_fast(dir, min_kb * 1024u64, limit) }
-    report.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-    if as_json {
-        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
-    } else {
-        std.sys.Stdio.write_out("${report.total_groups} grupo(s) · ${report.total_wasted_human} recuperables · ${report.scanned_files} archivos (nube omitidos: ${report.skipped_cloud_only})\n")?
-    }
-    0
-}
-
-priv fn cmd_mover(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let paths: Vec<str> = []
-    let dest: str = ""
-    let overwrite = false
-    let dry_run = false
-    let as_json = false
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        if (a == "-d" || a == "--destino") && i + 1u64 < args.len() {
-            dest = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--simular" {
-            dry_run = true
-            i += 1u64
-        } else if a == "--reemplazar" {
-            overwrite = true
-            i += 1u64
-        } else if a == "--json" {
-            as_json = true
-            i += 1u64
-        } else {
-            paths.push(a.clone())
-            i += 1u64
-        }
-    }
-    if paths.is_empty() || dest.is_empty() {
-        std.sys.Stdio.eprintln("Uso: navaja mover <rutas...> -d <destino> [--simular] [--reemplazar] [--json]")
-        return 2
-    }
-    let steps = move_entries_safe(paths, dest, MoveOptions { overwrite, dry_run })?
-    if as_json {
-        std.sys.Stdio.write_out("${std.json.encode(steps)}\n")?
-    } else {
-        let out = std.bytes.Bytes.with_capacity(steps.len() * 64u64)
+    if opt.json { emit(std.json.encode(steps))? } else {
         for s in steps {
-            if s.dry_run { out.push_str("[SIMULACION] ") }
-            out.push_str(s.from)
-            out.push_str(" -> ")
-            out.push_str(s.to)
-            out.push_byte('\n')
+            let prefix = if s.dry_run { "[SIMULACION] " } else { "" }
+            emit("${prefix}${s.from} -> ${s.to}")?
         }
-        std.sys.Stdio.write_out(out.view_of())?
     }
-    0
 }
 
-priv fn run_serial_cli(args: Vec<str>) -> u8 needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() == 0 {
-        print_help()?
-        return 0
-    }
-    match args[0] {
-        "formatos" => cmd_formatos(args)?
-        "paginas" => cmd_paginas(args)?
-        "ls" => cmd_ls(args)?
-        "mover" => cmd_mover(args)?
-        "pdf" => cmd_pdf(args)?
-        "datos" => cmd_texto(args, false)?
-        "doc" => cmd_texto(args, true)?
-        "zip" => cmd_zip(args)?
-        "visor" => cmd_visor(args)?
-        "reservar" => cmd_reservar(args)?
-        "cambio" => cmd_cambio(args)?
-        "-h" | "--help" | "ayuda" => {
-            print_help()?
-            0
+@derive(std.Json)
+priv struct OutputRow {
+    dst: str
+    before: u64
+    after: u64
+    files: Option<u64> = .None
+    pages: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct PdfRow {
+    path: str
+    pages: u64
+    bytes: u64
+    version_major: u8
+    version_minor: u8
+    objects: u64
+    streams: u64
+    valid: bool
+}
+
+priv fn documents(opt: Options) needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
+    let paths = opt.paths
+    let dst = opt.image_opts.out_dir
+    let overwrite = opt.image_opts.overwrite
+    let row = OutputRow { dst: "", before: 0, after: 0 }
+    let extra = ""
+    if opt.cmd == "pdf" {
+        if paths.len() < 2 { fail CliError { msg: "Uso: pdf <info|unir|extraer> ..." } }
+        if paths[0] == "info" {
+            if paths.len() != 2 || !dst.is_empty() || overwrite { fail CliError { msg: "Uso: pdf info <archivo.pdf>" } }
+            let p = try { pdf_info(paths[1])? } catch { e => fail CliError { msg: format_pdf_engine_error(e), code: 1 } }
+            if opt.json {
+                emit(std.json.encode(PdfRow { path: p.path.clone(), pages: p.pages, bytes: p.bytes, version_major: p.version_major, version_minor: p.version_minor, objects: p.objects, streams: p.streams, valid: p.valid }))?
+            } else {
+                emit("${p.path}\n  Estado:   OK (PDF ${p.version_major}.${p.version_minor})\n  Paginas:  ${p.pages}\n  Tamano:   ${human_size(p.bytes)} (${p.bytes} B)\n  Objetos:  ${p.objects} (${p.streams} streams)")?
+            }
+            return
         }
-        other => {
-            std.sys.Stdio.eprintln("Orden desconocida: ${other}")
-            print_help()?
-            2
+        if dst.is_empty() || !(paths[0] == "unir" || (paths[0] == "extraer" && paths.len() >= 3)) {
+            fail CliError { msg: "Uso: pdf unir <archivos...> -o salida.pdf | pdf extraer <archivo> <paginas> -o salida.pdf" }
+        }
+        let r = try {
+            if paths[0] == "unir" { pdf_merge(paths[1..paths.len()], dst, overwrite)? }
+            else { pdf_extract(paths[1], join_args(paths, 2), dst, overwrite)? }
+        } catch { e => fail CliError { msg: format_pdf_engine_error(e), code: 1 } }
+        row = OutputRow { dst: r.dst.clone(), before: r.before, after: r.after, pages: .Some(r.pages) }
+        extra = "${r.pages} pagina(s)  "
+    } else if opt.cmd == "zip" {
+        if paths.len() < 2 || !((paths[0] == "crear" && !dst.is_empty()) || (paths[0] == "extraer" && paths.len() == 2 && !overwrite)) {
+            fail CliError { msg: "Uso: zip crear <rutas...> -o salida.zip | zip extraer <archivo.zip> [-o carpeta]" }
+        }
+        let r = try {
+            if paths[0] == "crear" { zip_create(paths[1..paths.len()], dst, overwrite)? } else { zip_extract(paths[1], dst)? }
+        } catch { e => fail CliError { msg: format_convert_error(e), code: 1 } }
+        row = OutputRow { dst: r.dst.clone(), before: r.before, after: r.after, files: .Some(r.files) }
+        extra = "${r.files} archivo(s)  "
+    } else {
+        let target = opt.image_opts.target
+        if paths.len() != 1 || target.is_empty() { fail CliError { msg: "Uso: ${opt.cmd} <entrada> -a <formato> [-o salida]" } }
+        let r = try {
+            if opt.cmd == "doc" { convert_doc(paths[0], target, dst, overwrite)? } else { convert_data(paths[0], target, dst, overwrite)? }
+        } catch {
+            ConvertError.Unsupported { msg } => fail CliError { msg }
+            e => fail CliError { msg: format_convert_error(e), code: 1 }
+        }
+        row = OutputRow { dst: r.dst.clone(), before: r.before, after: r.after }
+    }
+    if opt.json { emit(std.json.encode(row))? } else { emit("OK  ${row.dst}  ${extra}${size_change(row.before, row.after)}")? }
+}
+
+priv fn parallel(opt: Options) needs { std.tasks.Tasks, FileOps, Win32FastFs, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
+    let paths = opt.paths
+    if opt.cmd == "buscar" {
+        if paths.len() < 2 { fail CliError { msg: "Uso: buscar <ruta> <consulta>" } }
+        let hits = search_filtered(paths[0], join_args(paths, 1), opt.filters, opt.limit)?
+        entries_output(move hits, opt)?
+        return
+    }
+    if opt.cmd == "convertir" {
+        if paths.is_empty() || opt.image_opts.target.is_empty() { fail CliError { msg: "Uso: convertir <rutas...> -a <formato> [-o carpeta]" } }
+        let results = convert_batch_par(paths, opt.image_opts)?
+        let error = ""
+        for r in results {
+            if !r.ok {
+                if error.is_empty() { error = "${r.src}: ${r.error}" }
+                if !opt.json { emit("ERR ${r.src}  ${r.error}")? }
+            } else if !opt.json { emit("OK  ${r.dst}  ${size_change(r.before, r.after)}")? }
+        }
+        if !error.is_empty() { fail CliError { msg: error, code: 1 } }
+        if opt.json { emit(std.json.encode(results))? }
+        return
+    }
+    if paths.len() > 1 { fail CliError { msg: "Uso: ${opt.cmd} [carpeta]" } }
+    let dir = if paths.is_empty() { "." } else { paths[0].clone() }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail CliError { msg: "No es una carpeta: ${dir}", code: 1 } }
+    let t0 = std.perf.now_ns()
+    if opt.cmd == "mapa" {
+        let r = if opt.portable { map_folder_par(dir, opt.top)? } else { map_folder_fast(dir, opt.top) }
+        r.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        if opt.json { emit(std.json.encode(r))? } else {
+            emit("${r.root}  [${r.files} archivos · ${r.dirs} carpetas · ${r.total_human} · nube ${r.cloud_only_files}]")?
+            for b in r.by_kind { emit("  ${b.kind}: ${b.count} archivos (${b.human})")? }
+        }
+    } else {
+        let min_bytes = opt.filters.min_bytes
+        let r = if opt.portable { find_duplicates_par(dir, min_bytes, opt.limit)? } else { find_duplicates_fast(dir, min_bytes, opt.limit) }
+        r.elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        if opt.json { emit(std.json.encode(r))? } else {
+            emit("${r.total_groups} grupo(s) · ${r.total_wasted_human} recuperables · ${r.scanned_files} archivos (nube omitidos: ${r.skipped_cloud_only})")?
         }
     }
+}
+
+priv fn dispatch(opt: Options) needs { FileOps, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
+    let paths = opt.paths
+    match opt.cmd {
+        "ayuda" => if opt.json { emit(std.json.encode(HELP))? } else { std.sys.Stdio.write_out(HELP)? }
+        "formatos" => formats(opt)?
+        "info" => inspect_files(opt)?
+        "hash" => {
+            if paths.len() != 1 { fail CliError { msg: "Uso: hash <archivo>" } }
+            let p = paths[0]
+            if FileOps.is_cloud_only(p) { fail CliError { msg: "CLOUD_ONLY: ${cloud_only_message(p)}", code: 1 } }
+            if !(std.sys.Fs.stat(p)?.kind is .File) { fail CliError { msg: "No es un archivo: ${p}", code: 1 } }
+            let digest = hex_32(std.hash.blake3(std.sys.Fs.read(p)?))
+            if opt.json { emit(std.json.encode(HashRow { path: p.clone(), blake3: digest }))? } else { emit(digest)? }
+        }
+        "paginas" => {
+            if paths.len() != 2 { fail CliError { msg: "Uso: paginas <especificacion> <total>" } }
+            let total = number(paths[1], "total")?
+            let pages = try { parse_pages(paths[0], total)? } catch {
+                e => fail CliError { msg: format_page_error(e), code: if e is .EmptyDocument || e is .NoMatches { 1 } else { 2 } }
+            }
+            for i in 0..pages.len() { pages[i] += 1 }
+            if opt.json { emit(std.json.encode(pages))? } else {
+                let out = std.bytes.Bytes.new()
+                for i in 0..pages.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_u64(pages[i])
+                }
+                out.push_byte('\n')
+                std.sys.Stdio.write_out(out.view_of())?
+            }
+        }
+        "ls" => {
+            if paths.len() > 1 { fail CliError { msg: "Uso: ls [ruta]" } }
+            let dir = if paths.is_empty() { "." } else { paths[0].clone() }
+            let entries = FileOps.list(dir, opt.filters.include_hidden)?
+            sort_entries(mut entries, opt.sort)
+            entries_output(move entries, opt)?
+        }
+        "mover" | "renombrar" | "papelera" => organize(opt)?
+        "pdf" | "zip" | "datos" | "doc" => documents(opt)?
+        "visor" | "reservar" | "cambio" => {
+            let value = if opt.cmd == "visor" {
+                if paths.is_empty() { fail CliError { msg: "Uso: visor <rutas...>" } }
+                let .Some(k) = viewer_kind_existing(paths)? else { fail CliError { msg: "ninguno", code: 1 } }
+                k.slug()
+            } else if opt.cmd == "reservar" {
+                if paths.len() != 1 { fail CliError { msg: "Uso: reservar <ruta> [--reemplazar]" } }
+                unique_path(paths[0], opt.image_opts.overwrite)?
+            } else {
+                if paths.len() != 2 { fail CliError { msg: "Uso: cambio <antes_bytes> <despues_bytes>" } }
+                size_change(number(paths[0], "antes")?, number(paths[1], "despues")?)
+            }
+            if opt.json { emit(std.json.encode(value))? } else { emit(value)? }
+        }
+        other => fail CliError { msg: "Orden desconocida: ${other}" }
+    }
+}
+
+priv fn report_error(json: bool, msg: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    if json {
+        try { emit(std.json.encode(Failure { error: msg.clone() }))? } catch { std.sys.IoError { .. } => return 1 }
+    } else { std.sys.Stdio.eprintln(msg) }
+    code
+}
+
+priv fn global_options(raw: [str]) -> (Vec<str>, bool) {
+    let args: Vec<str> = []
+    let json = false
+    for arg in raw {
+        if arg == "--json" { json = true } else { args.push(arg.clone()) }
+    }
+    (args, json)
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Win32FastFs, FileOps.Win32 } {
-        let args = std.os.args()
-        if args.len() > 0 && (args[0] == "buscar" || args[0] == "convertir" || args[0] == "mapa" || args[0] == "duplicados") {
-            provide { std.tasks.PoolTasks } {
-                let res: u8 = try {
-                    match args[0] {
-                        "buscar" => cmd_buscar(args)?
-                        "convertir" => cmd_convertir(args)?
-                        "mapa" => cmd_mapa(args)?
-                        _ => cmd_duplicados(args)?
-                    }
-                } catch {
-                    std.sys.IoError { kind, path } => {
-                        std.sys.Stdio.eprintln("Error de E/S (${path}): ${kind}")
-                        1
-                    }
-                }
-                return res
-            }
-        }
-        run_serial_cli(args) catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("Error de E/S (${path}): ${kind}")
-                1
-            }
+        let (args, json) = global_options(std.os.args())
+        try {
+            let opt = parse_options(args, json)?
+            if opt.cmd == "buscar" || opt.cmd == "convertir" || opt.cmd == "mapa" || opt.cmd == "duplicados" {
+                provide { std.tasks.PoolTasks } { parallel(opt)? }
+            } else { dispatch(opt)? }
+            0
+        } catch {
+            CliError { msg, code } => report_error(json, msg, code)
+            std.sys.IoError { kind, path } => report_error(json, "Error de E/S (${path}): ${kind}", 1)
         }
     }
+}
+
+test "json global no cambia las posiciones ni los valores de opciones" {
+    let (args, json) = global_options(["--json", "search", ".", "--json", "*", "--limit", "--json", "8", "--local-only", "--json"])
+    let opt = parse_options(args, json)?
+    assert opt.json && opt.cmd == "buscar" && opt.paths.len() == 2 && opt.paths[1] == "*"
+    assert opt.filters.local_only && opt.limit == 8
+    assert parse_options(["buscar", ".", "*"], false)?.limit == 500
+    let img = parse_options(["convert", "a.png", "-a", "jpg", "--crop", "1,2,3,4", "--rotate", "270", "--flip-h", "--flip-v"], true)?.image_opts
+    assert img.rotate == 270 && img.flip_h && img.flip_v
+    assert img.crop_x == 1 && img.crop_y == 2 && img.crop_w == 3 && img.crop_h == 4
 }

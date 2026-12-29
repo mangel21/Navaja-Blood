@@ -15,6 +15,7 @@ pub shareable service FileOps {
     /// Copia un archivo; falla con `Exists` si el destino esta ocupado.
     fn copy_new(src: str, dst: str) fails { std.sys.IoError }
     fn remove_empty_dir(path: str) fails { std.sys.IoError }
+    fn trash(path: str, simulate: bool) fails { std.sys.IoError }
     fn drives() -> Vec<str>
 }
 
@@ -75,6 +76,9 @@ pub layer FileOps.Win32: FileOps needs { Win32FastFs, std.sys.Fs } {
     fn remove_empty_dir(path: str) fails { std.sys.IoError } {
         check_win_code(Win32FastFs.remove_empty_dir_raw(path), path)?
     }
+    fn trash(path: str, simulate: bool) fails { std.sys.IoError } {
+        check_win_code(Win32FastFs.trash_path_raw(path, if simulate { 1 } else { 0 }), path)?
+    }
     fn drives() -> Vec<str> {
         let mask = Win32FastFs.drive_mask()
         let out: Vec<str> = []
@@ -118,6 +122,17 @@ pub layer FileOps.Portable: FileOps needs { std.sys.Fs } {
     fn remove_empty_dir(path: str) fails { std.sys.IoError } {
         if !std.sys.Fs.list(path)?.is_empty() { fail std.sys.IoError { kind: std.sys.IoKind.NotEmpty, path: path.clone() } }
         std.sys.Fs.remove_tree(path)?
+    }
+    fn trash(path: str, simulate: bool) fails { std.sys.IoError } {
+        if !(std.sys.Fs.stat(path)?.kind is .File) {
+            fail std.sys.IoError { kind: .Denied, path: path.clone() }
+        }
+        if !simulate {
+            std.sys.Fs.make_dir_all("/.trash")?
+            let dst = std.path.join("/.trash", last_component(path))
+            if std.sys.Fs.exists(dst)? { fail std.sys.IoError { kind: .Exists, path: dst } }
+            std.sys.Fs.rename(path, dst)?
+        }
     }
     fn drives() -> Vec<str> { [] }
 }
@@ -546,6 +561,7 @@ priv layer FileOps.Cloudy: FileOps needs { FileOps } {
     fn move_new(src: str, dst: str) fails { std.sys.IoError } { FileOps.move_new(src, dst)? }
     fn copy_new(src: str, dst: str) fails { std.sys.IoError } { FileOps.copy_new(src, dst)? }
     fn remove_empty_dir(path: str) fails { std.sys.IoError } { FileOps.remove_empty_dir(path)? }
+    fn trash(path: str, simulate: bool) fails { std.sys.IoError } { FileOps.trash(path, simulate)? }
     fn drives() -> Vec<str> { FileOps.drives() }
 }
 
@@ -560,6 +576,7 @@ priv layer FileOps.Vetoed: FileOps needs { FileOps } {
     }
     fn copy_new(src: str, dst: str) fails { std.sys.IoError } { FileOps.copy_new(src, dst)? }
     fn remove_empty_dir(path: str) fails { std.sys.IoError } { FileOps.remove_empty_dir(path)? }
+    fn trash(path: str, simulate: bool) fails { std.sys.IoError } { FileOps.trash(path, simulate)? }
     fn drives() -> Vec<str> { FileOps.drives() }
 }
 
@@ -728,4 +745,15 @@ test "no lee de OneDrive sin permiso: convertir, ZIP y PDF lo rechazan" {
 test "path_key iguala mayusculas y separadores" {
     assert path_key("C:/Fotos\\AÑO.jpg") == path_key("c:\\fotos/año.JPG")
     assert path_key("/a/b") != path_key("/a/c")
+}
+
+test "papelera en MemFs conserva el contenido y simular no mueve nada" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        std.sys.write_text("/a.txt", "original")?
+        FileOps.trash("/a.txt", true)?
+        assert std.sys.Fs.exists("/a.txt")?
+        FileOps.trash("/a.txt", false)?
+        assert !std.sys.Fs.exists("/a.txt")?
+        assert std.sys.Fs.read_text("/.trash/a.txt")? == "original"
+    }
 }

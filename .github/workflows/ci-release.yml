@@ -25,10 +25,10 @@ jobs:
         with:
           lfs: false
 
-      - name: Verify LF line endings on .blood files
+      - name: Verify LF line endings on Blood and C files
         shell: pwsh
         run: |
-          python -c "from pathlib import Path; bad = [str(p) for p in Path('.').rglob('*.blood') if b'\r\n' in p.read_bytes()]; assert not bad, f'CRLF found: {bad}'; print('LF OK')"
+          python -c "from pathlib import Path; bad = [str(p) for p in Path('.').rglob('*') if p.suffix in ('.blood', '.c') and b'\r\n' in p.read_bytes()]; assert not bad, f'CRLF found: {bad}'; print('LF OK')"
 
       - name: Select Windows SDK <= 10.0.22621.0 for Blood v0.0.25 C verifier
         shell: pwsh
@@ -68,6 +68,14 @@ jobs:
           blood test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test cross-volume move fallback
+        shell: pwsh
+        run: |
+          clang -DNAVAJA_TEST_CROSS_VOLUME src/win32_fs.c -o "$env:RUNNER_TEMP\move-test.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\move-test.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build release binaries
         shell: pwsh
         run: |
@@ -88,7 +96,7 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item navaja-blood.exe dist\
           Copy-Item ui_spike\navaja-blood-ui.exe dist\
-          Copy-Item scripts\instalar.ps1 dist\
+          Copy-Item scripts\instalar.ps1, scripts\instalar.cmd dist\
           Copy-Item README.md, LICENSE, CHANGELOG.md dist\
           Compress-Archive -Path dist\* -DestinationPath Navaja-Blood-win64-portable.zip -Force
 

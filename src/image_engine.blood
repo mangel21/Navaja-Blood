@@ -8,8 +8,16 @@ pub struct ConvertOptions {
     pub max_side: u32 = 0
     pub out_dir: str = ""
     pub overwrite: bool = false
+    pub rotate: u32 = 0
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    pub crop_x: u32 = 0
+    pub crop_y: u32 = 0
+    pub crop_w: u32 = 0
+    pub crop_h: u32 = 0
 }
 
+@derive(std.Json)
 pub struct ConvertOutcome {
     pub src: str
     pub dst: str
@@ -235,6 +243,30 @@ priv fn resize_if_needed(move img: image.Image, max_side: u32) -> image.Image fa
     image.resample(img, nw, nh, .Lanczos)?
 }
 
+/// Coordenadas sobre la imagen ya orientada. Las simetrias y giros reutilizan
+/// la misma permutacion RGBA que EXIF, sin interpolar ni perder alfa.
+priv fn transform_image(move img: image.Image, opts: ConvertOptions) -> image.Image {
+    if opts.crop_w > 0 && opts.crop_h > 0 {
+        let w = opts.crop_w.to_u64()
+        let h = opts.crop_h.to_u64()
+        let pixels = std.bytes.Bytes.with_capacity(w * h * 4)
+        for y in 0..h {
+            let start = ((y + opts.crop_y.to_u64()) * img.w.to_u64() + opts.crop_x.to_u64()) * 4
+            pixels.push_bytes(img.pixels[start..(start + w * 4)])
+        }
+        img = image.Image { w: opts.crop_w, h: opts.crop_h, pixels: pixels.into_vec() }
+    }
+    if opts.flip_h { img = apply_exif_orientation(move img, 2) }
+    if opts.flip_v { img = apply_exif_orientation(move img, 4) }
+    let orient: u8 = match opts.rotate {
+        90 => 6
+        180 => 3
+        270 => 8
+        _ => 1
+    }
+    apply_exif_orientation(move img, orient)
+}
+
 /// Convierte una sola imagen en Blood puro respetando orientacion EXIF.
 pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { FileOps, std.sys.Fs } {
     if FileOps.is_cloud_only(src) {
@@ -252,7 +284,16 @@ pub fn convert_one(src: str, opts: ConvertOptions) -> ConvertOutcome needs { Fil
             return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "decodificacion: ${e}" }
         }
     }
-    let ready: image.Image = try { resize_if_needed(move decoded, opts.max_side)? } catch {
+    if opts.rotate > 270 || opts.rotate % 90 != 0 {
+        return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "Giro invalido" }
+    }
+    if opts.crop_w > 0 && opts.crop_h > 0 &&
+        (opts.crop_x.to_u64() + opts.crop_w.to_u64() > decoded.w.to_u64() ||
+         opts.crop_y.to_u64() + opts.crop_h.to_u64() > decoded.h.to_u64()) {
+        return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "Recorte fuera de la imagen" }
+    }
+    let edited = transform_image(move decoded, opts)
+    let ready: image.Image = try { resize_if_needed(move edited, opts.max_side)? } catch {
         e => {
             return ConvertOutcome { src: src.clone(), dst: "", before, after: 0, ok: false, error: "reescalado: ${e}" }
         }
@@ -352,5 +393,30 @@ test "decode_oriented y convert_one respetan la orientacion EXIF 6 (rotacion 90 
         let left_off = (8u64 * 8u64 + 1u64) * 4u64
         assert decoded.pixels[right_off] > 160u8 && decoded.pixels[right_off + 2u64] < 80u8
         assert decoded.pixels[left_off + 2u64] > 160u8 && decoded.pixels[left_off] < 80u8
+    }
+}
+
+priv fn check_pixels(opts: ConvertOptions, width: u32, expected: [u8]) needs { std.sys.Fs, FileOps } fails { std.sys.IoError, image.Error } {
+    let result = convert_one("/foto.png", opts)
+    assert result.ok
+    let img = image.decode(std.sys.Fs.read(result.dst)?, image.Caps.default())?
+    assert img.w == width && img.h.to_u64() * width.to_u64() == expected.len()
+    for i in 0..expected.len() { assert img.pixels[i * 4] == expected[i] }
+}
+
+test "MemFs conserva los pixeles al recortar, voltear y girar en sentido horario" {
+    provide { std.sys.MemFs, FileOps.Portable } {
+        let pixels = Vec.filled<u8>(24, 255u8)
+        for i in 0..6 { pixels[i * 4] = i.to_u8() + 1 }
+        std.sys.Fs.write("/foto.png", image.png_encode(image.Image { w: 3, h: 2, pixels: move pixels })?)?
+        check_pixels(ConvertOptions { target: "qoi", rotate: 90 }, 2, [4,1,5,2,6,3])?
+        check_pixels(ConvertOptions { target: "qoi", rotate: 180 }, 3, [6,5,4,3,2,1])?
+        check_pixels(ConvertOptions { target: "qoi", rotate: 270 }, 2, [3,6,2,5,1,4])?
+        check_pixels(ConvertOptions { target: "qoi", flip_h: true }, 3, [3,2,1,6,5,4])?
+        check_pixels(ConvertOptions { target: "qoi", flip_v: true }, 3, [4,5,6,1,2,3])?
+        check_pixels(ConvertOptions { target: "qoi", crop_x: 1, crop_w: 2, crop_h: 2 }, 2, [2,3,5,6])?
+        check_pixels(ConvertOptions { target: "qoi", crop_h: 8 }, 3, [1,2,3,4,5,6])?
+        check_pixels(ConvertOptions { target: "qoi", crop_y: 1, crop_w: 2, crop_h: 1, flip_h: true, rotate: 90 }, 1, [5,4])?
+        assert !convert_one("/foto.png", ConvertOptions { target: "qoi", crop_w: 4, crop_h: 1 }).ok
     }
 }

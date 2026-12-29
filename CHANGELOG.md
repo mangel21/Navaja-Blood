@@ -2,6 +2,16 @@
 
 Todos los hitos verificados del repositorio **`mangel21/Navaja-Blood`** (Blood `v0.0.25`, Direct3D 12 + DirectWrite, cero WebView2, cero DLLs externas de terceros).
 
+## v1.1.0 — CLI 10/10 con `--json` global, edición de imágenes, UI asíncrona e instalador PS 5.1
+- **CLI 10/10 para agentes (`src/main.blood` + `skills/navaja/SKILL.md`):**
+  - `--json` global real en todos los subcomandos (incluyendo errores estructurados) y alias en inglés (`map`, `search`, `dupes`, `move`, `rename`, `trash`, `convert`, `data`, `--dry-run`, `--overwrite`, `--limit`, `--sort`).
+  - Nuevos subcomandos: `info`, `hash` (BLAKE3), `renombrar --simular` y `papelera --simular` (Papelera reversible Win32 `SHFileOperationW`).
+  - Paginación/ordenación en `ls` (`--orden`, `--limite`, `--offset`, `--solo-local`) y filtros en `buscar` (`--ext`, `--min-kb`, `--max-kb`, `--solo-local`, `--limite`).
+- **Edición cotidiana de imágenes en Blood puro (`src/image_engine.blood` + UI D3D12):** giro horario (0°/90°/180°/270°), volteo horizontal/vertical y recorte rectangular (`--rotar`, `--voltear-h`, `--voltear-v`, `--recortar x,y,w,h`) tras orientación EXIF.
+- **UI D3D12 fluida y sin bloqueos (`ui_spike/main.blood`):** conversión y duplicado por lotes ejecutados de forma incremental por fotograma con progreso vivo y botón **Cancelar** (conservando 100 % de pruebas deterministas en `MemFs`).
+- **Mover entre unidades seguro (`src/win32_fs.c`):** fallback atómico `CopyFileW(..., TRUE)` + verificación de tamaño + `DeleteFileW` ante `ERROR_NOT_SAME_DEVICE` (17) sin sobrescribir nunca.
+- **Instalador cero fricción:** `scripts/instalar.ps1` compatible con Windows PowerShell 5.1 (preserva variables en `PATH`, cierra `navaja-blood-ui.exe` antes de actualizar/desinstalar y limpia solo archivos propios) + lanzador `scripts/instalar.cmd` empaquetado en `ci-release.yml`.
+
 ## v1.0.0 — Entrega portable cero fricción y cierre
 - **Instalador portable sin administrador (`scripts/instalar.ps1`):** instala `navaja-blood.exe` y `navaja-blood-ui.exe` en `%LOCALAPPDATA%\Programs\Navaja-Blood`, añade la CLI al `PATH`, crea accesos directos y permite activar menú contextual «Abrir con Navaja (Blood)» e Inicio rápido (`--precargar`), más `-Desinstalar` limpio.
 - **CI y Releases portables automáticas (`.github/workflows/ci-release.yml`):** validación LF, `blood check`, `blood lint`, `blood test`, `SUBSYSTEM:WINDOWS` y `.zip` portable en Windows al publicar una etiqueta `v*`.

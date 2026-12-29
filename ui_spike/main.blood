@@ -75,7 +75,7 @@ priv layer Trash.Windows: Trash needs { Win32Bridge } {
 priv layer Trash.Memory: Trash needs { std.sys.Fs } {
     fn send(path: str) -> bool {
         let bin = std.path.join(navaja.parent_dir_of(path), ".papelera")
-        try { !navaja.move_entries_safe([path.clone()], bin, navaja.MoveOptions {})?.is_empty() } catch {
+        try { provide { navaja.FileOps.Portable } { !navaja.move_entries_with_ops([path.clone()], bin, navaja.MoveOptions {})?.is_empty() } } catch {
             std.sys.IoError { .. } => false
         }
     }
@@ -387,10 +387,13 @@ enum Msg {
     SelectTarget(u64)
     SelectQuality(u64)
     SelectMaxSide(u64)
+    SelectRotate(u64)
+    ToggleFlipH
     PickOutDir
     ResetOutDir
     ToggleOverwrite
     RunConvert
+    CancelConvert
     ZipQueue
     UnzipQueue
     CopyResults
@@ -576,10 +579,25 @@ priv struct State {
     target_ix: u64 = 0u64
     quality_ix: u64 = 1u64
     max_side_ix: u64 = 0u64
+    rotate_ix: u64 = 0u64
+    flip_h: bool = false
     out_dir: str = ""
     overwrite: bool = false
     batch_summary: str = "Arrastra archivos o añádelos desde Archivos"
     batch_error: bool = false
+    live_mode: bool = false
+    batch_running: bool = false
+    batch_cursor: u64 = 0u64
+    batch_ok_count: u64 = 0u64
+    batch_t0: u64 = 0u64
+    dup_running: bool = false
+    dup_tab: u64 = 0u64
+    dup_queue: Vec<str> = []
+    dup_cursor: u64 = 0u64
+    dup_created: Vec<str> = []
+    dup_skipped_cloud: u64 = 0u64
+    dup_skipped_dirs: u64 = 0u64
+    dup_error: str = ""
     // Motor PDF puro
     pdf_queue: Vec<PdfItem> = []
     selected_pdf: Option<u64> = .None
@@ -2097,14 +2115,26 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .DuplicateSelection => {
             let paths = selection_paths(s.tabs[t])
             if !paths.is_empty() {
-                let done = navaja.duplicate_files(paths)
-                reload_and_select(mut s, t, done.created)
-                let parts: Vec<str> = []
-                if !done.created.is_empty() { parts.push("${done.created.len()} duplicado(s)") }
-                if done.skipped_cloud > 0u64 { parts.push("${done.skipped_cloud} solo en OneDrive, sin tocar") }
-                if done.skipped_dirs > 0u64 { parts.push("${done.skipped_dirs} carpeta(s) sin duplicar") }
-                if !done.error.is_empty() { parts.push("falló ${done.error}") }
-                set_toast(mut s, std.text.join(parts, " · "), done.created.is_empty() || !done.error.is_empty())
+                if s.live_mode && paths.len() > 1u64 {
+                    s.dup_running = true
+                    s.dup_tab = t
+                    s.dup_queue = move paths
+                    s.dup_cursor = 0u64
+                    s.dup_created = []
+                    s.dup_skipped_cloud = 0u64
+                    s.dup_skipped_dirs = 0u64
+                    s.dup_error = ""
+                    set_toast(mut s, "Duplicando 1/${s.dup_queue.len()}…", false)
+                } else {
+                    let done = navaja.duplicate_files(paths)
+                    reload_and_select(mut s, t, done.created)
+                    let parts: Vec<str> = []
+                    if !done.created.is_empty() { parts.push("${done.created.len()} duplicado(s)") }
+                    if done.skipped_cloud > 0u64 { parts.push("${done.skipped_cloud} solo en OneDrive, sin tocar") }
+                    if done.skipped_dirs > 0u64 { parts.push("${done.skipped_dirs} carpeta(s) sin duplicar") }
+                    if !done.error.is_empty() { parts.push("falló ${done.error}") }
+                    set_toast(mut s, std.text.join(parts, " · "), done.created.is_empty() || !done.error.is_empty())
+                }
             }
         }
         .MoveSelectionTo => {
@@ -2688,6 +2718,8 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .SelectTarget(ix) => { if ix < TARGETS.len() { s.target_ix = ix } }
         .SelectQuality(ix) => { if ix < 3u64 { s.quality_ix = ix } }
         .SelectMaxSide(ix) => { if ix < 3u64 { s.max_side_ix = ix } }
+        .SelectRotate(ix) => { if ix < 4u64 { s.rotate_ix = ix } }
+        .ToggleFlipH => s.flip_h = !s.flip_h
         .PickOutDir => {
             let picked: Option<Vec<str>> = try {
                 ui.desktop.open_files(ui.desktop.OpenFileOptions {
@@ -2715,6 +2747,21 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 s.batch_error = true
                 return move cmds
             }
+            if s.live_mode {
+                for i in 0..s.queue.len() {
+                    s.queue[i].status = 0u8
+                    s.queue[i].dst = ""
+                    s.queue[i].summary = ""
+                }
+                s.last_zip = ""
+                s.batch_running = true
+                s.batch_cursor = 0u64
+                s.batch_ok_count = 0u64
+                s.batch_t0 = std.perf.now_ns()
+                s.batch_error = false
+                s.batch_summary = "Convirtiendo 1/${s.queue.len()} · ${s.queue[0].name}…"
+                return move cmds
+            }
             let paths: Vec<str> = []
             for item in s.queue { paths.push(item.path.clone()) }
             let opts = navaja.ConvertOptions {
@@ -2723,6 +2770,8 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 max_side: MAX_SIDES[s.max_side_ix],
                 out_dir: s.out_dir.clone(),
                 overwrite: s.overwrite,
+                rotate: (s.rotate_ix * 90u64).to_u32(),
+                flip_h: s.flip_h,
             }
             let t0 = std.perf.now_ns()
             let outcomes: Vec<navaja.ConvertOutcome> = try {
@@ -2769,6 +2818,13 @@ priv fn on_action(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.last_zip = ""
             s.batch_error = ok_count < s.queue.len()
             s.batch_summary = "${ok_count}/${s.queue.len()} archivos · ${fmt_ms(dt)}"
+        }
+        .CancelConvert => {
+            if s.batch_running {
+                s.batch_running = false
+                s.batch_error = false
+                s.batch_summary = "Cancelado (${s.batch_ok_count}/${s.queue.len()} completados)"
+            }
         }
         .ZipQueue => {
             if s.queue.is_empty() {
@@ -4155,6 +4211,24 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
                         }
                     }
                 }
+                v.text("rot_hdr", "Giro y espejo", st.sub)
+                let rot_labels: [str; 4] = ["0°", "90°", "180°", "270°"]
+                v.row("rot_row", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 0..4u64 {
+                        let b = if s.rotate_ix == i { st.chip_active } else { st.chip_idle }
+                        let tx = if s.rotate_ix == i { st.chip_txt_active } else { st.chip_txt_idle }
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.SelectRotate(i))
+                            v.text("r", rot_labels[i], tx)
+                        }
+                    }
+                    let fb = if s.flip_h { st.chip_active } else { st.chip_idle }
+                    let ft = if s.flip_h { st.chip_txt_active } else { st.chip_txt_idle }
+                    v.row("flip_h", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: fb }) { mut v =>
+                        v.on_click(.ToggleFlipH)
+                        v.text("f", "Voltear", ft)
+                    }
+                }
             }
 
             v.text("dest_hdr", "Destino", st.sub)
@@ -4170,7 +4244,11 @@ priv fn draw_inspector(s: State, st: Styles, mut v: ui.View<Msg>) {
             v.space()
             v.button_box("copy_res", "Copiar resultados (Ctrl+V)", .Fill, .Fixed(30.0), st.btn_sec, .CopyResults)
             v.button_box("reveal_res", "Mostrar primero", .Fill, .Fixed(30.0), st.btn_sec, .RevealFirstResult)
-            v.button_box("convert", "Convertir (${s.queue.len()})", .Fill, .Fixed(36.0), st.btn_pri, .RunConvert)
+            if s.batch_running {
+                v.button_box("convert", "Cancelar (${s.batch_cursor}/${s.queue.len()})", .Fill, .Fixed(36.0), st.btn_err, .CancelConvert)
+            } else {
+                v.button_box("convert", "Convertir (${s.queue.len()})", .Fill, .Fixed(36.0), st.btn_pri, .RunConvert)
+            }
         } else {
             v.text("insp_title", "Motor PDF puro (sin FFI)", st.group)
             v.rect("insp_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: st.line })
@@ -4634,6 +4712,93 @@ priv fn refresh_icon_live(mut s: State, mut sh: ui.Window) -> bool needs { ui.Wi
     true
 }
 
+/// Procesa un archivo de la cola de conversion por fotograma para no congelar la interfaz.
+priv fn step_batch_convert(mut s: State) -> bool needs { navaja.FileOps, std.sys.Fs, std.tasks.Tasks } {
+    if !s.batch_running { return false }
+    if s.batch_cursor >= s.queue.len() {
+        let dt = std.perf.now_ns() - s.batch_t0
+        s.batch_running = false
+        s.batch_error = s.batch_ok_count < s.queue.len()
+        s.batch_summary = "${s.batch_ok_count}/${s.queue.len()} archivos · ${fmt_ms(dt)}"
+        return true
+    }
+    let ix = s.batch_cursor
+    let opts = navaja.ConvertOptions {
+        target: TARGETS[s.target_ix],
+        quality: QUALITIES[s.quality_ix],
+        max_side: MAX_SIDES[s.max_side_ix],
+        out_dir: s.out_dir.clone(),
+        overwrite: s.overwrite,
+        rotate: (s.rotate_ix * 90u64).to_u32(),
+        flip_h: s.flip_h,
+    }
+    let single: Vec<str> = [s.queue[ix].path.clone()]
+    let outcomes: Vec<navaja.ConvertOutcome> = try {
+        navaja.convert_mixed_par(single, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.batch_running = false
+            s.batch_summary = "Error al crear carpeta de destino (${kind})"
+            s.batch_error = true
+            return true
+        }
+    }
+    if outcomes.len() > 0u64 {
+        let r = outcomes[0]
+        if r.ok {
+            s.batch_ok_count += 1u64
+            s.queue[ix].size_bytes = r.before
+            s.queue[ix].status = 1u8
+            s.queue[ix].dst = r.dst.clone()
+            s.queue[ix].summary = navaja.size_change(r.before, r.after)
+        } else {
+            s.queue[ix].status = 2u8
+            s.queue[ix].dst = ""
+            s.queue[ix].summary = r.error.clone()
+        }
+    }
+    s.batch_cursor += 1u64
+    if s.batch_cursor >= s.queue.len() {
+        let dt = std.perf.now_ns() - s.batch_t0
+        s.batch_running = false
+        s.batch_error = s.batch_ok_count < s.queue.len()
+        s.batch_summary = "${s.batch_ok_count}/${s.queue.len()} archivos · ${fmt_ms(dt)}"
+    } else {
+        s.batch_summary = "Convirtiendo ${s.batch_cursor + 1u64}/${s.queue.len()} · ${s.queue[s.batch_cursor].name}…"
+    }
+    true
+}
+
+/// Duplica un archivo por fotograma en lotes de varios elementos para mantener fluida la interfaz.
+priv fn step_duplicate_batch(mut s: State) -> bool needs { navaja.FileOps, std.sys.Fs, std.tasks.Tasks } {
+    if !s.dup_running { return false }
+    if s.dup_cursor < s.dup_queue.len() {
+        let single: Vec<str> = [s.dup_queue[s.dup_cursor].clone()]
+        let done = navaja.duplicate_files(single)
+        for p in done.created { s.dup_created.push(p.clone()) }
+        s.dup_skipped_cloud += done.skipped_cloud
+        s.dup_skipped_dirs += done.skipped_dirs
+        if !done.error.is_empty() && s.dup_error.is_empty() { s.dup_error = done.error.clone() }
+        s.dup_cursor += 1u64
+    }
+    if s.dup_cursor >= s.dup_queue.len() {
+        s.dup_running = false
+        let tab = if s.dup_tab < s.tabs.len() { s.dup_tab } else { 0u64 }
+        reload_and_select(mut s, tab, s.dup_created)
+        let parts: Vec<str> = []
+        if !s.dup_created.is_empty() { parts.push("${s.dup_created.len()} duplicado(s)") }
+        if s.dup_skipped_cloud > 0u64 { parts.push("${s.dup_skipped_cloud} solo en OneDrive, sin tocar") }
+        if s.dup_skipped_dirs > 0u64 { parts.push("${s.dup_skipped_dirs} carpeta(s) sin duplicar") }
+        if !s.dup_error.is_empty() { parts.push("falló ${s.dup_error}") }
+        set_toast(mut s, std.text.join(parts, " · "), s.dup_created.is_empty() || !s.dup_error.is_empty())
+        s.dup_queue = []
+        s.dup_created = []
+    } else {
+        set_toast(mut s, "Duplicando ${s.dup_cursor + 1u64}/${s.dup_queue.len()}…", false)
+    }
+    true
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live, Win32Bridge, Trash.Windows, navaja.Win32FastFs, navaja.FileOps.Win32 } {
         mark_timing_live("proceso")
@@ -4663,6 +4828,7 @@ pub fn main() -> u8 {
         // Pre-arrancar decodificacion de video EN PARALELO con ui.Window.open (D3D12 init)
         // para que el fotograma 0 ya este en RAM en cuanto abra la ventana.
         let s = fast_initial_state(open_arg, preload_tray)
+        s.live_mode = true
         let prestarted_video = false
         if !s.pending_viewer_path.is_empty() && navaja.kind_of(s.pending_viewer_path) == .Some(.Video) {
             let pb: [u8] = s.pending_viewer_path
@@ -4814,7 +4980,10 @@ pub fn main() -> u8 {
                 w.invalidate()
             }
 
-            let wait_ms: u64 = if s.viewer.is_video && s.viewer.playing { 4u64 } else { 16u64 }
+            if step_batch_convert(mut s) { w.invalidate() }
+            if step_duplicate_batch(mut s) { w.invalidate() }
+
+            let wait_ms: u64 = if s.batch_running || s.dup_running { 2u64 } else if s.viewer.is_video && s.viewer.playing { 4u64 } else { 16u64 }
             let alive = sh.poll_inputs_with(wait_ms, mut ev, mut w, mut s, ui.OutlineText {}, draw, { mut st, move msg, move cmds =>
                 on_action(mut st, move msg, move cmds)
             })
@@ -5608,5 +5777,30 @@ test "visor: Fijar, Mostrar en la carpeta y volver, tambien en ventana de solo v
         act(mut s, .SelectView(VIEW_VIEWER))
         act(mut s, .BackToFiles)
         assert s.view == VIEW_FILES
+    }
+}
+
+test "conversion y duplicado no bloqueantes paso a paso con cancelacion" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, ui.desktop.Host.Memory, Trash.Memory, navaja.FileOps.Portable } {
+        std.sys.Fs.make_dir_all("/lote")?
+        std.sys.write_text("/lote/a.csv", "k,v\n1,uno\n")?
+        std.sys.write_text("/lote/b.csv", "k,v\n2,dos\n")?
+        std.sys.write_text("/lote/c.csv", "k,v\n3,tres\n")?
+        let s = State { tabs: [FolderTab {}], live_mode: true, initial_dir_loaded: true }
+        let _ = add_paths_to_queue(mut s, ["/lote/a.csv", "/lote/b.csv", "/lote/c.csv"])
+        s.target_ix = default_target("csv").unwrap_or(6u64)
+        act(mut s, .RunConvert)
+        assert s.batch_running && s.batch_cursor == 0u64
+        assert step_batch_convert(mut s)
+        assert s.batch_running && s.batch_cursor == 1u64 && s.batch_ok_count == 1u64
+        act(mut s, .CancelConvert)
+        assert !s.batch_running && s.queue[0].status == 1u8 && s.queue[1].status == 0u8
+
+        let _ = load_dir_in_tab(mut s, 0u64, "/lote")
+        act(mut s, .SelectAll)
+        act(mut s, .DuplicateSelection)
+        assert s.dup_running
+        while s.dup_running { let _ = step_duplicate_batch(mut s) }
+        assert !s.dup_running
     }
 }
