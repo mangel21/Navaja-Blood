@@ -11,8 +11,16 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.26"
+
 jobs:
-  build-and-test:
+  check-and-test:
+    name: Check, lint & tests
     runs-on: windows-2022
     steps:
       - name: Configure Git LF before checkout
@@ -40,7 +48,7 @@ jobs:
           if ($sdks -contains "10.0.22621.0") {
             foreach ($ver in $sdks) {
               if ($ver -gt "10.0.22621.0") {
-                Write-Host "Hiding newer SDK $ver from ephemeral CI runner so Blood v0.0.25 selects 10.0.22621.0"
+                Write-Host "Hiding newer SDK $ver from ephemeral CI runner so Blood v0.0.26 selects 10.0.22621.0"
                 Move-Item (Join-Path $incRoot $ver) (Join-Path $env:TEMP "sdk-inc-$ver") -Force -ErrorAction SilentlyContinue
                 if (Test-Path (Join-Path $libRoot $ver)) {
                   Move-Item (Join-Path $libRoot $ver) (Join-Path $env:TEMP "sdk-lib-$ver") -Force -ErrorAction SilentlyContinue
@@ -50,10 +58,34 @@ jobs:
           }
           Write-Host "Active Windows SDKs: $((Get-ChildItem $incRoot -Directory | Select-Object -ExpandProperty Name) -join ', ')"
 
+      - name: Cache Blood toolchain
+        id: blood-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\Programs\Blood
+          key: blood-toolchain-${{ env.BLOOD_VERSION }}-${{ hashFiles('scripts/setup-blood-windows.ps1') }}
+
       - name: Install Blood v0.0.26 toolchain
+        if: steps.blood-toolchain-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          pwsh -File scripts/setup-blood-windows.ps1 -Version 0.0.26 -NoPathUpdate
+          pwsh -File scripts/setup-blood-windows.ps1 -Version ${{ env.BLOOD_VERSION }} -NoPathUpdate
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\blood\cache
+          key: blood-pkg-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkg-${{ env.BLOOD_VERSION }}-
+
+      - name: Cache Blood workspace build store
+        uses: actions/cache@v4
+        with:
+          path: .blood
+          key: blood-store-test-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h') }}
+          restore-keys: |
+            blood-store-test-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-
 
       - name: Fetch Blood packages and check, lint and test workspace
         shell: pwsh
@@ -76,10 +108,72 @@ jobs:
           & "$env:RUNNER_TEMP\move-test.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build release binaries
+  build-and-package:
+    name: Build release & package ZIP
+    runs-on: windows-2022
+    steps:
+      - name: Configure Git LF before checkout
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Select Windows SDK <= 10.0.22621.0 for Blood v0.0.26 C verifier
+        shell: pwsh
+        run: |
+          $incRoot = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $libRoot = "C:\Program Files (x86)\Windows Kits\10\Lib"
+          $sdks = Get-ChildItem $incRoot -Directory | Select-Object -ExpandProperty Name
+          if ($sdks -contains "10.0.22621.0") {
+            foreach ($ver in $sdks) {
+              if ($ver -gt "10.0.22621.0") {
+                Move-Item (Join-Path $incRoot $ver) (Join-Path $env:TEMP "sdk-inc-$ver") -Force -ErrorAction SilentlyContinue
+                if (Test-Path (Join-Path $libRoot $ver)) {
+                  Move-Item (Join-Path $libRoot $ver) (Join-Path $env:TEMP "sdk-lib-$ver") -Force -ErrorAction SilentlyContinue
+                }
+              }
+            }
+          }
+
+      - name: Cache Blood toolchain
+        id: blood-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\Programs\Blood
+          key: blood-toolchain-${{ env.BLOOD_VERSION }}-${{ hashFiles('scripts/setup-blood-windows.ps1') }}
+
+      - name: Install Blood v0.0.26 toolchain
+        if: steps.blood-toolchain-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          pwsh -File scripts/setup-blood-windows.ps1 -Version ${{ env.BLOOD_VERSION }} -NoPathUpdate
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\blood\cache
+          key: blood-pkg-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkg-${{ env.BLOOD_VERSION }}-
+
+      - name: Cache Blood workspace build store
+        uses: actions/cache@v4
+        with:
+          path: .blood
+          key: blood-store-release-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h') }}
+          restore-keys: |
+            blood-store-release-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-
+
+      - name: Fetch Blood packages and build release binaries
         shell: pwsh
         run: |
           $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;C:\Program Files\LLVM\bin;$env:PATH"
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build navaja.main --release --opt 3 --lto thin -o navaja-blood.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build navaja.ui_spike.main --release --opt 3 --lto thin -o ui_spike/navaja-blood-ui.exe
@@ -121,8 +215,18 @@ jobs:
           name: Navaja-Blood-win64-portable
           path: Navaja-Blood-win64-portable.zip
 
+  publish-release:
+    name: Publish GitHub Release on tag
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-and-test, build-and-package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download portable artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Navaja-Blood-win64-portable
+
       - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: Navaja-Blood-win64-portable.zip
