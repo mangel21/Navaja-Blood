@@ -71,21 +71,25 @@ jobs:
         run: |
           pwsh -File scripts/setup-blood-windows.ps1 -Version ${{ env.BLOOD_VERSION }} -NoPathUpdate
 
-      - name: Cache Blood package store
+      - name: Cache Blood packages (v1/pkgs)
         uses: actions/cache@v4
         with:
-          path: ~\AppData\Local\blood\cache
-          key: blood-pkg-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          path: ~\AppData\Local\blood\cache\v1\pkgs
+          key: blood-pkgs-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'ui_spike/package.lock') }}
           restore-keys: |
-            blood-pkg-${{ env.BLOOD_VERSION }}-
+            blood-pkgs-${{ env.BLOOD_VERSION }}-
 
-      - name: Cache Blood workspace build store
+      - name: Cache Blood compiled objects (test)
         uses: actions/cache@v4
         with:
-          path: .blood
-          key: blood-store-test-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h') }}
+          path: |
+            ~\AppData\Local\blood\cache\objs
+            ~\AppData\Local\blood\cache\toolchain
+            ~\AppData\Local\blood\cache\v1\ws
+            ~\AppData\Local\blood\cache\plan.key
+          key: blood-objs-test-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'ui_spike/package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h') }}
           restore-keys: |
-            blood-store-test-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-
+            blood-objs-test-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'ui_spike/package.lock') }}-
 
       - name: Fetch Blood packages and check, lint and test workspace
         shell: pwsh
@@ -152,21 +156,25 @@ jobs:
         run: |
           pwsh -File scripts/setup-blood-windows.ps1 -Version ${{ env.BLOOD_VERSION }} -NoPathUpdate
 
-      - name: Cache Blood package store
+      - name: Cache Blood packages (v1/pkgs)
         uses: actions/cache@v4
         with:
-          path: ~\AppData\Local\blood\cache
-          key: blood-pkg-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          path: ~\AppData\Local\blood\cache\v1\pkgs
+          key: blood-pkgs-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'ui_spike/package.lock') }}
           restore-keys: |
-            blood-pkg-${{ env.BLOOD_VERSION }}-
+            blood-pkgs-${{ env.BLOOD_VERSION }}-
 
-      - name: Cache Blood workspace build store
+      - name: Cache Blood compiled objects (release)
         uses: actions/cache@v4
         with:
-          path: .blood
-          key: blood-store-release-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h') }}
+          path: |
+            ~\AppData\Local\blood\cache\objs
+            ~\AppData\Local\blood\cache\toolchain
+            ~\AppData\Local\blood\cache\v1\ws
+            ~\AppData\Local\blood\cache\plan.key
+          key: blood-objs-release-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'ui_spike/package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h') }}
           restore-keys: |
-            blood-store-release-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}-
+            blood-objs-release-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'ui_spike/package.lock') }}-
 
       - name: Fetch Blood packages and build release binaries
         shell: pwsh
